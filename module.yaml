@@ -1,0 +1,140 @@
+# ==============================================================================
+# MODULE INTERFACE DEFINITION
+# ==============================================================================
+# 3D_phase2 - Automatic Scaling + Dual Model Export + Orthomosaics
+# ==============================================================================
+
+name: "3D_phase2"
+version: "0.1.0"
+description: "Phase 2 of 3D photogrammetry pipeline: automatic scaling, dual model export, and orthomosaic generation"
+author: "Lauren K Olinger"
+created: "2026-02-13"
+
+type: "process"
+
+# ------------------------------------------------------------------------------
+# INPUTS
+# ------------------------------------------------------------------------------
+inputs:
+  - name: "project_directory"
+    type: "directory"
+    formats: [".psx", ".yaml", ".csv"]
+    location: "user-specified (from Phase 1)"
+    required: true
+    description: "PROJECT_DIR from Phase 1 containing PSX files, analysis_params.yaml, and tracking CSV"
+
+# ------------------------------------------------------------------------------
+# OUTPUTS
+# ------------------------------------------------------------------------------
+outputs:
+  - name: "hipoly_models"
+    type: "file"
+    format: ".obj"
+    location: "$PROJECT_DIR/output/models/{MODEL_ID}/"
+    naming_pattern: "{MODEL_ID}_hipoly.obj"
+    description: "High-polygon 3D models with TIFF textures"
+
+  - name: "lopoly_models"
+    type: "file"
+    format: ".obj"
+    location: "$PROJECT_DIR/output/models/{MODEL_ID}/"
+    naming_pattern: "{MODEL_ID}_lopoly.obj"
+    description: "Low-polygon 3D models (decimated 10x) with TIFF textures"
+
+  - name: "orthomosaics"
+    type: "file"
+    format: ".tif"
+    location: "$PROJECT_DIR/output/orthomosaics/{MODEL_ID}/"
+    naming_pattern: "{MODEL_ID}_full.tif"
+    description: "Full and tiled orthomosaic GeoTIFFs"
+
+  - name: "reports"
+    type: "file"
+    format: ".pdf"
+    location: "$PROJECT_DIR/output/reports/"
+    naming_pattern: "{MODEL_ID}_{hipoly|lopoly}.pdf"
+    description: "Metashape processing reports for hi-poly and lo-poly models"
+
+  - name: "output_psx"
+    type: "file"
+    format: ".psx"
+    location: "$PROJECT_DIR/output/psx/"
+    naming_pattern: "{MODEL_ID}.psx"
+    description: "Final PSX files containing both hi-poly and lo-poly chunks"
+
+# ------------------------------------------------------------------------------
+# PARAMETERS
+# ------------------------------------------------------------------------------
+parameters:
+  - name: "scale_error_threshold"
+    type: "float"
+    default: 0.05
+    description: "Maximum acceptable scale error in meters (0.05 = 50mm generous, 0.009 = 9mm typical)"
+
+  - name: "decimation_factor"
+    type: "integer"
+    default: 10
+    description: "Lo-poly decimation factor (10 = 10% of hi-poly faces)"
+
+  - name: "enable_texture_gpu"
+    type: "boolean"
+    default: false
+    description: "Use GPU for texture generation (can cause OOM on low-VRAM GPUs)"
+
+  - name: "enable_orthomosaic_gpu"
+    type: "boolean"
+    default: true
+    description: "Use GPU for orthomosaic generation"
+
+  - name: "ortho_tile_size"
+    type: "float"
+    default: 1.0
+    description: "Orthomosaic tile size in meters"
+
+# ------------------------------------------------------------------------------
+# RUNTIME REQUIREMENTS
+# ------------------------------------------------------------------------------
+runtime:
+  python_version: "3.9"
+  gpu_required: true
+  external_software:
+    - name: "Agisoft Metashape Pro"
+      version: ">=2.1.1"
+  tested_os:
+    - "Ubuntu 22.04"
+    - "Ubuntu 24.04"
+  dependencies: "requirements.txt"
+  estimated_time: "1-12 hours depending on number and size of models"
+
+# ------------------------------------------------------------------------------
+# CLI INTERFACE
+# ------------------------------------------------------------------------------
+cli:
+  main_script: "src/run_phase2.py"
+  interactive: true
+
+# ------------------------------------------------------------------------------
+# RELATED STUDIES
+# ------------------------------------------------------------------------------
+studies:
+  - "S2_3D_structure"
+
+# ------------------------------------------------------------------------------
+# NOTES
+# ------------------------------------------------------------------------------
+notes: |
+  Phase 2 of the 3D photogrammetry pipeline. Handles:
+  - Automatic scaling with coded target detection (step 2)
+  - Dual model export: hi-poly and lo-poly OBJ with textures (step 3)
+  - Orthomosaic generation: full and tiled GeoTIFFs (step 3)
+  - Frame movement from processing/ to output/ (step 3)
+
+  Prerequisite: Phase 1 (3D_phase1) must be complete and the manual
+  straightening step done before running Phase 2.
+
+  Models that fail automatic scaling can be fixed manually in Metashape GUI.
+  After fixing, edit the tracking CSV (Scale column: FAIL → PASS) and re-run.
+  The module is idempotent — it safely skips already-processed models.
+
+  Step 2 is CPU-only (no GPU needed).
+  Step 3 uses GPU for orthomosaics (configurable) and CPU for texturing (default).

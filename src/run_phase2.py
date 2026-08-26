@@ -44,6 +44,16 @@ METASHAPE_SEARCH_PATHS = [
     "/home/bizon/applications/metashape-pro_2_2_2_amd64/metashape-pro/metashape",
 ]
 
+# Cooperative-pause contract. A step (step2/step3) that sees the pause sentinel
+# exits with this code; we translate that into a PipelinePaused so main() can
+# stop the pipeline gracefully and propagate PAUSE_EXIT_CODE to the VICARIUS
+# runner (which records the run as "paused", not "failed"). Re-running resumes.
+PAUSE_EXIT_CODE = 42
+
+
+class PipelinePaused(Exception):
+    """Raised when a step exits because a pause was requested."""
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -255,6 +265,8 @@ def run_step2(project_dir: Path, metashape_path: str) -> None:
 
     process = subprocess.run(cmd, env=env, cwd=str(GITHUB_REPO_DIR))
 
+    if process.returncode == PAUSE_EXIT_CODE:
+        raise PipelinePaused("Step 2 paused at a model boundary")
     if process.returncode != 0:
         raise RuntimeError(f"Step 2 failed with return code {process.returncode}")
 
@@ -278,6 +290,8 @@ def run_step3(project_dir: Path, metashape_path: str) -> None:
 
     process = subprocess.run(cmd, env=env, cwd=str(GITHUB_REPO_DIR))
 
+    if process.returncode == PAUSE_EXIT_CODE:
+        raise PipelinePaused("Step 3 paused at a model boundary")
     if process.returncode != 0:
         raise RuntimeError(f"Step 3 failed with return code {process.returncode}")
 
@@ -299,12 +313,57 @@ def create_vicarius_run(purpose: str, study: str) -> Path:
     return run_dir
 
 
+def _handle_pause(exc, start_time, start_event):
+    """Log a clean pause and exit with PAUSE_EXIT_CODE (not a failure)."""
+    banner("PHASE 2 PAUSED")
+    print()
+    print(f"  {exc}")
+    print(
+        "  Re-run 3D_phase2 on the same project to resume "
+        "(scaled / exported models are skipped)."
+    )
+    print()
+    if VICARIUS_LOGGING and start_event:
+        try:
+            log = get_log()
+            log.process_end(
+                module="3D_phase2",
+                status="paused",
+                duration_sec=time.time() - start_time,
+                parent_event_id=start_event,
+                notes=str(exc),
+            )
+        except Exception:
+            pass
+    sys.exit(PAUSE_EXIT_CODE)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="3D Phase 2: Automatic Scaling + Dual Model Export + Orthomosaics"
     )
     parser.add_argument(
         "--project", "-p", type=Path, help="Project directory path (from Phase 1)"
+    )
+    parser.add_argument(
+        "--purpose",
+        type=str,
+        default=None,
+        help="Run purpose (Commandment VI). When set, the interactive purpose "
+        "prompt is skipped — the VICARIUS UI form provides this.",
+    )
+    parser.add_argument(
+        "--study",
+        type=str,
+        default=None,
+        help="Associated study tag (e.g., S2_3D_structure). When set, the "
+        "interactive study prompt is skipped.",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip remaining confirmation prompts. Used by the VICARIUS UI "
+        "to run non-interactively when all inputs come from the form.",
     )
     args = parser.parse_args()
 
@@ -365,10 +424,26 @@ def main():
 
     # ---- Purpose and study (Commandment VI) ----
     banner("PURPOSE (Commandment VI)")
-    purpose = input("  Why are you running this? ").strip()
+    if args.purpose:
+        purpose = args.purpose.strip()
+        print(f"  Purpose (from --purpose): {purpose}")
+    elif args.yes:
+        # Non-interactive run (UI/CLI flag_map): never prompt. Falls back to
+        # the default purpose below. See feedback_no_cli_prompts_in_ui.
+        purpose = ""
+    else:
+        purpose = input("  Why are you running this? ").strip()
     if not purpose:
         purpose = "3D Phase 2 processing"
-    study = input("  Associated study (e.g., S2_3D_structure) [blank=none]: ").strip()
+    if args.study is not None:
+        study = args.study.strip()
+        if study:
+            print(f"  Study (from --study): {study}")
+    elif args.yes:
+        # Non-interactive run: no study supplied, no prompt.
+        study = ""
+    else:
+        study = input("  Associated study (e.g., S2_3D_structure) [blank=none]: ").strip()
 
     # ---- Create VICARIUS run ----
     vicarius_run_dir = None
@@ -405,6 +480,8 @@ def main():
     if needs_step2:
         try:
             run_step2(project_dir, metashape_path)
+        except PipelinePaused as e:
+            _handle_pause(e, start_time, start_event)
         except RuntimeError as e:
             print(f"\nERROR: {e}")
             if VICARIUS_LOGGING and start_event:
@@ -445,6 +522,8 @@ def main():
 
         try:
             run_step3(project_dir, metashape_path)
+        except PipelinePaused as e:
+            _handle_pause(e, start_time, start_event)
         except RuntimeError as e:
             print(f"\nERROR: {e}")
             if VICARIUS_LOGGING and start_event:

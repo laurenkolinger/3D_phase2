@@ -5,7 +5,9 @@
 # ==============================================================================
 
 name: "3D_phase2"
-version: "0.1.0"
+display_name: "3D phase 2"
+tags: ["3D"]
+version: "0.2.0"
 description: "Phase 2 of 3D photogrammetry pipeline: automatic scaling, dual model export, and orthomosaic generation"
 author: "Lauren K Olinger"
 created: "2026-02-13"
@@ -27,68 +29,63 @@ inputs:
 # OUTPUTS
 # ------------------------------------------------------------------------------
 outputs:
-  - name: "hipoly_models"
-    type: "file"
-    format: ".obj"
-    location: "$PROJECT_DIR/output/models/{MODEL_ID}/"
-    naming_pattern: "{MODEL_ID}_hipoly.obj"
-    description: "High-polygon 3D models with TIFF textures"
+  - dataset: "3D_phase2_hipoly_models"      # high-poly OBJ models + TIFF textures
+    path_template: "${project_dir}/output/models/{MODEL_ID}/{MODEL_ID}_hipoly.obj"
+    eml: true
 
-  - name: "lopoly_models"
-    type: "file"
-    format: ".obj"
-    location: "$PROJECT_DIR/output/models/{MODEL_ID}/"
-    naming_pattern: "{MODEL_ID}_lopoly.obj"
-    description: "Low-polygon 3D models (decimated 10x) with TIFF textures"
+  - dataset: "3D_phase2_lopoly_models"      # low-poly (10x decimated) OBJ models
+    path_template: "${project_dir}/output/models/{MODEL_ID}/{MODEL_ID}_lopoly.obj"
+    eml: true
 
-  - name: "orthomosaics"
-    type: "file"
-    format: ".tif"
-    location: "$PROJECT_DIR/output/orthomosaics/{MODEL_ID}/"
-    naming_pattern: "{MODEL_ID}_full.tif"
-    description: "Full and tiled orthomosaic GeoTIFFs"
+  - dataset: "3D_phase2_orthomosaics"       # full + tiled orthomosaic GeoTIFFs
+    path_template: "${project_dir}/output/orthomosaics/{MODEL_ID}/{MODEL_ID}_full.tif"
+    eml: true
 
-  - name: "reports"
-    type: "file"
-    format: ".pdf"
-    location: "$PROJECT_DIR/output/reports/"
-    naming_pattern: "{MODEL_ID}_{hipoly|lopoly}.pdf"
-    description: "Metashape processing reports for hi-poly and lo-poly models"
+  - dataset: "3D_phase2_reports"            # Metashape hi/lo-poly PDF reports
+    path_template: "${project_dir}/output/reports/{MODEL_ID}_{hipoly|lopoly}.pdf"
+    eml: true
 
-  - name: "output_psx"
-    type: "file"
-    format: ".psx"
-    location: "$PROJECT_DIR/output/psx/"
-    naming_pattern: "{MODEL_ID}.psx"
-    description: "Final PSX files containing both hi-poly and lo-poly chunks"
+  - dataset: "3D_phase2_output_psx"         # final PSX bundling hi+lo poly chunks
+    path_template: "${project_dir}/output/psx/{MODEL_ID}.psx"
+    eml: true
 
 # ------------------------------------------------------------------------------
 # PARAMETERS
 # ------------------------------------------------------------------------------
+# These are the Phase-2-relevant subset of the shared analysis_params.yaml that
+# lives with the project (created in Phase 1). Each carries `analysis_path`: the
+# dotted key the runner writes the form value into on launch, so editing here
+# updates the project's source-of-truth file (and only these keys; every other
+# phase's params are left untouched). See ui.params_writethrough below.
 parameters:
   - name: "scale_error_threshold"
     type: "float"
     default: 0.05
+    analysis_path: "processing.model_processing.scale_error_threshold"
     description: "Maximum acceptable scale error in meters (0.05 = 50mm generous, 0.009 = 9mm typical)"
 
   - name: "decimation_factor"
     type: "integer"
     default: 10
+    analysis_path: "processing.model_processing.decimation_factor"
     description: "Lo-poly decimation factor (10 = 10% of hi-poly faces)"
 
   - name: "enable_texture_gpu"
     type: "boolean"
     default: false
+    analysis_path: "processing.metashape.defaults.enable_texture_gpu"
     description: "Use GPU for texture generation (can cause OOM on low-VRAM GPUs)"
 
   - name: "enable_orthomosaic_gpu"
     type: "boolean"
     default: true
+    analysis_path: "processing.model_processing.enable_orthomosaic_gpu"
     description: "Use GPU for orthomosaic generation"
 
   - name: "ortho_tile_size"
     type: "float"
     default: 1.0
+    analysis_path: "processing.model_processing.ortho_tile_size"
     description: "Orthomosaic tile size in meters"
 
 # ------------------------------------------------------------------------------
@@ -112,6 +109,51 @@ runtime:
 cli:
   main_script: "src/run_phase2.py"
   interactive: true
+  # Non-interactive flag mapping for the VICARIUS UI. Every prompt the
+  # bare-shell flow fires is gated by these flags, so a UI-launched run
+  # never asks questions in the spawned terminal. (See
+  # feedback_no_cli_prompts_in_ui memory.) Phase 2 has no separate input
+  # dir; the project dir is both input AND output, so output_flag receives
+  # the form's "Output directory" value.
+  flag_map:
+    output_flag: "--project"
+    purpose_flag: "--purpose"
+    yes_flag: "--yes"
+
+# ------------------------------------------------------------------------------
+# UI FIELD LABELS + BEHAVIOR
+# ------------------------------------------------------------------------------
+# Phase 2 takes a single directory: the Phase 1 project workspace. There is no
+# separate "output dir" — output lands in $PROJECT_DIR/output/, baked in. So we
+# hide the generic Input field and relabel the (project) directory field.
+#
+# run_mode: terminal      -> only the "Run in terminal" launch is offered; the
+#                            in-page SSE run button is hidden (multi-hour
+#                            Metashape runs should not be tied to a browser tab).
+# params_writethrough: true -> the curated `parameters:` fieldset is the single
+#                            param surface (the full analysis_params tree is
+#                            hidden); on launch the runner overlays those values
+#                            into <project>/analysis_params.yaml.
+ui:
+  hide_input: true
+  output_label: "Project directory (from Phase 1)"
+  output_help: |
+    The Phase 1 project workspace. Phase 2 reads its PSX files
+    (processing/psxraw/), tracking CSV (status_*.csv), and analysis_params.yaml
+    from here, and writes results into output/ inside it. There is no separate
+    output directory to set — it is baked into the project.
+  run_mode: "terminal"
+  params_writethrough: true
+  # Cooperative pause: step2/step3 poll a sentinel file at model boundaries, so
+  # the runner page shows Pause/Resume. Pause finishes the current model, saves,
+  # and stops cleanly (frees the GPU + project lock); Resume re-launches and the
+  # idempotent steps continue. Also wired into the batch queue (/queue).
+  supports_pause: true
+  # Scaling review: shows a "Scaling review" button that opens a popup walking
+  # the manual-scaling steps for models that failed auto-scaling, and writes the
+  # Scale column (FAIL -> PASS) in this project's status_*.csv so the next run
+  # exports them. Also surfaced per-job on the queue page.
+  scaling_review: true
 
 # ------------------------------------------------------------------------------
 # RELATED STUDIES

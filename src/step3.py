@@ -12,6 +12,7 @@ Processes: Only chunks where Scale=PASS
 """
 
 import os
+import sys
 import logging
 import Metashape
 import pandas as pd
@@ -38,10 +39,42 @@ logging.basicConfig(
     ]
 )
 
+# Cooperative-pause contract (shared across step1/step2/step3 + run_phaseN.py +
+# the VICARIUS runner). A sentinel file in the project root requests a pause; we
+# honor it only at safe model/PSX boundaries (after each chunk's outputs are
+# written and the tracking CSV marks Scale=DONE), then exit with PAUSE_EXIT_CODE
+# so the orchestrator treats it as a clean pause. Re-running resumes (DONE
+# chunks are skipped). Step 3 holds no project lock, so a paused exit is clean.
+PAUSE_EXIT_CODE = 42
+PAUSE_SENTINEL = ".pause_requested"
+
+
+def pause_requested():
+    """True when a pause sentinel file exists in the project root."""
+    return os.path.exists(os.path.join(DIRECTORIES["base"], PAUSE_SENTINEL))
+
+
+def checkpoint_pause(where, save_fn=None):
+    """At a safe boundary: if a pause was requested, persist + exit cleanly."""
+    if not pause_requested():
+        return
+    logging.info(f"PAUSE requested - stopping cleanly at boundary: {where}")
+    if save_fn is not None:
+        try:
+            save_fn()
+        except Exception as exc:  # pragma: no cover - best-effort flush
+            logging.warning(f"pause: save before exit failed: {exc}")
+    logging.info(
+        "Paused. Re-run this module on the same project to resume "
+        "(DONE models are skipped)."
+    )
+    sys.exit(PAUSE_EXIT_CODE)
+
+
 def export_hipoly_model(chunk, model_id, base_output_dir, config):
     """
     Export high-poly model with texture.
-    
+
     Args:
         chunk (Metashape.Chunk): The chunk to export
         model_id (str): Clean model ID
@@ -339,6 +372,7 @@ def build_and_export_orthomosaics(chunk, model_id, base_output_dir, config):
         os.makedirs(ortho_dir, exist_ok=True)
         
         compression = Metashape.ImageCompression()
+        compression.tiff_big = True
         compression.tiff_tiled = True
         compression.tiff_overviews = True
         
@@ -496,12 +530,6 @@ def process_chunk(chunk, doc, base_output_dir, config):
             temp_doc = Metashape.Document()
             temp_doc.open(output_psx_path, read_only=False)
             
-            # Calculate relative path from PSX location to frames
-            # PSX is in: output/psx/{model_id}.psx
-            # Frames are in: output/frames/{model_id}/
-            # Relative path: ../frames/{model_id}/
-            relative_frames_dir = os.path.join("..", "frames", model_id)
-            
             paths_updated = 0
             # For each chunk in the document (hipoly and lopoly)
             for temp_chunk in temp_doc.chunks:
@@ -510,8 +538,8 @@ def process_chunk(chunk, doc, base_output_dir, config):
                     if camera.photo and camera.photo.path:
                         # Get filename from old path
                         photo_filename = os.path.basename(camera.photo.path)
-                        # Construct new RELATIVE path
-                        new_photo_path = os.path.join(relative_frames_dir, photo_filename)
+                        # Construct absolute path to moved frames location
+                        new_photo_path = os.path.join(dest_frames, photo_filename)
                         # Update the path using Metashape API
                         camera.photo.open(new_photo_path)
                         paths_updated += 1
@@ -567,13 +595,23 @@ def main():
     skipped_count = 0
     
     for psx_file in psx_files:
+        # Pause boundary: the previous PSX was saved + closed here. No open doc.
+        checkpoint_pause(f"before PSX {psx_file}")
+
         psx_path = os.path.join(psxraw_dir, psx_file)
         logging.info(f"\nProcessing PSX file: {psx_file}")
-        
+
         doc = Metashape.Document()
         doc.open(psx_path, read_only=False)
-        
+
         for chunk in doc.chunks:
+            # Pause boundary inside a PSX: each finished chunk has its exports on
+            # disk + Scale=DONE in the CSV; flush the PSX (photo-path relinks)
+            # before exiting so it matches the DONE rows.
+            checkpoint_pause(
+                f"before chunk {chunk.label} in {psx_file}",
+                save_fn=doc.save,
+            )
             try:
                 if process_chunk(chunk, doc, project_dir, config):
                     processed_count += 1

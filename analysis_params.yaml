@@ -122,7 +122,7 @@ processing:
       save_alpha: true                # Save alpha channel
       save_world: true                # Save world file
       compression: "LZW"              # Compression type: None, LZW, JPEG, Packbits
-      export_resolution: 0.0005       # resolution of export 
+      export_resolution: 0             # resolution of export (0 = native orthomosaic resolution)
       ortho_tile_size: 1              # size of ortho tiles (in m) 
  
     model_export:

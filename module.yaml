@@ -1,182 +1,182 @@
 # ==============================================================================
-# MODULE INTERFACE DEFINITION
+# MODULE INTERFACE DEFINITION: 3D_phase2 (VOYAGER 2)
 # ==============================================================================
-# 3D_phase2 - Automatic Scaling + Dual Model Export + Orthomosaics
+# Voyager 2 exports the delivered products of one edited transect: DEM, full
+# resolution orthomosaic (one BigTIFF per timepoint on the transect's shared
+# frame), textured OBJ, markers CSV for VIGIL, report, preview, the Voyager 2
+# psx and the VIGIL manifest. The driver launches it on a local copy it pulled
+# back from the Shelf; tools/voyager2_test_run.py launches a test run on a copy
+# in the Voyager 2 stage. Spec:
+# /mnt/rip/vicarius_drive/docs/superpowers/specs/2026-09-26-chain-d-voyager2-and-space-guard-design.md
 # ==============================================================================
 
 name: "3D_phase2"
-display_name: "3D phase 2"
-tags: ["3D"]
-version: "0.2.0"
-description: "Phase 2 of 3D photogrammetry pipeline: automatic scaling, dual model export, and orthomosaic generation"
+display_name: "VOYAGER 2"
+tags: ["3D", "TCRMP"]
+version: "1.0.0"
+description: "Exports the delivered products of an edited TCRMP transect: DEM, full resolution orthomosaic, textured OBJ, markers for VIGIL, reports and the Voyager 2 project"
 author: "Lauren K Olinger"
 created: "2026-02-13"
 
 type: "process"
 
-# ------------------------------------------------------------------------------
-# INPUTS
-# ------------------------------------------------------------------------------
 inputs:
-  - name: "project_directory"
+  - name: "processing_folder"
     type: "directory"
-    formats: [".psx", ".yaml", ".csv"]
-    location: "user-specified (from Phase 1)"
+    formats: [".psx"]
+    location: "registry-selected: the rows' processing_location, a driver copy at <voyager2_stage_root>/batch_v2_<stamp>/turn<NNN>/ (or a test copy at <voyager2_stage_root>/test_<stamp>/); never an Edit bench folder"
     required: true
-    description: "PROJECT_DIR from Phase 1 containing PSX files, analysis_params.yaml, and tracking CSV"
+    description: "The transect's processing folder {SITE}_{T#}_3D holding the edited psx; Voyager 2 opens it writable and never deposits it."
 
-# ------------------------------------------------------------------------------
-# OUTPUTS
-# ------------------------------------------------------------------------------
+# Every product is written into {SITE}_{T#}_3doutput beside the processing folder.
 outputs:
-  - dataset: "3D_phase2_hipoly_models"      # high-poly OBJ models + TIFF textures
-    path_template: "${project_dir}/output/models/{MODEL_ID}/{MODEL_ID}_hipoly.obj"
+  - dataset: "3D_phase2_orthomosaics"
+    path_template: "${output_folder}/ortho/{readable_id}/{readable_id}_ortho.tif"
+    eml: true
+  - dataset: "3D_phase2_dem_rasters"
+    path_template: "${output_folder}/dems/{readable_id}/{readable_id}_dem.tif"
+    eml: true
+  - dataset: "3D_phase2_hipoly_models"
+    path_template: "${output_folder}/models/{readable_id}/{readable_id}.obj"
+    eml: true
+  - dataset: "3D_phase2_markers"
+    path_template: "${output_folder}/markers/{readable_id}_markers.csv"
+    eml: true
+  - dataset: "3D_phase2_reports"
+    path_template: "${output_folder}/reports/{readable_id}_step2.pdf"
+    eml: true
+  - dataset: "3D_phase2_previews"
+    path_template: "${output_folder}/previews/{readable_id}_preview.jpg"
+    eml: true
+  - dataset: "3D_phase2_output_psx"
+    path_template: "${output_folder}/psx/{psx_stem}_voyager2.psx"
+    eml: true
+  - dataset: "3D_phase2_vigil_manifest"
+    path_template: "${output_folder}/vigil_manifest.json"
     eml: true
 
-  - dataset: "3D_phase2_lopoly_models"      # low-poly (10x decimated) OBJ models
-    path_template: "${project_dir}/output/models/{MODEL_ID}/{MODEL_ID}_lopoly.obj"
-    eml: true
-
-  - dataset: "3D_phase2_orthomosaics"       # full + tiled orthomosaic GeoTIFFs
-    path_template: "${project_dir}/output/orthomosaics/{MODEL_ID}/{MODEL_ID}_full.tif"
-    eml: true
-
-  - dataset: "3D_phase2_reports"            # Metashape hi/lo-poly PDF reports
-    path_template: "${project_dir}/output/reports/{MODEL_ID}_{hipoly|lopoly}.pdf"
-    eml: true
-
-  - dataset: "3D_phase2_output_psx"         # final PSX bundling hi+lo poly chunks
-    path_template: "${project_dir}/output/psx/{MODEL_ID}.psx"
-    eml: true
-
-# ------------------------------------------------------------------------------
-# PARAMETERS
-# ------------------------------------------------------------------------------
-# These are the Phase-2-relevant subset of the shared analysis_params.yaml that
-# lives with the project (created in Phase 1). Each carries `analysis_path`: the
-# dotted key the runner writes the form value into on launch, so editing here
-# updates the project's source-of-truth file (and only these keys; every other
-# phase's params are left untouched). See ui.params_writethrough below.
+# Hidden parameters: the driver (or the test-run tool) fills every one; the
+# form never shows them to a person. Each still carries a tooltip for the
+# metadata overlay.
 parameters:
-  - name: "scale_error_threshold"
-    type: "float"
-    default: 0.05
-    analysis_path: "processing.model_processing.scale_error_threshold"
-    description: "Maximum acceptable scale error in meters (0.05 = 50mm generous, 0.009 = 9mm typical)"
-
-  - name: "decimation_factor"
-    type: "integer"
-    default: 10
-    analysis_path: "processing.model_processing.decimation_factor"
-    description: "Lo-poly decimation factor (10 = 10% of hi-poly faces)"
-
-  - name: "enable_texture_gpu"
+  - name: "ids"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes the readable ids of the transect, comma separated. VOYAGER 2 processes every one of them in one run."
+  - name: "site"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes the site code with the transect instead of ids. VOYAGER 2 then takes every registry row of that transect."
+  - name: "transect"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes the transect code with the site. VOYAGER 2 refuses a run given both ids and a site."
+  - name: "run_id"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes the batch run id. VOYAGER 2 prints it in every report and records it in the manifest and the row facts."
+  - name: "run_dir"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes the run folder it minted under the module's inprocess folder. VOYAGER 2 keeps the run's project.json there and refuses any other folder."
+  - name: "params_version"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes the voyagerparams voyager2 version chosen in the setup window. VOYAGER 2 records it with every product."
+  - name: "params_file"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes the path of that version file. VOYAGER 2 overlays its voyager2 block on the module defaults in config/voyager2_defaults.yaml and refuses an unknown key."
+  - name: "limit_scale_mm"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes the scale error limit in mm recorded in the manual edit settings. VOYAGER 2 classifies each timepoint's re-measured scale against it and never refuses on it."
+  - name: "limit_scale_pct"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes the scale error limit in percent of the bar length. A timepoint over both limits is recorded as over_limits."
+  - name: "limit_spread_mm"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes the alignment spread limit in mm. VOYAGER 2 records it beside each timepoint's measured spread for VIGIL."
+  - name: "settings_saved_at"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes when those limits were saved. VOYAGER 2 prints it in the report and the manifest so a reader knows which settings applied."
+  - name: "settings_saved_by"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes the initials that saved those limits. VOYAGER 2 records them in the run's parameters copy."
+  - name: "shelf_source"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The driver passes the Shelf path it pulled the processing folder from (pullbacks[].shelf). VOYAGER 2 records it as processing_folder in vigil_manifest.json and PROCESSING_FOLDER.txt, because the local copy is removed after the deposit, and refuses a driver run without it."
+  - name: "cpu_only"
     type: "boolean"
     default: false
-    analysis_path: "processing.metashape.defaults.enable_texture_gpu"
-    description: "Use GPU for texture generation (can cause OOM on low-VRAM GPUs)"
-
-  - name: "enable_orthomosaic_gpu"
+    hidden: true
+    description: "Tick this to run every Metashape build on the CPU. VOYAGER 2 then sets the GPU mask to 0, takes no GPU claim, and refuses to start while the machine lacks the memory the GPU ladder names."
+  - name: "force"
     type: "boolean"
-    default: true
-    analysis_path: "processing.model_processing.enable_orthomosaic_gpu"
-    description: "Use GPU for orthomosaic generation"
+    default: false
+    hidden: true
+    description: "Tick this to rebuild every product an earlier run made. VOYAGER 2 otherwise reuses each product whose files still match its record, and a relaunch in the same run folder keeps what that run already rebuilt either way."
 
-  - name: "ortho_tile_size"
-    type: "float"
-    default: 1.0
-    analysis_path: "processing.model_processing.ortho_tile_size"
-    description: "Orthomosaic tile size in meters"
-
-# ------------------------------------------------------------------------------
-# RUNTIME REQUIREMENTS
-# ------------------------------------------------------------------------------
 runtime:
-  python_version: "3.9"
-  gpu_required: true
+  python_version: "3.10"
+  gpu_required: false
   external_software:
     - name: "Agisoft Metashape Pro"
-      version: ">=2.1.1"
+      version: ">=2.2.2"
   tested_os:
-    - "Ubuntu 22.04"
     - "Ubuntu 24.04"
   dependencies: "requirements.txt"
-  estimated_time: "1-12 hours depending on number and size of models"
+  estimated_time: "about 4 hours per four-timepoint transect on the CPU at native resolution (MRS_T1, 14,435 s)"
 
-# ------------------------------------------------------------------------------
-# CLI INTERFACE
-# ------------------------------------------------------------------------------
+# cli.interactive: true is what makes the desktop runner honour flag_map
+# (vicarius_ui_os/runner.py _build_argv); nothing in run_phase2.py prompts.
 cli:
   main_script: "src/run_phase2.py"
   interactive: true
-  # Non-interactive flag mapping for the VICARIUS UI. Every prompt the
-  # bare-shell flow fires is gated by these flags, so a UI-launched run
-  # never asks questions in the spawned terminal. (See
-  # feedback_no_cli_prompts_in_ui memory.) Phase 2 has no separate input
-  # dir; the project dir is both input AND output, so output_flag receives
-  # the form's "Output directory" value.
   flag_map:
-    output_flag: "--project"
     purpose_flag: "--purpose"
     yes_flag: "--yes"
+    ids_flag: "--ids"
+    site_flag: "--site"
+    transect_flag: "--transect"
+    run_id_flag: "--run-id"
+    run_dir_flag: "--run-dir"
+    params_version_flag: "--params-version"
+    params_file_flag: "--params-file"
+    limit_scale_mm_flag: "--limit-scale-mm"
+    limit_scale_pct_flag: "--limit-scale-pct"
+    limit_spread_mm_flag: "--limit-spread-mm"
+    settings_saved_at_flag: "--settings-saved-at"
+    settings_saved_by_flag: "--settings-saved-by"
+    shelf_source_flag: "--shelf-source"
+    cpu_only_flag: "--cpu-only"
+    force_flag: "--force"
 
-# ------------------------------------------------------------------------------
-# UI FIELD LABELS + BEHAVIOR
-# ------------------------------------------------------------------------------
-# Phase 2 takes a single directory: the Phase 1 project workspace. There is no
-# separate "output dir" — output lands in $PROJECT_DIR/output/, baked in. So we
-# hide the generic Input field and relabel the (project) directory field.
-#
-# run_mode: terminal      -> only the "Run in terminal" launch is offered; the
-#                            in-page SSE run button is hidden (multi-hour
-#                            Metashape runs should not be tied to a browser tab).
-# params_writethrough: true -> the curated `parameters:` fieldset is the single
-#                            param surface (the full analysis_params tree is
-#                            hidden); on launch the runner overlays those values
-#                            into <project>/analysis_params.yaml.
 ui:
-  hide_input: true
-  output_label: "Project directory (from Phase 1)"
-  output_help: |
-    The Phase 1 project workspace. Phase 2 reads its PSX files
-    (processing/psxraw/), tracking CSV (status_*.csv), and analysis_params.yaml
-    from here, and writes results into output/ inside it. There is no separate
-    output directory to set — it is baked into the project.
+  style: "voyager2"
   run_mode: "terminal"
-  params_writethrough: true
-  # Cooperative pause: step2/step3 poll a sentinel file at model boundaries, so
-  # the runner page shows Pause/Resume. Pause finishes the current model, saves,
-  # and stops cleanly (frees the GPU + project lock); Resume re-launches and the
-  # idempotent steps continue. Also wired into the batch queue (/queue).
+  # Cooperative pause: step2_export.py checks <processing folder>/.pause_requested
+  # at every chunk boundary and exits 42; the runner records the run as paused
+  # and a relaunch resumes, reusing every verified product.
   supports_pause: true
-  # Scaling review: shows a "Scaling review" button that opens a popup walking
-  # the manual-scaling steps for models that failed auto-scaling, and writes the
-  # Scale column (FAIL -> PASS) in this project's status_*.csv so the next run
-  # exports them. Also surfaced per-job on the queue page.
-  scaling_review: true
 
-# ------------------------------------------------------------------------------
-# RELATED STUDIES
-# ------------------------------------------------------------------------------
 studies:
   - "S2_3D_structure"
-
-# ------------------------------------------------------------------------------
-# NOTES
-# ------------------------------------------------------------------------------
-notes: |
-  Phase 2 of the 3D photogrammetry pipeline. Handles:
-  - Automatic scaling with coded target detection (step 2)
-  - Dual model export: hi-poly and lo-poly OBJ with textures (step 3)
-  - Orthomosaic generation: full and tiled GeoTIFFs (step 3)
-  - Frame movement from processing/ to output/ (step 3)
-
-  Prerequisite: Phase 1 (3D_phase1) must be complete and the manual
-  straightening step done before running Phase 2.
-
-  Models that fail automatic scaling can be fixed manually in Metashape GUI.
-  After fixing, edit the tracking CSV (Scale column: FAIL → PASS) and re-run.
-  The module is idempotent — it safely skips already-processed models.
-
-  Step 2 is CPU-only (no GPU needed).
-  Step 3 uses GPU for orthomosaics (configurable) and CPU for texturing (default).

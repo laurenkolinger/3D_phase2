@@ -1,0 +1,44 @@
+# Voyager 2 parameters shipped with the module: the values a run uses when
+# no voyagerparams version file is given (--params-file). A version file
+# carries the same `voyager2:` block and may set any subset of these keys; an
+# unknown key is refused. Everything Voyager 2 reads at run time is here, so
+# nothing about the products is fixed in the code except the one-file BigTIFF
+# pattern (BigTIFF, tiled, overviews, LZW, never split in blocks).
+voyager2:
+  min_free_disk_gb: 200              # free space kept on the output disk after each heavy write; 0 disables
+  # Space estimates per timepoint, from the MRS_T1 test run of 2026-09-27 (measured mean times 1.25,
+  # rounded up to the next 10 GB): the products plus the timepoint's share of the Voyager 2 psx
+  # (34.9 GB of products and a psx of about 6.5 GB over four timepoints), and the orthomosaic asset
+  # each build adds to the working copy on the stage (932.6 GB over four timepoints, up to 394 GB).
+  # The check before each orthomosaic build asks for the working estimate above the floor, so a
+  # timepoint larger than the mean (394 GB against 300) eats into min_free_disk_gb by the difference.
+  output_estimate_gb_per_timepoint: 20
+  working_estimate_gb_per_timepoint: 300
+  compute:
+    gpu_mask: 0                      # Metashape.app.gpu_mask: 0 = CPU only (no card is touched); a bit mask of cards otherwise
+    min_available_gb: 40             # system memory (MemAvailable) a CPU run needs at start; beside a manual edit window, gpu_ladder.yaml's beside_editor_min_available_gb when larger
+  dem:
+    source: model                    # model = rebuilt from the edited mesh; step1_elevation = the elevation asset Voyager 1 built
+    resolution_mm: 0                 # 0 = the DEM's own native resolution; a positive value = that pixel size in mm
+  orthomosaic:
+    resolution_mm: 0                 # 0 = each timepoint at its own full native resolution; a positive value = that one resolution for every timepoint
+    surface: model                   # model = draped on the mesh (full resolution); elevation = on the DEM (capped at the DEM pixel size)
+    blending_mode: MosaicBlending
+    fill_holes: true
+    ghosting_filter: false
+    cull_faces: false
+    refine_seamlines: false
+  model_export:
+    texture_format: TIFF
+    save_texture: true
+    save_uv: true
+    save_normals: true
+    save_colors: false
+  report:
+    enabled: true
+  preview:
+    max_side_px: 2048
+  psx:
+    save: true                       # write the Voyager 2 psx into psx/ of the output folder
+    keep_ortho_and_dem: false        # true keeps every orthomosaic and DEM asset in the saved psx (939 GB for MRS_T1)
+    upload_cap_gb: 50                # a saved psx above this is reported by the test-run tool and refused by the test deposit without --allow-large-psx

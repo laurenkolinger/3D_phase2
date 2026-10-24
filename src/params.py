@@ -1,0 +1,142 @@
+"""
+Module: params.py
+Purpose: Load and validate Voyager 2's parameters: the module defaults in
+    config/voyager2_defaults.yaml, overlaid by the `voyager2:` block of a
+    voyagerparams version file when one is given.
+Inputs: the defaults file and an optional params file path.
+Outputs: one plain dict with every key validated, plus the version string the
+    params file declares in its header comment.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import yaml
+
+MODULE_ROOT = Path(__file__).resolve().parents[1]
+DEFAULTS_PATH = MODULE_ROOT / "config" / "voyager2_defaults.yaml"
+BLOCK = "voyager2"
+VERSION_LINE = re.compile(r"^#\s*params_version:\s*(\S+)\s*$", re.MULTILINE)
+MAX_PREVIEW_SIDE_PX = 16384
+MIN_PREVIEW_SIDE_PX = 64
+MAX_GPU_MASK = 2 ** 16 - 1
+
+CHOICES = {
+    ("dem", "source"): ("model", "step1_elevation"),
+    ("orthomosaic", "surface"): ("model", "elevation"),
+    ("orthomosaic", "blending_mode"): ("MosaicBlending", "AverageBlending", "DisabledBlending"),
+    ("model_export", "texture_format"): ("TIFF", "PNG", "JPEG"),
+}
+NON_NEGATIVE = {("min_free_disk_gb",), ("compute", "min_available_gb"), ("dem", "resolution_mm"),
+                ("orthomosaic", "resolution_mm")}
+POSITIVE = {("output_estimate_gb_per_timepoint",), ("working_estimate_gb_per_timepoint",), ("psx", "upload_cap_gb")}
+GB = 1_000_000_000
+
+
+class ParamsError(ValueError):
+    """A parameter file that cannot be used; the message names the key and the file."""
+
+
+def _load_yaml(path: Path) -> dict:
+    """Parse a YAML file into a dict, raising ParamsError with the path on any failure."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ParamsError(f"the parameter file {path} cannot be read: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get(BLOCK), dict):
+        raise ParamsError(f"the parameter file {path} has no `{BLOCK}:` block")
+    return data[BLOCK]
+
+
+def _overlay(base: dict, override: dict, where: str, path: Path) -> dict:
+    """Copy `base` with every key of `override` applied; an unknown key or a type change is refused."""
+    merged = dict(base)
+    for key, value in override.items():
+        dotted = f"{where}{key}"
+        if key not in base:
+            raise ParamsError(f"{path}: unknown Voyager 2 parameter {dotted}")
+        if isinstance(base[key], dict):
+            if not isinstance(value, dict):
+                raise ParamsError(f"{path}: {dotted} must be a block of keys")
+            merged[key] = _overlay(base[key], value, dotted + ".", path)
+            continue
+        if isinstance(base[key], bool) != isinstance(value, bool):
+            raise ParamsError(f"{path}: {dotted} must be true or false like its default")
+        if not isinstance(value, type(base[key])) and not (
+                isinstance(base[key], (int, float)) and isinstance(value, (int, float))):
+            raise ParamsError(f"{path}: {dotted} must be a {type(base[key]).__name__}")
+        merged[key] = value
+    return merged
+
+
+def _get(params: dict, keys: tuple):
+    """The value at a key path."""
+    value = params
+    for key in keys:
+        value = value[key]
+    return value
+
+
+def _validate(params: dict, path: Path) -> None:
+    """Range and choice checks on the merged parameters."""
+    for keys, allowed in CHOICES.items():
+        if _get(params, keys) not in allowed:
+            raise ParamsError(f"{path}: {'.'.join(keys)} must be one of {', '.join(allowed)}")
+    for keys in NON_NEGATIVE | POSITIVE:
+        value = _get(params, keys)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or (
+                keys in POSITIVE and value == 0):
+            rule = "above zero" if keys in POSITIVE else "zero or more"
+            raise ParamsError(f"{path}: {'.'.join(keys)} must be a number {rule}, got {value!r}")
+    mask = params["compute"]["gpu_mask"]
+    if isinstance(mask, bool) or not isinstance(mask, int) or not 0 <= mask <= MAX_GPU_MASK:
+        raise ParamsError(f"{path}: compute.gpu_mask must be a whole number from 0 to {MAX_GPU_MASK}")
+    side = params["preview"]["max_side_px"]
+    if isinstance(side, bool) or not isinstance(side, int) or not MIN_PREVIEW_SIDE_PX <= side <= MAX_PREVIEW_SIDE_PX:
+        raise ParamsError(f"{path}: preview.max_side_px must be a whole number from "
+                          f"{MIN_PREVIEW_SIDE_PX} to {MAX_PREVIEW_SIDE_PX}")
+
+
+def run_estimate_bytes(params: dict, timepoints: int) -> int:
+    """The free space a run over `timepoints` needs before it starts, in bytes.
+
+    Each timepoint needs room for its products and its share of the saved
+    psx (output_estimate_gb_per_timepoint) plus the orthomosaic asset its
+    build adds to the working copy on the stage
+    (working_estimate_gb_per_timepoint).
+
+    Raises:
+        ValueError: for a timepoint count that is not a whole number 0 or more.
+    """
+    if isinstance(timepoints, bool) or not isinstance(timepoints, int) or timepoints < 0:
+        raise ValueError(f"the timepoint count must be a whole number 0 or more, got {timepoints!r}")
+    per_timepoint = params["output_estimate_gb_per_timepoint"] + params["working_estimate_gb_per_timepoint"]
+    return int(timepoints * per_timepoint * GB)
+
+
+def load(params_file=None, defaults_path: Path = DEFAULTS_PATH) -> tuple:
+    """The validated parameters and the version they came from.
+
+    Parameters:
+        params_file: a voyagerparams version file, or None for the defaults.
+        defaults_path: the module defaults (tests pass another).
+
+    Returns:
+        (params dict, version string): the version is the file's
+        `# params_version:` header, "module-defaults" without a file, or
+        "custom" when the file carries no header.
+
+    Raises:
+        ParamsError: for an unreadable file, a missing block, an unknown key,
+            a wrong type, or a value out of range.
+    """
+    defaults = _load_yaml(Path(defaults_path))
+    if params_file is None:
+        _validate(defaults, Path(defaults_path))
+        return defaults, "module-defaults"
+    path = Path(params_file)
+    merged = _overlay(defaults, _load_yaml(path), "", path)
+    _validate(merged, path)
+    match = VERSION_LINE.search(path.read_text(encoding="utf-8"))
+    return merged, (match.group(1) if match else "custom")

@@ -1,262 +1,182 @@
-# 3D phase 2 (`3D_phase2`)
+# VOYAGER 2 (3D_phase2)
 
-Scales and exports the draft reconstructions from Phase 1: it auto-scales each 3D model against its coded targets, then exports hi-poly and lo-poly meshes, orthomosaics, reports, and a final project, for a reef survey operator finishing the photogrammetry pipeline.
-
-- Tags: 3D | Version: 0.2.0 | Status: active | Owner: Lauren K Olinger
-- Repo: `vicarius/modules/3D_phase2/github_repo` (upstream project https://github.com/laurenkolinger/3D_vicarius) | Related studies: S2_3D_structure
+Version 1.0.0. Tags: 3D, TCRMP. Spec: `/mnt/rip/vicarius_drive/docs/superpowers/specs/2026-09-26-chain-d-voyager2-and-space-guard-design.md` (Amendment 1 governs). Contract inherited from Voyager 1: `/mnt/rip/vicarius_drive/vicarius/modules/3D_phase_1/STEP2_HANDOFF.md`.
 
 ## What it does and why it exists
 
-3D_phase2 is the second half of the VICARIUS reef photogrammetry pipeline. It takes the Phase 1 project workspace after a person has straightened and cropped every model by hand in the Metashape GUI, and it drives a headless Metashape to finish two jobs. Step 2 scales each reconstruction to true metric size by detecting the coded targets in the scene, adding scale bars of known length, applying the transform, and checking the residual scale error. Step 3 exports each scaled model as a high-polygon OBJ and a decimated low-polygon OBJ, builds an orthomosaic, writes Metashape PDF reports, saves a per-model project, and moves the source frames into the output tree.
+Voyager 2 turns one manually edited TCRMP transect into its delivered products. The manual edit leaves one Metashape project (psx) per transect, one chunk per timepoint, straightened, cropped, scaled and placed in one shared frame. Voyager 2 opens that project, re-measures every chunk, rebuilds each chunk's DEM from its edited mesh, and exports per timepoint:
 
-The module exists because Phase 1 stops at unscaled draft reconstructions. A draft model has correct geometry but arbitrary size, so no distance measured on it is meaningful until step 2 scales it. Downstream segmentation also needs standardized exports, and a working Metashape chunk does not serve it. Step 2 supplies the scale and step 3 supplies the exports, so the workspace leaves this module ready for measurement and for the reef point segmentation stage.
+- the orthomosaic at full native resolution, as one BigTIFF GeoTIFF (never split into blocks), over the transect's shared frame so every timepoint overlays in metres;
+- the DEM, float metres, over the same frame;
+- the textured OBJ model;
+- the markers CSV VIGIL uses to place the Metashape alignment markers on each orthomosaic;
+- the Metashape report, plus a copy of the manual edit build report;
+- an 8-bit JPEG preview.
 
-An operator runs 3D_phase2 once per field collection, after Phase 1 has completed cleanly and after the mandatory manual straighten-and-crop pass in the desktop GUI. The run is long. A single run takes an estimated 1 to 12 hours depending on the number and size of the models, so the module launches only as a terminal run and never as an in-browser stream tied to a tab. The run also tolerates interruption: step 2 skips models already scaled and step 3 skips models already exported, so re-running the same workspace resumes the earlier work and does not repeat it.
-
-Two design choices reflect real incidents. Version 0.2.0 rebuilt step 2 to iterate from the tracking CSV instead of the directory listing, take the shared project lock, and finish with a completeness sweep, after the 2026-05 FLC T6 incident in which two runs raced on one project and left a row in an unrecoverable state. The failure-recovery path stays deliberately manual: the operator fixes a model that fails automatic scaling by hand in the Metashape GUI, marks it back to PASS in the tracking CSV, and the next run picks it up.
+Per transect it also writes the Voyager 2 psx and `vigil_manifest.json`, the file VIGIL builds a study from. The orthomosaics are the product the last VIGIL step pulls down in bulk.
 
 ## Where it sits in the pipeline
 
-The VICARIUS survey chain runs bag_metashape_export -> 3D_phase1 -> 3D_phase2 -> reef_point_seg. This module is the second Metashape stage in that chain.
-
-Upstream, 3D_phase2 consumes the project workspace that 3D_phase1 produces: the draft Metashape projects under `processing/psxraw/`, the shared `analysis_params.yaml`, the `status_{PROJECT_NAME}.csv` tracking file, and the Python 3.9 virtual environment that Phase 1 built at `.venv/`. Between the two phases sits a manual gate. A person opens each project in the Metashape GUI and straightens and crops every model. This module starts only on a workspace that went through Phase 1, and it can only scale models the operator has finished.
-
-Downstream, the direct consumer is the reef point segmentation work in the survey chain, which reads the scaled orthomosaics and models this module exports. The handoff between Phase 1 and Phase 2 is the workspace plus the shared tracking CSV. Phase 1 writes the Step 0 and Step 1 columns; Phase 2 reads the Step 1 columns and writes the `Scale`, `Scale Error (m)`, `Step 2 complete`, `Step 3 complete`, `Step 3 processing time`, and `Cameras Removed` columns.
+Voyager 1 (`3D_phase_1`) builds the psx; the manual edit module straightens and uploads it to the Shelf; the driver pulls it back into the Voyager 2 stage and launches Voyager 2 (a later milestone of the chain); the driver deposits the output folder beside the processing folder on the Shelf; VIGIL (`tagfab`) reads the manifest. Voyager 2 never writes a `manual_edit_*` registry cell and never uploads anything itself.
 
 ## Inputs
 
-The module takes one input: the Phase 1 project workspace directory. The runner validates it at startup and stops the run when a required piece is missing.
+- One processing folder `{SITE}_{T#}_3D` holding exactly one top-level psx. A real run takes it from the rows' `processing_location`, which must be a driver copy at `<Voyager 2 stage>/batch_v2_<YYYYMMDD-HHMMSS>/turn<NNN>/{SITE}_{T#}_3D`: a Shelf string such as `146.226.147.140:/volume6/...`, any folder outside such a turn, a path through a symbolic link, and anything on the Edit bench (the manual edit setting `edit_bench_default`, else `<defaults.workbench_root>/editbench`) are refused. A real run also needs `--shelf-source`, a Shelf string such as `146.226.147.140:/volume6/.../{SITE}_{T#}_3D` whose last path segment must match the processing folder's own directory name: it is the transect's `processing_location` row value, read before the driver's pull overwrites that cell with the local copy path, through `/mnt/rip/vicarius_drive/vicarius/modules/3D_phase2/github_repo/src/registry_client.py` or the atlas. A test run takes `--source-folder <Voyager 2 stage>/test_<YYYYMMDD-HHMMSS>/{SITE}_{T#}_3D` and nothing else.
+- The registry rows of the transect (`--ids`, or `--site` with `--transect`), read through `/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/registry.py`.
+- The manual edit limits in force (`--limit-scale-mm`, `--limit-scale-pct`, `--limit-spread-mm`, with `--settings-saved-at` and `--settings-saved-by`). Voyager 2 records them and classifies against them; it never refuses on scale.
+- Parameters: `config/voyager2_defaults.yaml` in this clone, overlaid by the `voyager2:` block of a voyagerparams version file given with `--params-file`.
 
-| Input | Type | Formats | Required | What it is |
-|-------|------|---------|----------|------------|
-| project_directory | directory | `.psx`, `.yaml`, `.csv` | yes | The Phase 1 project workspace. It holds the draft Metashape projects, the shared `analysis_params.yaml`, and the tracking CSV. This directory is both the input and the output: step 3 writes results into `output/` inside it. |
-
-The startup check in `validate_project_dir` requires four things to be present: the `processing/psxraw/` directory, at least one `.psx` file inside it, an `analysis_params.yaml` file in the workspace root, and exactly one `status_*.csv` tracking file in the workspace root. Beyond those checked items, the step scripts run under Metashape with `PYTHONPATH` pointed at `<project>/.venv/lib/python3.9/site-packages`, so the Python 3.9 virtual environment that Phase 1 built must also be present for PyYAML and pandas to import.
-
-Required workspace contents:
-
-    ${project_dir}/
-      analysis_params.yaml                 # shared params file, seeded by Phase 1
-      status_{PROJECT_NAME}.csv            # tracking CSV; exactly one status_*.csv
-      .venv/                               # Python 3.9 venv built by Phase 1
-      processing/
-        psxraw/                            # draft Metashape projects from Phase 1
-          *.psx
-        frames/{MODEL_ID}/                 # extracted frames, one directory per model
-
-`PROJECT_NAME` is the workspace directory name. `MODEL_ID` is the per-model identifier, which equals the Metashape chunk label.
+The Voyager 2 stage root comes from `VOYAGER2_STAGE_ROOT`, else nas.yaml `defaults.voyager2_stage_root` in `/mnt/rip/vicarius_drive/vicarius/modules/driver/github_repo/config/nas.yaml`, else `<defaults.workbench_root>/voyager2_stage` (currently `/mnt/rip/driver_staging/voyager2_stage`).
 
 ## Parameters
 
-These five parameters are the whole parameter surface the UI shows, because `module.yaml` sets `ui.params_writethrough: true`. On launch the runner overlays each value into the project `analysis_params.yaml` at the dotted key given by its `analysis_path`, and leaves the parameters of every other phase untouched. The "What it controls" column is the tooltip text shown in the UI.
+All live in `config/voyager2_defaults.yaml`; a version file may set any subset, and an unknown key is refused.
 
-| Parameter | Type | Default | What it controls |
-|-----------|------|---------|------------------|
-| scale_error_threshold | float | 0.05 | Maximum acceptable scale error in meters. A model scales to PASS when the average scale-bar error is below this value and to FAIL otherwise. 0.05 (50 mm) is generous for initial testing; about 0.009 (9 mm) is typical production. |
-| decimation_factor | integer | 10 | Low-poly decimation factor. Step 3 decimates the low-poly mesh to `hipoly_faces // decimation_factor` faces, so 10 keeps about 10 percent of the hi-poly face count. |
-| enable_texture_gpu | boolean | false | Whether step 3 uses the GPU to rebuild the low-poly texture. GPU texturing is faster but can exhaust VRAM on low-memory cards, so the default builds the texture on the CPU. |
-| enable_orthomosaic_gpu | boolean | true | Whether step 3 uses the GPU to build the orthomosaic. This is usually safe and much faster than the CPU path. |
-| ortho_tile_size | float | 1.0 | Edge length in meters of each square block in the tiled orthomosaic. Step 3 converts it to a pixel block size using the native orthomosaic resolution at export time. |
+| Key | Default | Meaning |
+|---|---|---|
+| `min_free_disk_gb` | 200 | Free space kept on the output disk after each heavy write; 0 disables. |
+| `output_estimate_gb_per_timepoint` | 20 | Space per timepoint for its products and its share of the Voyager 2 psx (measured on MRS_T1, see Size below, times 1.25). |
+| `working_estimate_gb_per_timepoint` | 300 | Space per timepoint for the orthomosaic asset its build adds to the working copy on the stage (233 GB on average on MRS_T1, times 1.25). The run needs both estimates free for every timepoint before it starts, and this one before each orthomosaic build. |
+| `compute.gpu_mask` | 0 | `Metashape.app.gpu_mask`; 0 is CPU only. `--cpu-only` forces 0. A non-zero mask asks the GPU right of way first. |
+| `compute.min_available_gb` | 40 | System memory a CPU run needs at start. While a manual edit window holds a GPU claim, the run needs the larger of this and the voyager tier's `beside_editor_min_available_gb` in `/mnt/rip/vicarius_drive/vicarius/_METADATA/gpu_ladder.yaml`. |
+| `dem.source` | model | `model` rebuilds the DEM from the edited mesh; `step1_elevation` exports Voyager 1's older elevation. |
+| `dem.resolution_mm` | 0 | 0 is the DEM's native resolution. |
+| `orthomosaic.resolution_mm` | 0 | 0 is each timepoint's own native resolution; a positive value gives every timepoint that one pixel grid. |
+| `orthomosaic.surface` | model | `model` drapes on the mesh (full resolution, proven on the spike); `elevation` drapes on the DEM, which caps the pixel at the DEM's (3.2 mm instead of 0.35 mm on MRS_T1_2024_pbl). |
+| `orthomosaic.*` blending and filters | MosaicBlending, fill holes | Passed to `buildOrthomosaic`. |
+| `model_export.*` | TIFF texture, UVs, normals | Passed to `exportModel`. |
+| `report.enabled` | true | The Metashape report per timepoint. |
+| `preview.max_side_px` | 2048 | Longest side of the preview. |
+| `psx.save` | true | Save the Voyager 2 psx into `psx/` of the output folder. |
+| `psx.keep_ortho_and_dem` | false | False removes every orthomosaic and DEM asset from each chunk before the save, so the psx carries the edited model and markers (about 6.5 GB for MRS_T1); true keeps them (939 GB for MRS_T1). The rasters are delivered as the exported GeoTIFFs either way. |
+| `psx.upload_cap_gb` | 50 | The test-run tool prints the saved psx size against this cap, and the driver's test deposit refuses a psx over it without `--allow-large-psx`. |
 
-Deeper knobs live in `analysis_params.yaml` under `processing.model_processing`, and the most important of these is the scale-bar definition. Step 2 reads `scale_bars` to know which detected markers form each bar and how far apart they are:
-
-```yaml
-processing:
-  model_processing:
-    scale_bars:
-      - start_marker: "target 1000"
-        end_marker: "target 1010"
-        distance: 0.75            # meters
-      - start_marker: "target 1020"
-        end_marker: "target 1030"
-        distance: 0.75
-    remove_unlisted_markers: true
-    orthomosaic:
-      resolution: 0               # 0 = native orthomosaic resolution
-      export_resolution: 0        # 0 = native orthomosaic resolution
-      blending_mode: "MosaicBlending"
-      compression: "LZW"          # None, LZW, JPEG, or Packbits
-```
-
-Step 2 detects Metashape 20-bit circular coded targets and matches them by label. When the targets in a survey do not use these canonical numeric IDs, edit `start_marker` and `end_marker` to the labels Metashape prints during detection.
+The BigTIFF pattern (BigTIFF, tiled, overviews, LZW, `split_in_blocks=False`) is fixed code, not a parameter.
 
 ## Outputs and data-dictionary entries
 
-Every output lands under `output/` inside the project workspace (`${project_dir}`). The data dictionary catalogs five datasets. `MODEL_ID` is the model identifier, equal to the Metashape chunk label.
+Everything goes into `{SITE}_{T#}_3doutput` beside the processing folder:
 
-| Output dataset | Path template | Descriptor | What it is |
-|----------------|---------------|------------|------------|
-| 3D_phase2_hipoly_models | `${project_dir}/output/models/{MODEL_ID}/{MODEL_ID}_hipoly.obj` | [3D_phase2_hipoly_models](../../../_METADATA/dictionary/datasets/3D_phase2_hipoly_models.yaml) | The full-resolution mesh from Phase 1, scaled to true meters, written as an ASCII Wavefront OBJ. It carries UV coordinates, per-vertex normals, and vertex colors, and ships with a companion `.mtl` material file and a TIFF diffuse texture in the same directory. Coordinates use a local Cartesian system in meters. The mesh carries no georeference. |
-| 3D_phase2_lopoly_models | `${project_dir}/output/models/{MODEL_ID}/{MODEL_ID}_lopoly.obj` | [3D_phase2_lopoly_models](../../../_METADATA/dictionary/datasets/3D_phase2_lopoly_models.yaml) | The decimated mesh, an ASCII Wavefront OBJ built by copying the scaled hi-poly chunk, decimating to `hipoly_faces // decimation_factor` faces, reducing camera overlap, and rebuilding the UV mapping and texture. It ships with a companion `.mtl` file and a rebuilt TIFF texture. Same local metric coordinates as the hi-poly. |
-| 3D_phase2_orthomosaics | `${project_dir}/output/orthomosaics/{MODEL_ID}/{MODEL_ID}_full.tif` | [3D_phase2_orthomosaics](../../../_METADATA/dictionary/datasets/3D_phase2_orthomosaics.yaml) | Two top-down orthomosaic rasters built from the low-poly chunk: a single full-extent file `{MODEL_ID}_full.tif` and a tiled file `{MODEL_ID}.tif` with blocks that Metashape auto-suffixes. Both are BigTIFF, internally tiled, with overviews, LZW-compressed by default, RGB plus an alpha band, with a companion `.tfw` world file. Ground resolution follows the native orthomosaic sampling by default. |
-| 3D_phase2_reports | `${project_dir}/output/reports/{MODEL_ID}_{hipoly\|lopoly}.pdf` | [3D_phase2_reports](../../../_METADATA/dictionary/datasets/3D_phase2_reports.yaml) | Two Metashape processing reports per model, written flat to `output/reports/`: `{MODEL_ID}_hipoly.pdf` titled "{MODEL_ID} - High Poly" and `{MODEL_ID}_lopoly.pdf` titled "{MODEL_ID} - Low Poly". Each is the standard multi-page Metashape survey report with page numbers and system info. |
-| 3D_phase2_output_psx | `${project_dir}/output/psx/{MODEL_ID}.psx` | [3D_phase2_output_psx](../../../_METADATA/dictionary/datasets/3D_phase2_output_psx.yaml) | The final Metashape project for the model, filtered to exactly two chunks: the scaled hi-poly chunk and its `{MODEL_ID}_lopoly` counterpart. The `.psx` is an XML pointer next to a `{MODEL_ID}.files/` bundle. After export, step 3 relinks each camera photo path to the moved frames under `output/frames/{MODEL_ID}/`. |
+```
+MRS_T1_3doutput/
+  PROCESSING_FOLDER.txt          the processing folder on the Shelf (a test run: the folder copied), then one readable id per line
+  analysis_params.yaml           the processing folder's file plus a voyager2_run block (parameters, limits, compute)
+  status.csv                     the processing folder's file with the step 2 columns filled
+  vigil_manifest.json            3D_phase2_vigil_manifest (schema 1.2.0)
+  ortho/<id>/<id>_ortho.tif      3D_phase2_orthomosaics, with <id>_ortho.tfw
+  dems/<id>/<id>_dem.tif         3D_phase2_dem_rasters, with <id>_dem.tfw
+  models/<id>/<id>.obj           3D_phase2_hipoly_models, with <id>.mtl and <id>.tif, <id>1.tif, ...
+  markers/<id>_markers.csv       3D_phase2_markers
+  reports/<id>_step2.pdf         3D_phase2_reports
+  reports/<id>_manual_edit.pdf   copied when the processing folder has one
+  previews/<id>_preview.jpg      3D_phase2_previews, with <id>_preview.jgw
+  psx/<stem>_voyager2.psx        3D_phase2_output_psx, with its .files bundle
+  logs/step2_<stamp>.log         the console log
+  logs/step2_results/<id>.json   the numbers each chunk produced, and _run_state.json for resume
+```
 
-Two more directories under `output/` are side effects with no catalogued descriptor. The moved frames land in `output/frames/{MODEL_ID}/`, shifted from `processing/frames/{label}/` after export. The per-step logs land in `output/logs/`, written as `step2_autoscale_{PROJECT_NAME}_{TIMESTAMP}.log` and `step3_dual_export_{PROJECT_NAME}_{TIMESTAMP}.log`, where `TIMESTAMP` is the step start time in `YYYYMMDD_HHMMSS`.
+Descriptors live in `/mnt/rip/vicarius_drive/vicarius/_METADATA/dictionary/datasets/`. `3D_phase2_lopoly_models` is deprecated (kept until Lauren decides).
 
-Full output layout:
+Size, measured on the MRS_T1 test run of 2026-09-27 (four timepoints, CPU only, native resolution): orthomosaics 4.77, 0.93, 8.49 and 11.72 GB (2023ann, 2024_pbl, 2024ann, 2025_pbl); models 8.9 GB (8.3 GiB) with their texture pages; DEMs 0.1 GB; reports 6 MB; 34.9 GB of products in all. The Voyager 2 psx that run saved kept every orthomosaic asset and came to 939 GB (875 GiB): the four orthomosaic assets held 932.6 GB (87.5, 74.6, 376.5 and 394.0 GB), the models 4.4 GB, the point clouds 1.4 GB, the thumbnails 0.6 GB and the DEM assets 0.1 GB. With the default `psx.keep_ortho_and_dem: false` the psx is about 6.5 GB (what that bundle held besides the raster assets), so a transect's output folder is about 41 GB. The working copy on the stage still grows by the orthomosaic assets while the run builds them (932.6 GB for MRS_T1), which is what `working_estimate_gb_per_timepoint` reserves.
 
-    ${project_dir}/output/
-      models/{MODEL_ID}/
-        {MODEL_ID}_hipoly.obj   (+ .mtl + TIFF texture)
-        {MODEL_ID}_lopoly.obj   (+ .mtl + TIFF texture)
-      orthomosaics/{MODEL_ID}/
-        {MODEL_ID}_full.tif      # single full-extent orthomosaic
-        {MODEL_ID}.tif           # tiled; Metashape auto-suffixes the tile files
-      reports/
-        {MODEL_ID}_hipoly.pdf
-        {MODEL_ID}_lopoly.pdf
-      psx/
-        {MODEL_ID}.psx           # bundles the hi-poly + lo-poly chunks for this model
-      frames/{MODEL_ID}/         # moved from processing/frames/, camera paths relinked
-      logs/                      # per-step log files
-
-### Tracking CSV state machine
-
-Progress lives in the `Scale` column of the tracking CSV. Step 2 writes it, and step 3 advances it to DONE.
-
-| Value | Set by | Meaning | Recovery |
-|-------|--------|---------|----------|
-| `PASS` | step 2 | Scaled inside the error threshold. | Step 3 exports it next, then sets it to DONE. |
-| `FAIL` | step 2 | Scaled over the threshold, or step 2 raised while processing it. | Fix the model by hand in the GUI, then set the row to PASS (see below). |
-| `MISSING_CHUNK` | step 2 | The recorded PSX exists but holds no chunk with this label. | Re-run Phase 1 for this model into a fresh project. |
-| `MISSING_PSX` | step 2 | The recorded PSX path is not on disk. | Re-create the PSX in Phase 1, or fix the recorded path in the row. |
-| `DONE` | step 3 | Already exported. | Finished. |
-| (empty) | none | Step 2 never touched the row. | The step 2 completeness sweep logs this at ERROR; check the step 2 log. |
-
-Manual fix loop for a FAIL model:
-
-1. Open the model PSX in the Metashape GUI.
-2. Check the coded-target detection, reposition markers if needed, add or adjust scale bars with known distances, and apply the scale transform.
-3. Save the PSX and close Metashape.
-4. Edit the tracking CSV: change the `Scale` value for that model from `FAIL` to `PASS`.
-5. Re-run 3D_phase2 on the same workspace. Step 2 skips PASS and DONE models, and step 3 exports the newly-PASS model.
+Registry writes, all signed `3D_phase2`: a test run writes only its own `voyager2_test` row facts (with `run_kind` `test` and `test_source`), never the real `voyager2` section, a registry column or a snapshot (registry decision record 0011, `/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/docs/adr/0011-a-voyager2-test-run-is-kept-apart-from-the-real-record.md`). A real run writes `step`, `stage` (scanning, grid, dem_export, ortho, model_export, markers, report, preview, tallying, then done or failed), `console_log`, `step2_status`, `step2_started`, `step2_finished`, `step2_seconds`, `output_folder`, `output_location` (never over an operator's value), `output_size_gb`, `sizes_verified`, appended `notes`, the `voyager2` facts (blanking any `test_source` and `output_shelf` a test run wrote there before decision record 0011), and `snapshots/<id>/step2/`. Every manifest timepoint names the run that built it (`run_id`, `run_kind`, `params_version`, `source_psx_mtime`), and a run refuses, before Metashape starts, an output folder whose manifest already holds timepoints of the other run kind (or of no recorded kind), so test products never travel into a real manifest. `step2_status` reads `complete` when this run finished a timepoint; the atlas counts it as done only once the driver's deposit verified the Shelf copy and pointed `output_location` at it. That deposit and verification are two of the driver's own turn stages (`depositing` and `verifying_deposit` in `/mnt/rip/vicarius_drive/vicarius/modules/driver/github_repo/driver/phase2.py`, functions `deposit_phase2` and `verify_deposit_phase2`), run only inside an orchestrated Voyager 2 turn; a CLI-only operator outside that flow has no standalone way to invoke or check them for a real run. A test run is the one exception: the driver's own `/mnt/rip/vicarius_drive/vicarius/modules/driver/github_repo/scripts/deposit_voyager2_output.py --test-run` runs the same deposit and strict verify by hand, in module `driver` (desktop name VOX), which owns that script's documentation. A timepoint reads `complete` only when Metashape finished it in this run; a crash, a kill or a disk stop fails every unfinished timepoint with the reason in `notes`, and only complete timepoints get the size cells, a snapshot and artifact rows. Every product also gets a row in `<VICARIUS_ROOT>/modules/3D_phase2/manifest.csv`.
 
 ## How to run it
 
-Launch this module through VICARIUS. Do not call `step2.py`, `step3.py`, or `run_phase2.py` directly in normal operation.
-
 ### From the UI
 
-1. Bring up the VICARIUS UI on port 5090 (see Resume from cold for the pointer to platform bootstrap), then open the 3D_phase2 module page from the launcher.
-2. The module page offers only "Run in terminal" because `module.yaml` sets `ui.run_mode: terminal`. `module.yaml` hides the in-page streaming run on purpose, because a multi-hour Metashape run must not depend on a live browser tab.
-3. Fill the fields. Because `ui.hide_input: true`, there is no separate input field. The UI relabels the single directory field "Project directory (from Phase 1)" and maps it to the script `--project` flag. Set it to the Phase 1 workspace. Fill the run purpose and the five parameters above.
-4. Click "Run in terminal". The form runs the script non-interactively: the runner maps the field values to CLI flags via `cli.flag_map` so the spawned terminal never prompts. The project directory goes to `--project`, the purpose to `--purpose`, and the runner adds `--yes` to skip the remaining confirmations.
-5. Use Pause and Resume when needed, since `module.yaml` sets `ui.supports_pause: true`. Pause finishes the current model, saves, releases the GPU and the step 2 project lock, and stops cleanly. Resume relaunches the module and the idempotent steps continue.
-6. For a model that failed automatic scaling, use the "Scaling review" button, which `module.yaml` exposes through `ui.scaling_review: true`. It opens a popup that walks the manual-scaling steps and writes the `Scale` column from FAIL to PASS in this project tracking CSV so the next run exports the model.
+Open the VOYAGER 2 tile on the desktop (port 5090), or `/voyager2`. The setup window (`/mnt/rip/vicarius_drive/vicarius_ui_os/voyager2_views.py`) lists only the transects whose every ticked row is ready: manual edit uploaded and verified (`done`), processing folder on the Shelf, step 1 complete, step 2 not complete or running, and no Voyager 2 reservation. A summary line counts every timepoint once, attention first, with the ready ones followed by how many transects they make; a timepoint that is ready on its own but sits in a held transect counts as held by a sibling row. Each held transect has its own line, for example "Meri Shoal MRS T2 held: MRS_T2_2025_pbl is awaiting manual edit." The Shelf line under Output destination gives the Shelf's free space with its reading time and the average `output_size_gb` of the Voyager 2 output folders already on the Shelf, per transect.
 
-The module also appears in the VICARIUS batch queue at `/queue`, so an operator can chain several projects, with per-job Pause, Resume, and Scaling review.
+1. Choose transects on the matrix (a rectangle chooses every transect it touches) or type how many; every timepoint of a chosen transect is exported.
+2. Pick the parameters: Module defaults (`config/voyager2_defaults.yaml`) or a voyagerparams `voyager2` version that carries a `voyager2:` block. The legacy v0.1.0 draft has none and is listed but cannot be chosen; the window says "1 saved parameter version predates Voyager 2 and cannot be chosen".
+3. Check the thresholds line: the manual edit limits saved in the Atlas control panel (the Control panel tab of the Atlas page, `/atlas` on the desktop, port 5090; VICARIUS asks for the admin PIN first when admin mode is off). RUN is refused until they are saved there.
+4. Advanced settings: Delete from the stage (default from `config/voyager.json`), CPU only (no card, no GPU claim), and the Shelf output folder rule, which follows the Atlas control panel's Shelf copy setting (`archive_shelf_copy` in the manual edit settings).
+5. RUN checks each transect is still ready, creates one turn per transect in the driver's `voyager2` lane, writes the run facts and the reservation (`voyager2.reserved_by`) on every row, then starts the lane. While `voyager2.run_enabled` is false in `/mnt/rip/vicarius_drive/vicarius_ui_os/config/voyager.json` (the Atlas control panel's run switch, false by default), it writes the batch plan to `/mnt/rip/vicarius_drive/vicarius_ui_os/config/voyager_batches/<run_id>.json` instead and touches no row; the result line names the file and offers Copy path. The purpose is kept in that plan; the driver does not yet record it on the batch. After a started batch the result line offers Copy manifest path for each transect, and the purpose box is cleared so a second RUN needs a fresh purpose. The setup window has no live indicator of the flag before RUN is pressed; read `voyager2.run_enabled` in that config file directly, or call `GET /voyager2/api/setup` (the request the window itself makes on load) and read its `run_enabled` field, to know which behavior RUN will have.
+
+The second tab, Orthos to VIGIL, lists the transects whose step 2 is complete with a Shelf output folder, and Pull orthomosaics starts one `ortho_pull` turn per ticked transect in the driver's `vigil` lane. The result line names each local folder, `<vigil_stage_root>/<batch_id>/<SITE>_<T#>_3doutput/`, and Copy manifest path gives the `vigil_manifest.json` VIGIL's create form takes. The module card form has no visible fields: every parameter is filled by the driver.
 
 ### From the CLI
 
-Prefer the VICARIUS launcher over calling the script by hand:
+A test run on a copy, the safe way to try it (writes only row facts). With the edit bench copy of MRS_T1 closed in Metashape:
 
-    vicarius run 3D_phase2 \
-      --output /mnt/nas/tcrmp/20241014_FLC/phase1 \
-      --purpose "FLC Oct 2024 phase 2 export run"
+```
+cd /mnt/rip/vicarius_drive/vicarius/modules/3D_phase2/github_repo
+python3 tools/voyager2_test_run.py --copy-from /mnt/rip/driver_staging/editbench/MRS_T1_3D
+```
 
-The launcher forwards the workspace and purpose to the module. It maps the generic `--output` field to the module `--project` flag through `cli.flag_map` (`output_flag: --project`), and adds `--yes`. There is no `--input` flag, because `ui.hide_input` removes it: the project directory is both input and output. Use `vicarius restart 3D_phase2` to relaunch, for example to resume after a pause.
+The tool copies the psx bundle (about 29 GB) into `<stage>/test_<stamp>/MRS_T1_3D`, hard-links the frames (no new bytes), reads the limits from `/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/manual_edit/settings.json`, mints the run folder, runs `src/run_phase2.py --test-run ... --cpu-only`, checks every hard-linked frame's inode, size and time are unchanged afterwards (exit 5 if not), and prints the saved psx size against `psx.upload_cap_gb` (on standard error when over it, since the test deposit then refuses the folder without `--allow-large-psx`) and the Shelf name the test deposit gives the output, `MRS_T1_3doutput_test_<stamp>`: a test output never takes the real name `MRS_T1_3doutput`, which a real turn pulls as its starting folder. `--adopt <stage>/MRS_T1_3D` moves a copy already at the top of the stage into a `test_<stamp>` folder instead of copying; `--source-folder` reuses an existing test copy. The tool refuses before copying, moving or minting anything while a real Voyager 2 turn reserves the transect or reads step 2 running on any of its rows, so a test never interleaves with the real record. Point `VICARIUS_3D_REGISTRY_ROOT` at a scratch copy of the registry folder to keep the row facts off the live registry.
 
-A bare-shell invocation exists for development and recovery. Normal operation uses the VICARIUS launcher, and this bare-shell command is what the launcher runs underneath:
+Run the GPU right-of-way check first (`nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader` and `pgrep -af "metashape|run_phase1"`). A CPU run touches no card, but it is still a Metashape start.
 
-    python src/run_phase2.py \
-      --project /mnt/nas/tcrmp/20241014_FLC/phase1 \
-      --purpose "FLC Oct 2024 phase 2 export run" \
-      --study S2_3D_structure \
-      --yes
+A direct call needs three things the setup window otherwise supplies, and it only relaunches a real run on rows a driver pull already pointed at a turn copy: a real run refuses any `processing_location` that is not `<stage>/batch_v2_<YYYYMMDD-HHMMSS>/turn<NNN>/{SITE}_{T#}_3D`. Each id in `--ids` is a readable id, `{SITE}_{T#}_{year}{season token}` (for example `MRS_T1_2024_pbl`), the timepoint's primary key defined in the 3D registry glossary `/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/CONTEXT.md`. Look up a transect's ids and confirm its rows' `processing_location` through `/mnt/rip/vicarius_drive/vicarius/modules/3D_phase2/github_repo/src/registry_client.py` in this clone or the atlas:
 
-The real flags are `--project`/`-p`, `--purpose`, `--study`, and `--yes`. With no `--project`, the orchestrator prompts for the workspace. `--purpose` and `--study` suppress the interactive purpose and study prompts, and `--yes` skips the remaining confirmations so the run is hands-free. When `$METASHAPE_PATH` is unset and the built-in search path misses, the orchestrator prompts for the Metashape executable. The bare-shell runner accepts no per-parameter flag: to change the five curated parameters outside the UI, edit them in the project `analysis_params.yaml` before launching.
+```
+cd /mnt/rip/vicarius_drive/vicarius/modules/3D_phase2/github_repo
+PYTHONPATH=src python3 - <<'PY'
+import registry_client
+registry_client.configure(test_run=False)
+for r in registry_client.rows_for(site="MRS", transect="T1"):
+    print(r["readable_id"], r["processing_location"])
+PY
+```
+
+One line per timepoint: its readable id (an `--ids` value, for example `MRS_T1_2024_pbl`) and its `processing_location`, the turn copy path a driver pull wrote. The `--shelf-source` value is not this cell; it is the Shelf string that turn pulled from, kept at `pullbacks[0].shelf` in the driver's batch file (`/mnt/rip/vicarius_drive/vicarius/modules/driver/github_repo/driver/invoke.py`, `_phase2_shelf_source`).
+
+The folder in `--run-dir` must already exist: `src/locations.py` (`validate_run_dir`) refuses any path that is not a `run_*` folder directly under this module's `inprocess/` holding a `project.json`, and `run_phase2.py` never creates that folder itself; the driver mints it for a real run (`mint_run_folder` in `/mnt/rip/vicarius_drive/vicarius/modules/driver/github_repo/driver/phase2.py`, folder name `run_<stamp>_<z_sub>_t<NNN>`), and `tools/voyager2_test_run.py` (`mint_run_dir`) mints one the same way for a test run. A relaunch outside the driver, on a transect a driver pull already pointed at a turn copy, mints the folder by hand, with the module's own stub:
+
+```
+cd /mnt/rip/vicarius_drive/vicarius/modules/3D_phase2/github_repo
+PYTHONPATH=src python3 - <<'PY'
+import json
+import locations
+import run_state
+
+folder = locations.run_root() / "run_<stamp>_<label>"
+folder.mkdir(parents=True)
+stub = run_state.stub(str(folder), "<SITE>_<T#> Voyager 2", "<processing folder>")
+(folder / "project.json").write_text(json.dumps(stub, indent=2) + "\n", encoding="utf-8")
+print(folder)
+PY
+```
+
+Pass the printed path as `--run-dir`. A `--params-file` is a `voyager2` version file from the public repository `laurenkolinger/voyagerparams`, checked out at `/mnt/rip/vicarius_drive/vicarius/modules/voyagerparams/github_repo/voyager2/versions/`; that folder holds only the legacy draft `v0.1.0.yaml`, which carries no `voyager2:` block and cannot be chosen, so `--params-file` can be left out and Voyager 2 takes its module defaults in `config/voyager2_defaults.yaml`.
+
+Direct call, the shape the driver uses: `python3 src/run_phase2.py --ids <ids> --run-dir <minted run folder> --shelf-source <host:/.../{SITE}_{T#}_3D> --limit-scale-mm 4.94 --limit-scale-pct 0.66 --limit-spread-mm 8.65 [--params-file <version file>] [--cpu-only] [--force] --yes`. This finishes every step 2 product and registry cell up through `step2_status`, but the Shelf deposit and its verification only run inside an orchestrated driver turn (see Where it sits in the pipeline, above); a cold real run reaches a confirmed, fully completed state only by launching through the driver, from the UI's RUN button or a driver turn made by hand, never from this command alone.
+
+Exit codes: 0 done, 1 failed (one or more timepoints failed; the others are kept), 3 refused before any work, 42 paused.
 
 ## How it works inside
 
-`src/run_phase2.py` is the orchestrator. In order, it resolves the project directory, validates the workspace, detects the Metashape executable, reads the tracking CSV and prints a status summary, decides whether step 2 is needed, creates a best-effort VICARIUS provenance run, runs step 2 when models still need scaling, runs step 3 when PASS models exist, and prints a completion summary. It translates a step exit code of 42 into a clean pause and records the run as paused. The runner keeps a paused run distinct from a failed run.
+`src/run_phase2.py` validates everything, takes the exclusive lock `<processing folder>/.processing.lock` for the whole run (the lock Voyager 1 takes, so the atlas can tell a live run from an interrupted one), checks Metashape's own `<stem>.files/lock` (refused while a running Metashape may hold it; removed, with the row note "removed a lock left by an ended Metashape session", when none can, which is what a killed run leaves), checks free space for every timepoint and memory (or the GPU right of way), writes a plan into the run folder, and launches `metashape -r src/step2_export.py -platform offscreen <plan>`. `src/step2_export.py` runs inside Metashape's Python 3.9 and never writes the registry: it prints one `VOYAGER2_EVENT {json}` line per stage, failure and note, which the parent copies into the console log and turns into run state and registry writes. Order: scan every chunk, rebuild every DEM and take the union of their footprints as the shared frame, then per chunk: DEM export, orthomosaic build (checkpointed by saving the working copy) and export, model export, markers, report, manual edit report copy, preview, save. After the last chunk it saves the Voyager 2 psx and reopens it read only to check it. The parent then tallies: the alignment spread of each timepoint's alignment markers against the last readable-id chunk of the psx (as the manual edit's alignment does, also on a subset run), the manifest (with a SHA-256 of each orthomosaic, reused from `logs/step2_results/_sha256_cache.json` while its size and time are unchanged, and each timepoint's own frame), the text files and the facts.
 
-The orchestrator runs each step by shelling out to Metashape, as `metashape -r <step_script> <project_dir>`, with the working directory set to the `github_repo/` root and `PYTHONPATH` set to `<project>/.venv/lib/python3.9/site-packages`. Both step scripts import `src/config.py`, which reads `analysis_params.yaml`, derives the workspace directory names, and creates the `output/` subdirectories on import.
-
-Step 2 (`src/step2.py`) scales the models and is CPU-only. It takes an exclusive `fcntl.flock` on `<project>/.processing.lock`, the same lock Phase 1 step 1 uses, so a running Phase 1 or Phase 2 process for the project blocks the launch and prints the current holder. The tracking CSV drives the loop; the directory listing does not. It reads every row with `Step 1 complete=True` and `Scale` not already PASS or DONE, groups those rows by their recorded PSX path, and opens each PSX once. For each expected chunk it removes small disconnected mesh components, detects Metashape 20-bit circular coded targets, drops markers not named in `scale_bars` when `remove_unlisted_markers` is set, adds the configured scale bars, applies the transform, and measures the average scale error. It writes `Scale=PASS` when the error is below the threshold and `Scale=FAIL` otherwise, and saves the PSX after every model so the saved project matches the row just written. A recorded PSX absent from disk marks the row `MISSING_PSX`; a PSX with no chunk of that label marks it `MISSING_CHUNK`. After the loop processes all PSXs, a completeness sweep re-reads the CSV and logs an ERROR for any `Step 1 complete` row still left with an empty `Scale`.
-
-Step 3 (`src/step3.py`) exports the scaled models. It runs only on chunks at `Scale=PASS` and holds no project lock. It walks every `.psx` under `processing/psxraw/` and, for each PASS chunk, exports the hi-poly OBJ with its texture and a hi-poly PDF report; copies the chunk, decimates the copy to `hipoly_faces // decimation_factor` faces, reduces camera overlap to the `target_overlap` cameras per point (default 3), rebuilds the UV mapping and texture, and exports the lo-poly OBJ and report; builds the orthomosaic from the lo-poly chunk and exports it once as `{MODEL_ID}_full.tif` (single block) and once as the tiled `{MODEL_ID}.tif`; saves a per-model PSX holding just the hi-poly and lo-poly chunks; moves the frames from `processing/frames/{label}/` to `output/frames/{MODEL_ID}/` and relinks every camera photo path to the moved location; and marks the row `Scale=DONE`, `Step 3 complete=True`, and records cameras removed and processing time. Step 3 uses the GPU for the orthomosaic when `enable_orthomosaic_gpu` is set (default true) and builds the low-poly texture on the CPU by default (`enable_texture_gpu` false).
-
-Both steps support a cooperative pause. When a `.pause_requested` sentinel file appears in the workspace root, the step stops at the next safe boundary (after the step updates the tracking CSV and saves the PSX), then exits with code 42, which the orchestrator and the VICARIUS runner record as paused. Re-running resumes, since step 2 skips PASS and DONE models and step 3 skips DONE models.
-
-External software and hardware: Agisoft Metashape Pro 2.1.1 or newer (the box carries 2.2.2 at the default search path), and the project Python 3.9 virtual environment for PyYAML and pandas. `module.yaml` sets `runtime.gpu_required: true`, and the team ran the module on Ubuntu 22.04 and 24.04. Step 2 needs no GPU; step 3 uses the GPU for orthomosaics. Expect 1 to 12 hours per run.
+Every raster passes `src/tiff_check.py` before it is recorded: exactly one `.tif` in its folder and no block sibling, BigTIFF, the expected size within a pixel, tiled, four samples for the orthomosaic and one float sample for the DEM.
 
 ## Gotchas and troubleshooting
 
-- Manual gate before Phase 2. Run this module only after Phase 1 completed cleanly and the operator finished the manual straighten-and-crop pass in the Metashape GUI. A workspace that skipped the manual step produces unusable exports.
-- Do not rename the Phase 1 workspace directory. `src/config.py` derives the tracking-file name from the directory name, as `status_{directory-name}.csv`. Renaming the workspace decouples it from the CSV name the steps expect, and step 2 then finds an empty tracking set and does nothing.
-- Metashape version and path. The module needs Agisoft Metashape Pro 2.1.1 or newer, since older versions use an incompatible Python API. The built-in search path is `/home/bizon/applications/metashape-pro_2_2_2_amd64/metashape-pro/metashape`. Override it with the `METASHAPE_PATH` environment variable, or let the bare-shell runner prompt for it.
-- Project lock. Step 2 holds `<project>/.processing.lock` for its whole run. A launch that reports another 3D step is already running means a live run holds the lock. Only delete the lock file when you are certain no run is active.
-- Step 3 concurrency. Step 3 runs without the project lock and walks the PSX directory listing, so nothing prevents a second process touching the project during its multi-hour export window. Treat a project as single-writer while step 3 runs.
-- GPU memory during texturing. GPU texturing is faster but can exhaust VRAM on low-memory cards. The default builds the low-poly texture on the CPU (`enable_texture_gpu: false`). Turn it on only on a card with headroom.
-- Coded targets only. Step 2 assumes Metashape-native 20-bit circular coded targets. ArUco or AprilTag layouts would require step 2 changes.
-- Marker labels. When automatic scaling fails on every model, confirm the `scale_bars` `start_marker` and `end_marker` labels match what Metashape prints during detection. Mismatched labels add no scale bars, which forces FAIL.
-- Manual FAIL fix is GUI-only. There is no in-UI way to run or validate the scaling fix itself; the Scaling review button walks the steps and flips the CSV, but the actual re-scaling happens in the Metashape GUI.
-- Leftover draft PSX files. Both `output/psx/{MODEL_ID}.psx` and the Phase 1 `processing/psxraw/*.psx` stay on disk after export. Deleting `processing/psxraw/` is only safe once every model is DONE.
-- Unreachable DONE branch in step 3. The per-chunk `Scale=DONE` skip branch in step 3 is dead code, because the `Scale != PASS` gate above it returns first. DONE chunks are already filtered out by that gate, so the behavior is correct; the branch just never runs.
+- The working copy is disposable: Voyager 2 saves it while it works. A real run refuses the Edit bench; the test-run tool copies from it (psx bundle, `reports/`, `status.csv`, `analysis_params.yaml`; frames hard-linked) and never writes it, not even a lock a crashed session left there.
+- Native orthomosaics on the CPU are slow: the four MRS_T1 orthomosaic builds took 11,167 s (about 3.1 hours; 1,035 to 4,582 s each), and the whole run 14,435 s (about 4 hours). Saving a psx that keeps the orthomosaic assets took another 2,231 s.
+- A resumed run reuses products whose files still match their recorded sizes, and reuses built assets only when the psx is the one Voyager 2 last saved. A new edit (a different psx modification time) rebuilds everything.
+- A driver turn pulls the Shelf output folder back with its resume record, and the pulled psx keeps its modification time, so a turn without `--force` reuses every verified product. A spot redo from the Atlas control panel puts the transect back in the Voyager 2 setup window, which sends that turn with `--force` so every product is rebuilt. The plan carries the run folder (`--run-dir`), and the resume record names the run folder that wrote it and whether that run finished with every chunk complete. `--force` keeps only an unfinished record from the same run folder: when the driver relaunches the turn after a crash, or Resume restarts it after a pause, with `--force` still set, Voyager 2 keeps the chunks that turn already rebuilt and carries on from the next one. A record from another run folder, or from a run that finished, is discarded and every product is rebuilt (`tests/test_spot_redo_rebuild.py`).
+- A chunk with missing photos keeps its DEM, model, markers and report but gets no orthomosaic, and its row fails.
+- `.pause_requested` in the processing folder stops the run at the next chunk boundary (exit 42); relaunch to resume.
+- The orthomosaic and texture are 16-bit (the frames are 16-bit; Metashape 2.2.2 cannot write 8-bit). Use the preview JPEG for a quick look.
 
 ## Resume from cold
 
-A person with no prior context can set up, run, and verify this module from the steps below, given two prerequisites already in place: the VICARIUS platform is running, and Metashape Pro is installed and license-activated. This module launches only through the platform, by the UI on port 5090 or by the `vicarius` command-line launcher, and it never launches its step scripts directly. Bringing up the UI on port 5090 and installing the `vicarius` command on `PATH` are platform bootstrap steps. See `vicarius/_DOCS/START_HERE.md` for both. Installing Metashape Pro and activating the license is external commercial setup that Agisoft handles, and this module never performs it. The Environment section below states what the module requires of the Metashape executable and how to point the module at it, and the intended box already meets the Metashape prerequisite with an activated Metashape Pro 2.2.2 at the default search path.
-
 ### Environment
 
-The module drives an external Metashape, and each step runs under the Python interpreter bundled with Metashape, with `PYTHONPATH` set to the project virtual environment.
+Everything outside Metashape runs under Python 3.10 or newer (`module.yaml` `runtime.python_version`). Install its two dependencies, PyYAML 6.0 or newer and pytest 7.0 or newer, with `pip install -r requirements.txt` against that interpreter. This clone's own test suite already runs under `/mnt/rip/vicarius_drive/vicarius_ui_os/.venv/bin/python`, which carries both, and is the safe explicit choice for a manual run on this box.
 
-- Metashape Pro. Step 2 and step 3 run as `metashape -r <script> <project>`. Metashape Pro is commercial software sold by Agisoft (agisoft.com), and the module launches it as an external program. The module never downloads, installs, or activates Metashape. On a fresh machine, obtain a Metashape Pro license, version 2.1.1 or newer, from Agisoft, install the program, and activate the license through Agisoft tooling by following the instructions Agisoft supplies with the license. This activation is external commercial setup, the same way the platform bootstrap lives in `vicarius/_DOCS/START_HERE.md`. The intended box already meets this prerequisite: it carries an activated Metashape Pro 2.2.2 at the default search path, so a fresh license step is unnecessary there. `detect_metashape()` checks only that an executable file exists and is runnable; it does not verify the license. It searches in this order: the `METASHAPE_PATH` environment variable, then the built-in default path `/home/bizon/applications/metashape-pro_2_2_2_amd64/metashape-pro/metashape`, then `metashape` on `PATH`, then an interactive prompt. When it finds no executable it raises `Metashape Pro not found`, and the run never starts. An executable that exists but is not activated passes `detect_metashape()` and then fails once Metashape runs a step, because Metashape enforces the license at launch. After install, leave the executable at the default path, point `METASHAPE_PATH` at it, or put it on `PATH`. Confirm the prerequisite by launching the detected executable once: an activated Metashape starts without asking to activate a license. Step 3 requires a working GPU.
-- Project virtual environment. Each step runs under the Python interpreter bundled with Metashape, with `PYTHONPATH` set to `<project>/.venv/lib/python3.9/site-packages`, so step 2 and step 3 import PyYAML and pandas from that directory. `run_phase2.py` fixes the `python3.9` segment of that path, so the virtual environment must be a Python 3.9 venv built at `<project>/.venv`. This module does not build the environment; Phase 1 built it, and an inherited workspace that came from a clean Phase 1 run already has it. `validate_project_dir` checks the four required workspace pieces (the `processing/psxraw/` directory, at least one `.psx`, `analysis_params.yaml`, and one `status_*.csv`), and it does not check the venv. A missing, broken, or wrong-Python `.venv` therefore passes startup validation and then fails once Metashape runs a step and the `import yaml` or `import pandas` line raises a `ModuleNotFoundError`.
-  - Rebuild the venv when it is absent or wrong. Phase 1 builds it in the `create_venv()` function of `src/run_phase1.py`, and this module ships a `requirements.txt` identical to the one Phase 1 installs, so the same commands reproduce the environment. When a `.venv` is already present but broken or built on the wrong Python, delete it first, because `create_venv()` skips any `<project>/.venv` that already exists and would leave the broken copy in place:
+Metashape Pro is commercial software sold by Agisoft (agisoft.com); Voyager 2 never downloads, installs or activates it. `detect_metashape()` in `src/run_phase2.py` only locates a copy already installed and license-activated, in this order: the `METASHAPE_PATH` environment variable, then `/home/bizon/applications/metashape-pro_2_2_2_amd64/metashape-pro/metashape`, then `metashape` on `PATH`. With none of the three found, it raises "Metashape Pro was not found; set METASHAPE_PATH to its executable" before any Metashape work starts. Set Metashape up once: obtain a Professional license from Agisoft, install version 2.2.2 or newer (`src/step2_export.py` runs inside Metashape's own bundled Python 3.9), and activate the license so the program launches without a prompt. Then either leave the executable at the default path above, point `METASHAPE_PATH` at it, or put it on `PATH`.
 
-        # <project> is the Phase 1 workspace directory
-        rm -rf <project>/.venv                                              # only if a broken venv is present
-        python3.9 -m venv <project>/.venv
-        <project>/.venv/bin/pip install -r vicarius/modules/3D_phase2/github_repo/requirements.txt
+### Reading order and tests
 
-    When `python3.9` is not on `PATH`, `create_venv()` raises `python3.9 not found on PATH`. Install the interpreter first with `sudo apt install python3.9 python3.9-venv python3.9-dev`, then run the venv commands above. Re-running 3D_phase1 on the same workspace rebuilds an absent `.venv` the same way, since `create_venv()` runs during Phase 1 setup, though a `.venv` that already exists is skipped and must be deleted first. Confirm the result with `<project>/.venv/bin/python -c "import yaml, pandas"`, which prints nothing and exits 0 when the environment is good, and confirm that `<project>/.venv/lib/python3.9/site-packages` exists, because that exact path is what the steps put on `PYTHONPATH`.
-
-### Inputs and outputs
-
-The input is the Phase 1 project workspace directory. Everything the module writes lands under `output/` inside that same workspace: `models/{MODEL_ID}/` (hi-poly and lo-poly OBJ plus textures), `orthomosaics/{MODEL_ID}/` (`_full.tif` and tiled `.tif`), `reports/` (hi-poly and lo-poly PDFs), `psx/{MODEL_ID}.psx`, `frames/{MODEL_ID}/` (moved from `processing/frames/`), and `logs/` (per-step logs). The runner writes the provenance run folder separately under the module, at `vicarius/modules/3D_phase2/inprocess/run_{YYYYMMDD_HHMMSS}/`, and symlinks `outputs/project` back to the workspace. Provenance creation is best-effort: when it fails, the run prints a warning and continues.
-
-### Run
-
-Use the VICARIUS launcher, either the UI "Run in terminal" button or the CLI:
-
-    vicarius run 3D_phase2 \
-      --output /path/to/phase1/workspace \
-      --purpose "why you are running this"
-
-The operator sets the five curated parameters from the UI form, or by editing `analysis_params.yaml` in the workspace before a bare-shell run. To relaunch after a pause, use `vicarius restart 3D_phase2` on the same workspace. The bare-shell equivalent is:
-
-    python src/run_phase2.py \
-      --project /path/to/phase1/workspace \
-      --purpose "why you are running this" \
-      --yes
-
-### Verify success
-
-The run succeeded when all of these hold:
-
-1. The terminal prints the `PHASE 2 COMPLETE` banner and exits with code 0.
-2. In `status_{PROJECT_NAME}.csv`, every model that was PASS now shows `Scale=DONE`, `Step 3 complete=True`, and a `Step 3 processing time`. No model that should have exported is left at PASS, and no model shows `MISSING_PSX`, `MISSING_CHUNK`, or an empty `Scale`.
-3. Under `output/`, each exported model has `models/{MODEL_ID}/{MODEL_ID}_hipoly.obj` and `_lopoly.obj` with their textures, `orthomosaics/{MODEL_ID}/{MODEL_ID}_full.tif` and the tiled `{MODEL_ID}.tif`, `reports/{MODEL_ID}_hipoly.pdf` and `_lopoly.pdf`, and `psx/{MODEL_ID}.psx`.
-
-When the run was paused, it exits with code 42 and records the run as paused. Relaunch the same module on the same workspace to resume: step 2 skips models already at PASS or DONE, and step 3 skips models already at DONE, so both steps are idempotent at the model level. A model left at FAIL needs the manual fix loop in the Tracking CSV state machine section before it can export.
+Read `/mnt/rip/vicarius_drive/docs/superpowers/specs/2026-09-26-chain-d-voyager2-and-space-guard-design.md` sections 4.6 to 4.17 and Amendment 1, then this file, then `src/run_phase2.py`. Tests: `bash tests/run_all_tests.sh` (pytest; the fake Metashape in `tests/fake_metashape/` stands in for the real one, so no test starts Metashape or touches a card).
 
 ## Provenance and links
 
-- Repo: `vicarius/modules/3D_phase2/github_repo`. Upstream project: https://github.com/laurenkolinger/3D_vicarius.
-- Related studies: S2_3D_structure.
-- Related modules: `3D_phase1` (Phase 1 setup and reconstruction, produces this workspace), and the downstream reef point segmentation work in the survey chain.
-- Related docs: the 2026-05 FLC T6 incident write-up at `vicarius/_DOCS/archive/incidents/INCIDENT_2026-05_parallel_step1_flc_t6.md`, the module system overview at `vicarius/_DOCS/reference/MODULE_REGISTRY_GUIDE.md`, the top-level catalog at `vicarius/modules/MODULE_REGISTRY.md`, and the platform bootstrap at `vicarius/_DOCS/START_HERE.md`.
-- Data-dictionary descriptors:
-  - [3D_phase2_hipoly_models](../../../_METADATA/dictionary/datasets/3D_phase2_hipoly_models.yaml)
-  - [3D_phase2_lopoly_models](../../../_METADATA/dictionary/datasets/3D_phase2_lopoly_models.yaml)
-  - [3D_phase2_orthomosaics](../../../_METADATA/dictionary/datasets/3D_phase2_orthomosaics.yaml)
-  - [3D_phase2_reports](../../../_METADATA/dictionary/datasets/3D_phase2_reports.yaml)
-  - [3D_phase2_output_psx](../../../_METADATA/dictionary/datasets/3D_phase2_output_psx.yaml)
+- Glossary: `CONTEXT.md` in this clone. Decisions: `docs/adr/`.
+- Every Metashape call was proven on MRS_T1_2024_pbl (CPU only, Metashape 2.2.2) before this build, and the shared frame and the export over it on two MRS_T1 chunks at 5 mm, except the raster removal before the psx save (`drop_rasters` in `src/step2_export.py`). Before the next real run, prove it on a copy of a working copy that holds built orthomosaics: open it, remove every chunk's orthomosaic and elevation assets, save to a new path, reopen both, and confirm the new psx holds no raster assets while the old `.files` bundle still holds its orthomosaic and elevation folders and opens with them. Until then a failed removal is a row note and the psx upload cap still stops a psx that kept them; if the old bundle loses its assets, a resumed run rebuilds every orthomosaic.
+- Rules: `/mnt/rip/vicarius_drive/CLAUDE.md` and `CLAUDE.md` in this clone.
 
-## Changelog
-
-- v0.1.0 (2026-02-13): Initial VICARIUS integration, split from the upstream `3D_vicarius` project.
-- v0.2.0 (2026-05-15): Step 2 now iterates by the tracking CSV instead of the directory listing, takes the shared project lock, adds the `MISSING_CHUNK` and `MISSING_PSX` sentinels, and finishes with a completeness sweep. Driven by the 2026-05 FLC T6 incident.
+Lauren Olinger

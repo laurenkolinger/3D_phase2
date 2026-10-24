@@ -1,0 +1,87 @@
+"""
+Module: tests/test_module_yaml_argv.py
+Purpose: Prove the real module.yaml, read by the desktop's module registry and
+    turned into argv by the desktop runner's _build_argv, gives a command line
+    run_phase2.build_parser() accepts: every flag known, --run-dir, --purpose
+    and --yes present, --force and --cpu-only only when true. Also checks every
+    output binds a descriptor with eml true and every parameter has a tooltip.
+Inputs: this clone's module.yaml; the desktop code at VICARIUS_UI_OS_DIR (or
+    /mnt/rip/vicarius_drive/vicarius_ui_os), skipped with a printed reason
+    when absent.
+Outputs: none.
+"""
+from __future__ import annotations
+
+import importlib
+import os
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+CLONE = Path(__file__).resolve().parents[1]
+MODULES_ROOT = CLONE.parent.parent
+UI_OS = Path(os.environ.get("VICARIUS_UI_OS_DIR") or "/mnt/rip/vicarius_drive/vicarius_ui_os")
+sys.path.insert(0, str(CLONE / "src"))
+import run_phase2  # noqa: E402
+
+FORM = {"ids": "MRS_T1_2023ann,MRS_T1_2024_pbl", "run_id": "TCRMP_V2_27sep26_LO_MRS1_23ann-24pbl",
+        "run_dir": "/x/modules/3D_phase2/inprocess/run_1", "params_version": "v0.2.0",
+        "params_file": "/x/voyager2/versions/v0.2.0.yaml", "limit_scale_mm": 4.94, "limit_scale_pct": 0.66,
+        "limit_spread_mm": 8.65, "settings_saved_at": "2026-09-26T21:54:25-04:00", "settings_saved_by": "LO",
+        "shelf_source": "146.226.147.140:/volume6/Archive8_12TB/driver_deposits/T/MRS_T1_3D",
+        "__purpose": "Driver batch_v2_20260927-020000 turn001"}
+
+
+@pytest.fixture(scope="module")
+def desktop():
+    """The desktop's runner and module registry, imported by path."""
+    if not (UI_OS / "runner.py").is_file():
+        pytest.skip(f"the desktop code is not at {UI_OS}")
+    sys.path.insert(0, str(UI_OS))
+    runner = importlib.import_module("runner")
+    registry = importlib.import_module("module_registry")
+    return runner, registry
+
+
+def _argv(desktop, monkeypatch, **extra):
+    runner, registry = desktop
+    detail = registry.get_module("3D_phase2", modules_root=MODULES_ROOT)
+    raw = yaml.safe_load((CLONE / "module.yaml").read_text())
+    detail["cli"], detail["ui"] = raw.get("cli") or {}, raw.get("ui") or {}  # as the driver's resolve_module_detail does
+    monkeypatch.setattr(runner, "MODULES_ROOT", MODULES_ROOT)
+    argv = runner._build_argv(detail, "", "", dict(FORM, **extra))
+    assert argv[1].endswith("src/run_phase2.py")
+    return argv[2:]
+
+
+@pytest.mark.parametrize("force,cpu", [(True, True), (False, False)])
+def test_the_runner_argv_parses(desktop, monkeypatch, force, cpu):
+    argv = _argv(desktop, monkeypatch, force=force, cpu_only=cpu)
+    args = run_phase2.build_parser().parse_args(argv)
+    assert args.run_dir == FORM["run_dir"] and args.yes and args.purpose == FORM["__purpose"]
+    assert args.force is force and args.cpu_only is cpu
+    assert ("--force" in argv) is force and ("--cpu-only" in argv) is cpu
+    assert args.limit_scale_mm == 4.94 and args.ids == FORM["ids"]
+    assert args.shelf_source == FORM["shelf_source"]
+    run_phase2.validate_args(args)  # a driver form is accepted as a driver run
+
+
+def test_every_output_binds_a_descriptor_and_every_parameter_has_a_tooltip():
+    data = yaml.safe_load((CLONE / "module.yaml").read_text())
+    assert data["cli"]["interactive"] is True
+    datasets = Path(os.environ.get("VICARIUS_ROOT") or "/mnt/rip/vicarius_drive/vicarius") / "_METADATA" / \
+        "dictionary" / "datasets"
+    for output in data["outputs"]:
+        assert output["eml"] is True
+        if datasets.is_dir():
+            assert (datasets / f"{output['dataset']}.yaml").is_file(), output["dataset"]
+    for parameter in data["parameters"]:
+        tip = parameter.get("description", "")
+        assert tip.endswith(".") and not tip.startswith("You"), parameter["name"]
+    for key, flag in data["cli"]["flag_map"].items():
+        name = key[:-len("_flag")]
+        if name not in ("purpose", "yes"):
+            assert any(p["name"] == name for p in data["parameters"]), key
+        assert flag in {a for action in run_phase2.build_parser()._actions for a in action.option_strings}

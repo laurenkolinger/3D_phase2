@@ -1,584 +1,919 @@
 #!/usr/bin/env python3
 """
-run_phase2.py - Interactive CLI runner for 3D Phase 2 processing.
-
-Handles automatic scaling (step2) and dual model export with
-orthomosaic generation (step3). Designed to be re-run safely after
-manual scaling interventions.
+Module: run_phase2.py
+Purpose: The command line entry of Voyager 2. Validates a run over one
+    transect's processing folder, takes the processing lock, checks free
+    space and memory (and the GPU right of way when a card is used), launches
+    step2_export.py inside Metashape, turns its event lines into run state and
+    registry writes, and tallies the output folder: manifest, markers-derived
+    alignment spread, text files, row facts, and for a real run the step 2
+    registry cells and snapshot.
+Inputs: flags only, never a prompt (module.yaml cli.flag_map drives them from
+    the desktop form or the driver). A real run takes --ids (or --site and
+    --transect) of rows whose processing_location is one local processing
+    folder; a test run (--test-run) takes --source-folder, a test copy on the
+    Voyager 2 stage, and writes only the voyager2 facts. Both need --run-dir,
+    a run folder the launcher minted. A real run also takes --shelf-source,
+    the Shelf path the driver pulled the processing folder from, and works
+    only on a driver copy in the Voyager 2 stage, never on the Edit bench.
+Outputs: <SITE>_<T#>_3doutput beside the processing folder (see README.md),
+    project.json in the run folder, <processing folder>/console/step2_<stamp>.log,
+    registry writes as described above, and a row per product in the module's
+    manifest.csv. Exit codes: 0 done, 42 paused, 3 refused, 1 failed.
 
 Usage:
-    python src/run_phase2.py
-    python src/run_phase2.py --project /path/to/project_dir
+    python3 src/run_phase2.py --test-run --source-folder <stage>/test_<stamp>/MRS_T1_3D \\
+        --run-dir <VICARIUS_ROOT>/modules/3D_phase2/inprocess/run_<...> --ids MRS_T1_2023ann,... \\
+        --limit-scale-mm 4.94 --limit-scale-pct 0.66 --limit-spread-mm 8.65 --cpu-only --yes
 """
+from __future__ import annotations
 
 import argparse
-import csv
+import fcntl
+import json
 import os
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# VICARIUS logging integration
-# ---------------------------------------------------------------------------
-VICARIUS_ROOT = os.environ.get("VICARIUS_ROOT", "/mnt/vicarius_drive/vicarius")
-sys.path.insert(0, os.path.join(VICARIUS_ROOT, "_logging", "src"))
-try:
-    from vicarius_log import get_log
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
-    VICARIUS_LOGGING = True
-except ImportError:
-    VICARIUS_LOGGING = False
+import artifact_manifest  # noqa: E402
+import events  # noqa: E402
+import gpu_claim  # noqa: E402
+import locations  # noqa: E402
+import manifest_out  # noqa: E402
+import metashape_procs  # noqa: E402
+import params as params_mod  # noqa: E402
+import registry_client  # noqa: E402
+import run_state  # noqa: E402
+import space_check  # noqa: E402
+import tally  # noqa: E402
 
-# ---------------------------------------------------------------------------
-# Paths
-# ---------------------------------------------------------------------------
-SRC_DIR = Path(__file__).resolve().parent  # github_repo/src/
-GITHUB_REPO_DIR = SRC_DIR.parent  # github_repo/
-MODULE_DIR = GITHUB_REPO_DIR.parent  # modules/3D_phase2/
-
-# Metashape detection paths (ordered)
-METASHAPE_SEARCH_PATHS = [
-    "/home/bizon/applications/metashape-pro_2_2_2_amd64/metashape-pro/metashape",
-]
-
-# Cooperative-pause contract. A step (step2/step3) that sees the pause sentinel
-# exits with this code; we translate that into a PipelinePaused so main() can
-# stop the pipeline gracefully and propagate PAUSE_EXIT_CODE to the VICARIUS
-# runner (which records the run as "paused", not "failed"). Re-running resumes.
+MODULE = "3D_phase2"
+EXPORT_SCRIPT = SRC_DIR / "step2_export.py"
 PAUSE_EXIT_CODE = 42
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_REFUSED = 3
+METASHAPE_SEARCH_PATHS = ("/home/bizon/applications/metashape-pro_2_2_2_amd64/metashape-pro/metashape",)
+METASHAPE_ENV = "METASHAPE_PATH"
+SCALE_UTILS_REL = ("modules", "3D_phase_1", "github_repo", "src")
+PAUSE_SENTINEL = ".pause_requested"
+LOCK_NAME = ".processing.lock"
+LOCK_RETRIES = 3
+LOCK_RETRY_S = 0.2
+CONSOLE_DIR = "console"
+PLAN_NAME = "voyager2_plan.json"
+DEFAULT_INITIALS = "LO"
+STAMP = "%Y%m%d-%H%M%S"
+GB = 1_000_000_000
+MM_PER_M = 1000.0
+GPU_PROCEED = ("granted", "unregistered")
+# Who a memory refusal names: a CPU run needs compute.min_available_gb, and
+# beside a manual edit window at least the ladder's beside_editor_min_available_gb.
+CPU_RUN_LABEL = "VOYAGER 2 on the CPU"
+CPU_RUN_BESIDE_EDITOR_LABEL = "VOYAGER 2 on the CPU beside a manual edit window"
+STEP_OF_STAGE = {"scanning": 1, "grid": 1, "tallying": 3}
+RESUMED_NOTE = "resumed after interrupted run"
+INACTIVE_STAGES = ("", "done", "failed")
+RUN_ID_MAX = 200
+AST = timezone(timedelta(hours=-4))
+CELL_STAMP = "%Y-%m-%d %H:%M:%S"
+# A Shelf path as the driver records it: host:/absolute/path (spec 4.13 pullbacks[].shelf).
+SHELF_STRING = re.compile(r"^[^\s/:]+:/\S+\Z")
+STALE_LOCK_NOTE = "removed a lock left by an ended Metashape session"
+TEST_RUN_KIND, DRIVER_RUN_KIND = "test", "driver"   # manifest_out.RUN_KINDS
+MANIFEST_NAME = "vigil_manifest.json"
 
 
-class PipelinePaused(Exception):
-    """Raised when a step exits because a pause was requested."""
+def ast_time(text):
+    """An AST datetime from an ISO stamp with an offset or a cell stamp without one (read as AST), else None."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.strip())
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=AST)
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+
+def now_ast(fmt: str = CELL_STAMP) -> str:
+    """Now in Atlantic Standard Time, formatted (registry cells use YYYY-MM-DD HH:MM:SS)."""
+    return datetime.now(AST).strftime(fmt)
 
 
-def banner(text: str) -> None:
-    """Print a section banner."""
-    print()
-    print("=" * 60)
-    print(f"  {text}")
-    print("=" * 60)
+class Refusal(RuntimeError):
+    """A run Voyager 2 will not start; the message is the sentence a person reads."""
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The command line; every flag is one module.yaml cli.flag_map names."""
+    p = argparse.ArgumentParser(description="VOYAGER 2: export the delivered products of one edited transect.")
+    p.add_argument("--ids", default="", help="comma-separated readable ids, all of one transect")
+    p.add_argument("--site", default="", help="site code, with --transect, instead of --ids")
+    p.add_argument("--transect", default="", help="transect code, with --site")
+    p.add_argument("--run-id", default="", help="the run id recorded in facts, manifest and report")
+    p.add_argument("--run-dir", required=True, help="the run folder the launcher minted")
+    p.add_argument("--params-version", default="", help="the voyagerparams version recorded with the run")
+    p.add_argument("--params-file", default="", help="a voyagerparams version file with a voyager2 block")
+    p.add_argument("--limit-scale-mm", type=float, required=True, help="scale error limit in mm")
+    p.add_argument("--limit-scale-pct", type=float, required=True, help="scale error limit in percent")
+    p.add_argument("--limit-spread-mm", type=float, required=True, help="alignment spread limit in mm")
+    p.add_argument("--settings-saved-at", default="", help="when those limits were saved")
+    p.add_argument("--settings-saved-by", default="", help="who saved those limits")
+    p.add_argument("--force", action="store_true",
+                   help="rebuild every product even when a verified one exists; a relaunch of an "
+                        "unfinished run in the same --run-dir keeps what it rebuilt")
+    p.add_argument("--test-run", action="store_true", help="a test run on a copy: only the voyager2 facts are written")
+    p.add_argument("--source-folder", default="", help="the test copy, with --test-run")
+    p.add_argument("--test-source", default="", help="the folder the test copy was made from, recorded as a fact")
+    p.add_argument("--shelf-source", default="", help="a driver run: the Shelf path host:/.../<SITE>_<T#>_3D "
+                                                      "the processing folder was pulled from")
+    p.add_argument("--cpu-only", action="store_true", help="never touch a card, whatever the parameters say")
+    p.add_argument("--initials", default=DEFAULT_INITIALS, help="initials for the run's access log")
+    p.add_argument("--purpose", default="", help="purpose of the run, for the access log")
+    p.add_argument("--yes", action="store_true", help="accepted for the runner; Voyager 2 never prompts")
+    return p
+
+
+def _positive(value: float, flag: str) -> float:
+    """Refuse a limit that is not a finite number above zero."""
+    if not (value > 0) or value == float("inf"):
+        raise Refusal(f"{flag} must be a number above zero, got {value}")
+    return value
+
+
+def validate_args(args) -> None:
+    """Every flag checked before anything is touched; raises Refusal with the sentence."""
+    for flag in ("limit_scale_mm", "limit_scale_pct", "limit_spread_mm"):
+        _positive(getattr(args, flag), "--" + flag.replace("_", "-"))
+    args.id_list = [i.strip() for i in args.ids.split(",") if i.strip()]
+    if not args.id_list and not (args.site and args.transect):
+        raise Refusal("name the timepoints with --ids, or --site with --transect")
+    if args.id_list and (args.site or args.transect):
+        raise Refusal("give --ids or --site with --transect, not both")
+    if args.test_run != bool(args.source_folder):
+        raise Refusal("--test-run and --source-folder go together")
+    if args.test_source and not args.test_run:
+        raise Refusal("--test-source belongs to a test run")
+    if args.test_run and args.shelf_source:
+        raise Refusal("--shelf-source belongs to a driver run; a test run records --test-source")
+    if not args.test_run and not SHELF_STRING.match(args.shelf_source):
+        raise Refusal("a driver run needs --shelf-source, the Shelf path host:/.../<SITE>_<T#>_3D the driver "
+                      f"pulled the processing folder from, got {args.shelf_source!r}")
+    if len(args.run_id) > RUN_ID_MAX or any(c in args.run_id for c in "/\\\n\r\t"):
+        raise Refusal("--run-id must be one line of at most 200 characters with no slash")
+
+
+# GPU traffic (spec docs/superpowers/specs/2026-09-28-gpu-traffic-design.md,
+# section 12): whenever the run is allowed on fewer than every card, the
+# check's answer carries a human-readable "notice" string, printed in this
+# one format so the call site never repeats a bare literal.
+GPU_NOTICE_LINE_FORMAT = "{notice}"
+
+# A notice comes from the GPU traffic registry, which an admin edits through
+# the matrix; flatten any control character in it to a single space so it
+# always prints as one stdout line no matter what the stored text contains.
+_GPU_NOTICE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+# The environment variable a launcher (vicarius_ui_os/runner.py, the driver,
+# the queue) sets before spawning this script when it has already pinned a
+# card; a bare shell invocation never sets it.
+CUDA_VISIBLE_DEVICES_ENV = "CUDA_VISIBLE_DEVICES"
+CUDA_DEVICE_ORDER_ENV = "CUDA_DEVICE_ORDER"
+
+# The only two variables a GPU traffic answer's "env" is ever applied for
+# (spec docs/superpowers/specs/2026-09-28-gpu-traffic-design.md section 7).
+# A malformed or hostile answer naming anything else (LD_PRELOAD, PATH, an
+# arbitrary variable) must never reach this process's environment: every
+# other key is dropped and warned about, never applied.
+GPU_ENV_ALLOWED_KEYS = frozenset({CUDA_VISIBLE_DEVICES_ENV, CUDA_DEVICE_ORDER_ENV})
+
+# Set to True the first time gpu_claim.check() rejects the pid= keyword (an
+# older gpu_claim.py copy not yet redeployed on this box), so the fallback in
+# _check_gpu_right_of_way() logs once per process rather than every call.
+_gpu_check_pid_kwarg_unsupported_logged = False
+
+# Set by a desktop launcher (vicarius_ui_os/runner.py, the driver) that has
+# already run its own right-of-way check, been granted, and set the card
+# environment, before spawning this script inside a "Run in terminal"
+# window: bash inside that terminal is not the claimed pid or its child, so
+# this script's own startup check would otherwise be refused by the very
+# claim the launcher made for it (a second self-refusal, found 2026-09-28,
+# distinct from the same-process one the pid= fix above already closes).
+# Exactly this string means skip the check; any other value or unset keeps
+# today's check with pid (spec docs/superpowers/specs/2026-09-28-gpu-
+# traffic-design.md section 7).
+VICARIUS_GPU_LAUNCHER_CLAIM_ENV = "VICARIUS_GPU_LAUNCHER_CLAIM"
+VICARIUS_GPU_LAUNCHER_CLAIM_VALUE = "1"
+
+# The notice a gated launcher already resolved, carried through the
+# environment instead of a check() answer since this script never calls
+# check() when VICARIUS_GPU_LAUNCHER_CLAIM_ENV is set.
+VICARIUS_GPU_NOTICE_ENV = "VICARIUS_GPU_NOTICE"
+
+
+def _clean_gpu_notice(notice: str) -> str:
+    """Flatten a GPU traffic notice to one printable line.
+
+    Parameters:
+        notice: the raw "notice" string from a gpu_claim.check() answer.
+
+    Returns: the notice with every control character replaced by a single
+    space and outer whitespace trimmed, so a hostile or corrupted value
+    still prints as exactly one stdout line.
+    """
+    return _GPU_NOTICE_CONTROL_CHARS_RE.sub(" ", notice).strip()
+
+
+def _emit_gpu_traffic_notice(notice) -> None:
+    """Print a GPU traffic notice string, if one is given.
+
+    Parameters:
+        notice: the raw notice value, from a gpu_claim.check() answer's
+            "notice" field or from the VICARIUS_GPU_NOTICE_ENV environment
+            variable a launcher set; anything other than a non-blank str is
+            ignored.
+
+    Returns:
+        None. Prints the notice once, on its own stdout line, formatted by
+        GPU_NOTICE_LINE_FORMAT (spec docs/superpowers/specs/2026-09-28-
+        gpu-traffic-design.md section 12). Does nothing when `notice` is
+        absent, blank, or only control characters.
+    """
+    if not isinstance(notice, str) or not notice.strip():
+        return
+    clean = _clean_gpu_notice(notice)
+    if not clean:
+        return
+    print(GPU_NOTICE_LINE_FORMAT.format(notice=clean))
+
+
+def _print_gpu_traffic_notice(answer: dict) -> None:
+    """Print a GPU traffic notice, if the answer carries one.
+
+    Parameters:
+        answer: the gpu_claim.check() decision dict.
+
+    Returns:
+        None. Delegates to _emit_gpu_traffic_notice() with answer["notice"].
+        Does nothing when the answer carries no "notice", which is always
+        true of an "unregistered" answer under the shared GPU traffic
+        contract.
+    """
+    _emit_gpu_traffic_notice(answer.get("notice") if isinstance(answer, dict) else None)
+
+
+def _apply_gpu_env(answer: dict) -> None:
+    """Apply a granted GPU traffic answer's per-card environment.
+
+    Parameters:
+        answer: the gpu_claim.check() decision dict on a "granted" decision.
+
+    Returns:
+        None. Does nothing when CUDA_VISIBLE_DEVICES is already set in
+        os.environ: a launcher that spawned this script has already pinned
+        a card, and this only fills the gap a bare shell leaves (spec docs/
+        superpowers/specs/2026-09-28-gpu-traffic-design.md section 7).
+        Otherwise merges gpu_claim.launch_env(answer) into os.environ so
+        run_child()'s "env = dict(os.environ, ...)" (line ~476) and
+        ffmpeg's CUDA decoding inherit it, applying only the keys in
+        GPU_ENV_ALLOWED_KEYS: an answer must never be able to set an
+        arbitrary variable (LD_PRELOAD, PATH, anything else) on this
+        process, so any other key is dropped with one warning naming what
+        was dropped. Warns on stderr and changes nothing when the answer's
+        "env" is not a mapping, when launch_env() raises, or when it
+        returns anything other than a dict: an optional per-card pin must
+        never be the reason a multi-day reconstruction fails to start.
+    """
+    if CUDA_VISIBLE_DEVICES_ENV in os.environ:
+        return
+    raw_env = answer.get("env") if isinstance(answer, dict) else None
+    if raw_env is not None and not isinstance(raw_env, dict):
+        print(
+            f"gpu_claim: the GPU traffic answer's env field was a "
+            f"{type(raw_env).__name__}, not a mapping; ignoring it.",
+            file=sys.stderr,
+        )
+    try:
+        env = gpu_claim.launch_env(answer)
+    except Exception as exc:  # noqa: BLE001 - an optional pin must not stop the run
+        print(f"gpu_claim: launch_env failed ({exc}); proceeding without a per-card pin",
+              file=sys.stderr)
+        return
+    if not isinstance(env, dict):
+        print("gpu_claim: launch_env did not return a mapping; proceeding without a per-card pin",
+              file=sys.stderr)
+        return
+    dropped = []
+    for key, value in env.items():
+        if not (isinstance(key, str) and isinstance(value, str)):
+            continue
+        if key not in GPU_ENV_ALLOWED_KEYS:
+            dropped.append(key)
+            continue
+        os.environ[key] = value
+    if dropped:
+        print(
+            "gpu_claim: the GPU traffic answer's env named "
+            f"{', '.join(sorted(dropped))}, which this launcher never "
+            f"applies (only {', '.join(sorted(GPU_ENV_ALLOWED_KEYS))} are); dropped.",
+            file=sys.stderr,
+        )
+
+
+def _check_gpu_right_of_way() -> None:
+    """Ask VICARIUS whether VOYAGER may touch a card right now, and stop unless it may.
+
+    Returns silently on "granted" or "unregistered" (port 5090 unreachable is
+    fail-open by design; gpu_claim.py has already warned once on stderr).
+    Advisory only, it never claims: the desktop runner or the driver made the
+    binding claim with this process's pid before spawning it. On "granted",
+    also applies the answer's per-card environment (_apply_gpu_env()) and,
+    whenever the answer carries a "notice" (this run is allowed on fewer
+    than every card), prints it (_print_gpu_traffic_notice()); nothing
+    changes on "unregistered" (spec docs/superpowers/specs/2026-09-28-gpu-
+    traffic-design.md, sections 7 and 12). Sends this process's own pid so
+    the server can leave out the claim start_job() made for this very run:
+    a launcher that spawns run_phase2.py and claims with the child's pid
+    must never have that same claim refuse the child's own check() (a
+    self-refusal, "model over model", found 2026-09-28). Falls back to
+    calling check() without pid=, logged once, when the copy of
+    gpu_claim.py on this box predates that keyword.
+
+    Skips the check entirely when VICARIUS_GPU_LAUNCHER_CLAIM_ENV is set to
+    VICARIUS_GPU_LAUNCHER_CLAIM_VALUE: a "Run in terminal" launch runs bash
+    inside the spawned terminal, which is not the claimed pid or its child,
+    so this script's own check() would otherwise be refused by the very
+    claim the launcher already made and was granted for it (a second,
+    distinct self-refusal found 2026-09-28). The launcher has already
+    checked, been granted, and set the card environment itself in that
+    case, so this only prints VICARIUS_GPU_NOTICE_ENV, if set, and returns.
+    Any other value or an unset variable keeps today's check with pid.
+
+    Raises:
+        SystemExit: status 1, after printing the gate's message, on any other
+            decision ("refused", "needs_pin", "wait", or a value this code does
+            not know), because only the two proceed values mean start.
+    """
+    if os.environ.get(VICARIUS_GPU_LAUNCHER_CLAIM_ENV) == VICARIUS_GPU_LAUNCHER_CLAIM_VALUE:
+        _emit_gpu_traffic_notice(os.environ.get(VICARIUS_GPU_NOTICE_ENV))
+        return
+    # The helper is contracted never to raise; a bug that broke that contract
+    # must never be the reason a long run dies, so a raise here fails open
+    # with a warning (found 2026-09-17 by the gate test).
+    global _gpu_check_pid_kwarg_unsupported_logged
+    try:
+        try:
+            result = gpu_claim.check(module=MODULE, by=DEFAULT_INITIALS, pid=os.getpid())
+        except TypeError:
+            if not _gpu_check_pid_kwarg_unsupported_logged:
+                print(
+                    "gpu_claim: this gpu_claim.py copy does not accept pid=; "
+                    "calling check() without it, so a self-refusal against "
+                    "this run's own claim cannot be ruled out until the "
+                    "copy is refreshed.",
+                    file=sys.stderr,
+                )
+                _gpu_check_pid_kwarg_unsupported_logged = True
+            result = gpu_claim.check(module=MODULE, by=DEFAULT_INITIALS)
+    except Exception as exc:  # noqa: BLE001 - see the comment above
+        print("gpu_claim: the GPU right-of-way check itself failed (" + str(exc) + "); proceeding unregistered",
+              file=sys.stderr)
+        return
+    decision = result.get("decision")
+    _print_gpu_traffic_notice(result)
+    if decision in GPU_PROCEED:
+        if decision == "granted":
+            _apply_gpu_env(result)
+        return
+    message = result.get("message") or "GPU right of way: VOYAGER may not start right now."
+    if decision == "wait":
+        message += " Start it again when the manual edit window has closed or memory is free."
+    print(message, file=sys.stderr)
+    sys.exit(1)
 
 
 def detect_metashape() -> str:
-    """Find the Metashape executable. Returns path or raises RuntimeError."""
-    env_path = os.environ.get("METASHAPE_PATH")
-    if env_path and os.path.isfile(env_path) and os.access(env_path, os.X_OK):
-        return env_path
-
-    for path in METASHAPE_SEARCH_PATHS:
-        if os.path.isfile(path) and os.access(path, os.X_OK):
+    """The Metashape executable from METASHAPE_PATH or the search list; Refusal when absent (never a prompt)."""
+    candidates = [os.environ.get(METASHAPE_ENV)] + list(METASHAPE_SEARCH_PATHS) + [shutil.which("metashape")]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
             return path
-
-    found = shutil.which("metashape")
-    if found:
-        return found
-
-    print("\nMetashape Pro executable not found automatically.")
-    print("Set $METASHAPE_PATH or provide the path below.")
-    user_path = input("Metashape executable path: ").strip().strip("'\"")
-    if user_path and os.path.isfile(user_path):
-        return user_path
-
-    raise RuntimeError(
-        "Metashape Pro not found. Install it or set $METASHAPE_PATH."
-    )
+    raise Refusal("Metashape Pro was not found; set METASHAPE_PATH to its executable")
 
 
-def validate_project_dir(project_dir: Path) -> dict:
-    """Validate that PROJECT_DIR has the required structure from Phase 1.
+def acquire_project_lock(folder: Path, what: str):
+    """Take the exclusive flock on <folder>/.processing.lock that step 1 takes; keep the file open.
 
-    Returns dict with paths to key files/dirs, or raises ValueError.
+    Raises:
+        Refusal: naming the holder when another step holds it.
     """
-    errors = []
-
-    psxraw_dir = project_dir / "processing" / "psxraw"
-    if not psxraw_dir.exists():
-        errors.append(f"Missing: {psxraw_dir}")
-
-    params_file = project_dir / "analysis_params.yaml"
-    if not params_file.exists():
-        errors.append(f"Missing: {params_file}")
-
-    # Find tracking CSV
-    csv_files = list(project_dir.glob("status_*.csv"))
-    if not csv_files:
-        errors.append(f"No status_*.csv tracking file found in {project_dir}")
-
-    # Check for PSX files
-    if psxraw_dir.exists():
-        psx_files = list(psxraw_dir.glob("*.psx"))
-        if not psx_files:
-            errors.append(f"No .psx files found in {psxraw_dir}")
-
-    if errors:
-        raise ValueError(
-            "PROJECT_DIR validation failed:\n  " + "\n  ".join(errors)
-            + "\n\nMake sure Phase 1 has been run on this project first."
-        )
-
-    return {
-        "psxraw_dir": psxraw_dir,
-        "params_file": params_file,
-        "csv_file": csv_files[0] if csv_files else None,
-    }
-
-
-def read_tracking_status(csv_file: Path) -> list:
-    """Parse the tracking CSV and return a list of model status dicts."""
-    models = []
-    with open(csv_file, newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            models.append({
-                "model_id": row.get("Model ID", "").strip(),
-                "step1_complete": row.get("Step 1 complete", "").strip().lower() == "true",
-                "step2_complete": row.get("Step 2 complete", "").strip().lower() == "true",
-                "step3_complete": row.get("Step 3 complete", "").strip().lower() == "true",
-                "scale": row.get("Scale", "").strip(),
-                "scale_error": row.get("Scale Error (m)", "").strip(),
-            })
-    return models
-
-
-def print_status_summary(models: list) -> dict:
-    """Print a formatted status summary and return counts."""
-    total = len(models)
-    step1_done = sum(1 for m in models if m["step1_complete"])
-    scale_pass = sum(1 for m in models if m["scale"] == "PASS")
-    scale_fail = sum(1 for m in models if m["scale"] == "FAIL")
-    scale_done = sum(1 for m in models if m["scale"] == "DONE")
-    scale_none = sum(1 for m in models if m["scale"] == "" and m["step1_complete"])
-
-    print(f"  Total models:          {total}")
-    print(f"  Step 1 complete:       {step1_done}")
-    print(f"  Scale status:")
-    if scale_none > 0:
-        print(f"    Needs scaling:       {scale_none}")
-    if scale_pass > 0:
-        print(f"    PASS (ready for export): {scale_pass}")
-    if scale_fail > 0:
-        print(f"    FAIL (needs manual fix): {scale_fail}")
-    if scale_done > 0:
-        print(f"    DONE (already exported): {scale_done}")
-
-    return {
-        "total": total,
-        "step1_done": step1_done,
-        "scale_pass": scale_pass,
-        "scale_fail": scale_fail,
-        "scale_done": scale_done,
-        "scale_none": scale_none,
-    }
-
-
-def print_fail_instructions(fail_models: list, project_dir: Path) -> None:
-    """Print instructions for manually fixing FAIL models."""
-    banner("MODELS REQUIRING MANUAL SCALING")
-    print()
-    print("  The following models failed automatic scaling:")
-    print()
-    for m in fail_models:
-        error_str = f" (error: {m['scale_error']}m)" if m["scale_error"] else ""
-        print(f"    - {m['model_id']}{error_str}")
-    print()
-    print("  To fix:")
-    print(f"  1. Open the PSX file in {project_dir / 'processing' / 'psxraw'}/")
-    print("  2. For each failed model chunk:")
-    print("     a. Check that coded targets are detected correctly")
-    print("     b. Manually position markers if needed")
-    print("     c. Add/adjust scale bars with known distances")
-    print("     d. Apply the scale transformation")
-    print("  3. Save the PSX and close Metashape")
-    print(f"  4. Edit the tracking CSV: {project_dir / 'status_*.csv'}")
-    print("     Change the 'Scale' column from 'FAIL' to 'PASS' for fixed models")
-    print("  5. Re-run this module (3D_phase2) on the same PROJECT_DIR")
-    print()
-
-
-def print_completion_summary(
-    project_dir: Path,
-    models_before: list,
-    models_after: list,
-) -> None:
-    """Print final completion summary."""
-    newly_done = sum(
-        1 for m in models_after if m["scale"] == "DONE"
-    ) - sum(
-        1 for m in models_before if m["scale"] == "DONE"
-    )
-    remaining_fail = [m for m in models_after if m["scale"] == "FAIL"]
-    remaining_pass = [m for m in models_after if m["scale"] == "PASS"]
-
-    banner("PHASE 2 COMPLETE")
-    print()
-    print(f"  Project: {project_dir}")
-    print()
-    if newly_done > 0:
-        print(f"  Models exported this run: {newly_done}")
-        print(f"  Outputs in: {project_dir / 'output'}/")
-        print(f"    models/       - Hi-poly and lo-poly OBJ + textures")
-        print(f"    orthomosaics/ - Full and tiled orthomosaics")
-        print(f"    reports/      - Processing reports (PDF)")
-        print(f"    psx/          - Final PSX files (hi-poly + lo-poly)")
-        print(f"    frames/       - Moved from processing/")
-
-    if remaining_pass:
-        print(f"\n  Models still at PASS (not yet exported): {len(remaining_pass)}")
-        for m in remaining_pass:
-            print(f"    - {m['model_id']}")
-
-    if remaining_fail:
-        print(f"\n  Models still FAIL (need manual fix): {len(remaining_fail)}")
-        for m in remaining_fail:
-            print(f"    - {m['model_id']} (error: {m['scale_error']}m)")
-        print(f"\n  Fix these and re-run 3D_phase2 on {project_dir}")
-
-    if not remaining_fail and not remaining_pass:
-        print("\n  All models successfully processed!")
-
-    print()
-    print("=" * 60)
-
-
-def run_step2(project_dir: Path, metashape_path: str) -> None:
-    """Run automatic scaling (step 2) via Metashape."""
-    banner("STEP 2: Automatic Scaling")
-    print()
-
-    venv_packages = project_dir / ".venv" / "lib" / "python3.9" / "site-packages"
-    step2_script = SRC_DIR / "step2.py"
-
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(venv_packages)
-
-    cmd = [metashape_path, "-r", str(step2_script), str(project_dir)]
-    print(f"  Running: {' '.join(cmd)}")
-    print()
-
-    process = subprocess.run(cmd, env=env, cwd=str(GITHUB_REPO_DIR))
-
-    if process.returncode == PAUSE_EXIT_CODE:
-        raise PipelinePaused("Step 2 paused at a model boundary")
-    if process.returncode != 0:
-        raise RuntimeError(f"Step 2 failed with return code {process.returncode}")
-
-    print("\n  Step 2 complete.")
-
-
-def run_step3(project_dir: Path, metashape_path: str) -> None:
-    """Run dual model export and orthomosaics (step 3) via Metashape."""
-    banner("STEP 3: Dual Model Export & Orthomosaics")
-    print()
-
-    venv_packages = project_dir / ".venv" / "lib" / "python3.9" / "site-packages"
-    step3_script = SRC_DIR / "step3.py"
-
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(venv_packages)
-
-    cmd = [metashape_path, "-r", str(step3_script), str(project_dir)]
-    print(f"  Running: {' '.join(cmd)}")
-    print()
-
-    process = subprocess.run(cmd, env=env, cwd=str(GITHUB_REPO_DIR))
-
-    if process.returncode == PAUSE_EXIT_CODE:
-        raise PipelinePaused("Step 3 paused at a model boundary")
-    if process.returncode != 0:
-        raise RuntimeError(f"Step 3 failed with return code {process.returncode}")
-
-    print("\n  Step 3 complete.")
-
-
-def create_vicarius_run(purpose: str, study: str) -> Path:
-    """Create a VICARIUS run in inprocess/ for metadata tracking."""
-    sys.path.insert(0, str(SRC_DIR))
-    from init_run import init_run
-
-    run_name = f"run_{time.strftime('%Y%m%d_%H%M%S')}"
-    run_dir = init_run(
-        run_name=run_name,
-        module_path=MODULE_DIR,
-        purpose=purpose,
-        study=study,
-    )
-    return run_dir
-
-
-def _handle_pause(exc, start_time, start_event):
-    """Log a clean pause and exit with PAUSE_EXIT_CODE (not a failure)."""
-    banner("PHASE 2 PAUSED")
-    print()
-    print(f"  {exc}")
-    print(
-        "  Re-run 3D_phase2 on the same project to resume "
-        "(scaled / exported models are skipped)."
-    )
-    print()
-    if VICARIUS_LOGGING and start_event:
+    path = folder / LOCK_NAME
+    handle = open(path, "a+")
+    for attempt in range(LOCK_RETRIES):
         try:
-            log = get_log()
-            log.process_end(
-                module="3D_phase2",
-                status="paused",
-                duration_sec=time.time() - start_time,
-                parent_event_id=start_event,
-                notes=str(exc),
-            )
-        except Exception:
-            pass
-    sys.exit(PAUSE_EXIT_CODE)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if attempt == LOCK_RETRIES - 1:
+                handle.seek(0)
+                holder = handle.read().strip() or "(unknown holder)"
+                handle.close()
+                raise Refusal(f"another VICARIUS 3D step is running on {folder} ({holder}); {what} refused")
+            time.sleep(LOCK_RETRY_S)
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"pid={os.getpid()} step=voyager2 host={socket.gethostname()} "
+                 f"started={now_ast()} AST\n")
+    handle.flush()
+    return handle
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="3D Phase 2: Automatic Scaling + Dual Model Export + Orthomosaics"
-    )
-    parser.add_argument(
-        "--project", "-p", type=Path, help="Project directory path (from Phase 1)"
-    )
-    parser.add_argument(
-        "--purpose",
-        type=str,
-        default=None,
-        help="Run purpose (Commandment VI). When set, the interactive purpose "
-        "prompt is skipped — the VICARIUS UI form provides this.",
-    )
-    parser.add_argument(
-        "--study",
-        type=str,
-        default=None,
-        help="Associated study tag (e.g., S2_3D_structure). When set, the "
-        "interactive study prompt is skipped.",
-    )
-    parser.add_argument(
-        "--yes",
-        action="store_true",
-        help="Skip remaining confirmation prompts. Used by the VICARIUS UI "
-        "to run non-interactively when all inputs come from the form.",
-    )
-    args = parser.parse_args()
+class Run:
+    """One Voyager 2 run: resolution, preflight, the Metashape child, and the tally."""
 
-    start_time = time.time()
+    def __init__(self, args):
+        """Parameters: args, the validated command line."""
+        self.args = args
+        self.test = args.test_run
+        self.initials = args.initials
+        self.rows = []
+        self.ids = []
+        self.failures = {}
+        self.done = set()
+        self.completed = set()
+        self.run_notes = []
+        self.stop_reason = ""
+        self.stop_note = ""
+        self.notes = {}
+        self.grid_event = {}
+        self.psx_event = {}
+        self.refused_reason = ""
+        self.tallied = False
+        self.started = time.monotonic()
+        self.started_at = now_ast()
+        self.log = None
 
-    # ---- Get project path ----
-    if args.project:
-        project_dir = args.project.expanduser().resolve()
-    else:
-        banner("3D Phase 2 - Scaling + Export + Orthomosaics")
-        print()
-        print("This tool will:")
-        print("  1. Run automatic scaling on your models (step 2)")
-        print("  2. Export hi-poly and lo-poly models (step 3)")
-        print("  3. Generate orthomosaics")
-        print()
-        print("Prerequisites:")
-        print("  - Phase 1 must be complete (step 0 + step 1)")
-        print("  - Manual straightening step must be done")
-        print()
-        raw = input("Project directory path (from Phase 1): ").strip().strip("'\"")
-        if not raw:
-            print("Error: Project directory required.")
-            sys.exit(1)
-        project_dir = Path(raw).expanduser().resolve()
+    # -- resolution ---------------------------------------------------------------
 
-    # ---- Validate project ----
-    print(f"\nValidating project: {project_dir}")
-    try:
-        project_info = validate_project_dir(project_dir)
-    except ValueError as e:
-        print(f"\nError: {e}")
-        sys.exit(1)
-    print("  Project structure valid.")
-
-    # ---- Detect Metashape ----
-    print("\nDetecting Metashape installation...")
-    metashape_path = detect_metashape()
-    print(f"  Found: {metashape_path}")
-
-    # ---- Read current status ----
-    banner("CURRENT PROJECT STATUS")
-    models_before = read_tracking_status(project_info["csv_file"])
-    counts = print_status_summary(models_before)
-
-    if counts["step1_done"] == 0:
-        print("\n  No models have completed Step 1. Run Phase 1 first.")
-        sys.exit(1)
-
-    # Determine what needs to happen
-    needs_step2 = counts["scale_none"] > 0 or counts["scale_fail"] > 0
-    has_pass_models = counts["scale_pass"] > 0
-
-    if not needs_step2 and not has_pass_models:
-        if counts["scale_done"] == counts["total"]:
-            print("\n  All models already fully processed (Scale=DONE). Nothing to do.")
-            sys.exit(0)
-
-    # ---- Purpose and study (Commandment VI) ----
-    banner("PURPOSE (Commandment VI)")
-    if args.purpose:
-        purpose = args.purpose.strip()
-        print(f"  Purpose (from --purpose): {purpose}")
-    elif args.yes:
-        # Non-interactive run (UI/CLI flag_map): never prompt. Falls back to
-        # the default purpose below. See feedback_no_cli_prompts_in_ui.
-        purpose = ""
-    else:
-        purpose = input("  Why are you running this? ").strip()
-    if not purpose:
-        purpose = "3D Phase 2 processing"
-    if args.study is not None:
-        study = args.study.strip()
-        if study:
-            print(f"  Study (from --study): {study}")
-    elif args.yes:
-        # Non-interactive run: no study supplied, no prompt.
-        study = ""
-    else:
-        study = input("  Associated study (e.g., S2_3D_structure) [blank=none]: ").strip()
-
-    # ---- Create VICARIUS run ----
-    vicarius_run_dir = None
-    try:
-        vicarius_run_dir = create_vicarius_run(purpose, study)
-        print(f"\n  VICARIUS run created: {vicarius_run_dir.name}")
-    except Exception as e:
-        print(f"\n  Warning: Could not create VICARIUS run: {e}")
-
-    # ---- Symlink project in VICARIUS run ----
-    if vicarius_run_dir:
+    def resolve(self) -> None:
+        """Rows, the processing folder, the psx, the output folder, parameters and the run folder."""
+        args = self.args
+        root = locations.vicarius_root()
+        self.run_dir = locations.validate_run_dir(args.run_dir, root)
+        registry_client.configure(test_run=self.test)
         try:
-            project_link = vicarius_run_dir / "outputs" / "project"
-            if not project_link.exists():
-                os.symlink(str(project_dir), str(project_link))
-        except Exception:
-            pass
-
-    # ---- Log process start ----
-    start_event = None
-    if VICARIUS_LOGGING:
+            self.rows = registry_client.rows_for(ids=args.id_list, site=args.site, transect=args.transect)
+        except KeyError as exc:
+            raise Refusal(str(exc.args[0])) from exc
+        if not self.rows:
+            raise Refusal(f"the registry has no rows for {args.site} {args.transect}")
+        self.ids = [r["readable_id"] for r in self.rows]
+        if len({(r["site"], r["transect"]) for r in self.rows}) != 1:
+            raise Refusal("the timepoints named belong to more than one transect")
+        self.processing = self._processing_folder(root)
+        if not self.test and posix_basename(self.args.shelf_source) != self.processing.name:
+            raise Refusal(f"--shelf-source names {posix_basename(self.args.shelf_source)}, but the processing "
+                          f"folder is {self.processing.name}")
+        site, transect = locations.site_transect(self.processing)
+        if (site, transect) != (self.rows[0]["site"], self.rows[0]["transect"]):
+            raise Refusal(f"{self.processing.name} is not the processing folder of {self.rows[0]['site']} "
+                          f"{self.rows[0]['transect']}")
+        expected = None if self.test else os.path.basename(self.rows[0].get("psx_file") or "") or None
+        self.psx = locations.the_psx(self.processing, expected)
+        self.output = locations.output_folder(self.processing)
         try:
-            log = get_log()
-            start_event = log.process_start(
-                module="3D_phase2",
-                purpose=purpose,
-                study=study if study else None,
-                inputs=[str(project_dir)],
-            )
-        except Exception as e:
-            print(f"  Warning: VICARIUS logging failed: {e}")
+            self.params, version = params_mod.load(args.params_file or None)
+        except params_mod.ParamsError as exc:
+            raise Refusal(str(exc)) from exc
+        self.params_version = args.params_version or version
+        self.scale_utils_dir = root.joinpath(*SCALE_UTILS_REL)
+        if not (self.scale_utils_dir / "scale_utils.py").is_file():
+            raise Refusal(f"scale_utils.py of Voyager 1 is not at {self.scale_utils_dir}")
+        self.gpu_mask = 0 if args.cpu_only else int(self.params["compute"]["gpu_mask"])
+        self.run_id = args.run_id or self.run_dir.name
+        # Read before this run takes the processing lock, which would make every row read as live.
+        self.interrupted = {r["readable_id"] for r in self.rows
+                            if (r.get("stage") or "") not in INACTIVE_STAGES
+                            and not registry_client.run_is_live(r["readable_id"])}
 
-    # ---- Run Step 2 (if needed) ----
-    if needs_step2:
+    def _processing_folder(self, root: Path) -> Path:
+        """The folder the run works on: the test copy, or the driver copy every row points at.
+
+        A real run opens its folder writable and saves into it, so it is
+        refused unless the folder is a driver turn copy inside the Voyager 2
+        stage (batch_v2_<stamp>/turn<NNN>/<SITE>_<T#>_3D) and off the Edit
+        bench (spec A1.15: no Voyager 2 path opens an Edit bench folder).
+        """
+        if self.test:
+            return locations.validate_test_source(self.args.source_folder, locations.stage_root(root))
+        values = {(r.get("processing_location") or "").strip() for r in self.rows}
+        if len(values) != 1:
+            raise Refusal("the rows do not share one processing_location: " + ", ".join(sorted(values)))
+        value = values.pop()
+        if not value or ":" in value.split("/")[0] or not os.path.isabs(value):
+            raise Refusal(f"the processing folder is on the Shelf ({value}); Voyager 2 runs only on a local "
+                          f"copy the driver pulled back")
+        return locations.validate_turn_folder(value, locations.stage_root(root), locations.edit_bench(root))
+
+    # -- preflight -------------------------------------------------------------------
+
+    def clear_stale_lock(self) -> None:
+        """Refuse while a running Metashape may hold the psx; remove a lock an ended session left behind.
+
+        This run already holds .processing.lock, so no other VICARIUS step
+        can be starting Metashape on this folder meanwhile.
+        """
+        lock = locations.metashape_lock(self.psx)
+        if not os.path.lexists(lock):
+            return
+        holder = metashape_procs.lock_holder(lock)
+        if holder is not None:
+            raise Refusal(f"{self.psx.name} is open in Metashape (process {holder} may hold {lock}); "
+                          f"save and close it first")
         try:
-            run_step2(project_dir, metashape_path)
-        except PipelinePaused as e:
-            _handle_pause(e, start_time, start_event)
-        except RuntimeError as e:
-            print(f"\nERROR: {e}")
-            if VICARIUS_LOGGING and start_event:
+            os.remove(lock)
+        except OSError as exc:
+            raise Refusal(f"the lock {lock} left by an ended Metashape session could not be removed: {exc}") from exc
+        self.run_notes.append(STALE_LOCK_NOTE)
+
+    def preflight(self) -> None:
+        """Metashape's lock, unmixed run kinds, free space per timepoint, and the memory or GPU condition.
+
+        The space need is params.run_estimate_bytes: each timepoint's products
+        and psx share plus the orthomosaic asset its build adds to the
+        working copy on this disk.
+        """
+        self.clear_stale_lock()
+        mixed = self.run_kind_refusal()
+        if mixed:
+            raise Refusal(mixed)
+        need = params_mod.run_estimate_bytes(self.params, len(self.ids))
+        floor = int(self.params["min_free_disk_gb"] * GB)
+        try:
+            space_check.require_free(self.processing.parent, need, floor, "the run")
+        except space_check.SpaceShort as exc:
+            raise Refusal(str(exc)) from exc
+        if self.gpu_mask:
+            _check_gpu_right_of_way()
+            return
+        need_gb, who = self.params["compute"]["min_available_gb"], CPU_RUN_LABEL
+        if locations.editor_claim_active():
+            need_gb = max(need_gb, locations.ladder_min_available_gb() or 0)
+            who = CPU_RUN_BESIDE_EDITOR_LABEL
+        try:
+            space_check.require_memory(need_gb, who)
+        except space_check.MemoryShort as exc:
+            raise Refusal(str(exc)) from exc
+
+    # -- start -------------------------------------------------------------------------
+
+    def say(self, text: str) -> None:
+        """Print a line and copy it into the console log."""
+        print(text, flush=True)
+        if self.log:
+            self.log.write(text + "\n")
+            self.log.flush()
+
+    def start(self) -> None:
+        """Open the console log, stamp the run folder, and (real run) the registry's step 2 start cells."""
+        console = self.processing / CONSOLE_DIR
+        console.mkdir(exist_ok=True)
+        self.log_path = console / f"step2_{now_ast(STAMP)}.log"
+        if not self.test:
+            for row in self.rows:
+                registry_client.update(row["readable_id"], console_log=str(console))
+        self.log = open(self.log_path, "a", encoding="utf-8")
+        self.say(f"VOYAGER 2 {self.run_id}: {', '.join(self.ids)} in {self.processing}; output {self.output}; "
+                 f"{'test run' if self.test else 'driver run'}; compute {'gpu' if self.gpu_mask else 'cpu'}")
+        run_state.update_project_json(str(self.run_dir), steps={1: "running"}, current_step=1,
+                                      project_dir=str(self.processing),
+                                      access={"initials": self.initials, "action": "start",
+                                              "purpose": self.args.purpose or f"Voyager 2 {self.run_id}"})
+        self.output.mkdir(exist_ok=True)
+        for note in self.run_notes:
+            self.say(f"VOYAGER 2: {note}")
+        if self.test:
+            return
+        for row in self.rows:
+            rid = row["readable_id"]
+            for note in self.run_notes:
+                registry_client.append_note(rid, note)
+            if rid in self.interrupted:
+                registry_client.append_note(rid, RESUMED_NOTE)
+            registry_client.update(rid, console_log=str(self.log_path), step2_status="running",
+                                   step2_started=self.started_at, output_folder=self.output.name,
+                                   output_location=str(self.output))
+
+    def write_plan(self) -> Path:
+        """The plan step2_export.py reads, written into the run folder."""
+        psx_out = None
+        if self.params["psx"]["save"]:
+            psx_out = str(self.output / "psx" / (self.psx.stem + "_voyager2.psx"))
+        plan = {"psx": str(self.psx), "processing_folder": str(self.processing), "output_folder": str(self.output),
+                "ids": self.ids, "params": self.params, "params_version": self.params_version,
+                "limits": self.limits(), "run_id": self.run_id, "run_folder": str(self.run_dir),
+                "run_kind": self.run_kind(),
+                "scale_utils_dir": str(self.scale_utils_dir), "force": self.args.force,
+                "pause_sentinel": str(self.processing / PAUSE_SENTINEL), "gpu_mask": self.gpu_mask,
+                "psx_out": psx_out}
+        path = self.run_dir / PLAN_NAME
+        path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+        return path
+
+    def limits(self) -> dict:
+        """The thresholds in force, as recorded with every product."""
+        a = self.args
+        return {"scale_mm": a.limit_scale_mm, "scale_pct": a.limit_scale_pct, "spread_mm": a.limit_spread_mm,
+                "settings_saved_at": a.settings_saved_at or None, "settings_saved_by": a.settings_saved_by or None}
+
+    # -- the Metashape child -------------------------------------------------------------
+
+    def on_event(self, event: dict) -> None:
+        """Act on one event from step2_export.py: run state, registry stage, failures, notes."""
+        kind = event["event"]
+        if kind == "stage":
+            stage = event["stage"]
+            step = STEP_OF_STAGE.get(stage, 2)
+            run_state.update_project_json(str(self.run_dir), steps={step: "running"}, current_step=step)
+            if not self.test:
+                for rid in ([event["id"]] if event.get("id") else self.ids):
+                    registry_client.stage(rid, stage)
+        elif kind == "chunk_done":
+            self.done.add(event["id"])
+            self.say(f"Step 2 checkpoint: {event['id']} complete")
+        elif kind == "chunk_failed":
+            self.failures[event["id"]] = event["reason"]
+        elif kind == "note":
+            self.notes.setdefault(event.get("id"), []).append(event["text"])
+            if not self.test and event.get("id"):
+                registry_client.append_note(event["id"], event["text"])
+        elif kind == "grid":
+            self.grid_event = event
+            run_state.update_project_json(str(self.run_dir), steps={1: "done"})
+            self.say(f"Step 1 complete: shared frame {event['frame_width_m']} by {event['frame_height_m']} m")
+        elif kind == "psx_saved":
+            self.psx_event = event
+        elif kind == "refused":
+            self.refused_reason = event["reason"]
+        elif kind == "stopped":
+            self.stop_reason = event["reason"]
+
+    def run_child(self, metashape: str, plan: Path) -> int:
+        """Launch Metashape on step2_export.py, copy its output to the console log, and act on its events."""
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        cmd = [metashape, "-r", str(EXPORT_SCRIPT), "-platform", "offscreen", str(plan)]
+        self.say("Running: " + " ".join(cmd))
+        child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                                 cwd=str(SRC_DIR), text=True, bufsize=1)
+        for raw in child.stdout:
+            text = raw.rstrip("\n")
+            self.say(text)
+            event = events.parse(text)
+            if event:
+                self.on_event(event)
+        return child.wait()
+
+    # -- tally ----------------------------------------------------------------------------
+
+    def _source_mtime(self):
+        """The psx modification time before Voyager 2 first saved it (the edit's own save time)."""
+        path = self.output / tally.RESULTS_SUBDIR / "_run_state.json"
+        try:
+            return json.loads(path.read_text(encoding="utf-8")).get("source_psx_mtime")
+        except (OSError, ValueError):
+            return None
+
+    def run_facts(self) -> dict:
+        """Facts shared by every timepoint of the run."""
+        mtime = self._source_mtime()
+        saved_at = datetime.fromtimestamp(mtime, AST).isoformat(timespec="seconds") if mtime else None
+        psx_path = self.psx_event.get("path")
+        facts = {"run_kind": self.run_kind(), "compute": "gpu" if self.gpu_mask else "cpu",
+                 "resolution_mode": "fixed" if self.params["orthomosaic"]["resolution_mm"] else "native",
+                 "psx_saved_at": saved_at, "psx": psx_path,
+                 "psx_gb": (registry_client.tally_size_gb(str(Path(psx_path).with_suffix(".files"))) +
+                            round(os.path.getsize(psx_path) / GB, 2)) if psx_path else None,
+                 "psx_save_seconds": self.psx_event.get("seconds")}
+        if self.test:
+            limits = self.limits()
+            facts.update({"test_source": self.args.test_source or str(self.processing), "run_id": self.run_id,
+                          "params_version": self.params_version, "limit_scale_mm": limits["scale_mm"],
+                          "limit_scale_pct": limits["scale_pct"], "limit_spread_mm": limits["spread_mm"],
+                          "settings_saved_at": limits["settings_saved_at"],
+                          "settings_saved_by": limits["settings_saved_by"]})
+        else:  # spec A1.9: no test value outlives a real run
+            facts.update({"test_source": None, "output_shelf": None})
+        return facts
+
+    def _edit_after_step1(self, row: dict, saved_at) -> str | None:
+        """"true" when the psx was saved after step 1 finished, "false" otherwise, None when unknown.
+
+        psx_saved_at carries the AST offset and step1_finished is a cell
+        stamp in AST without one, so both are read as AST times before the
+        comparison instead of compared as text.
+        """
+        finished, saved = ast_time(row.get("step1_finished")), ast_time(saved_at)
+        if finished is None or saved is None:
+            return None
+        return "true" if saved > finished else "false"
+
+    def run_kind(self) -> str:
+        """"test" for a test run, "driver" for a real one (the manifest and facts vocabulary)."""
+        return TEST_RUN_KIND if self.test else DRIVER_RUN_KIND
+
+    def manifest_run(self) -> dict:
+        """The run every manifest entry this run writes names (tally.MANIFEST_RUN_KEYS)."""
+        mtime = self._source_mtime()
+        stamp = datetime.fromtimestamp(mtime, AST).isoformat(timespec="seconds") if mtime else None
+        return {"run_id": self.run_id, "run_kind": self.run_kind(), "params_version": self.params_version,
+                "source_psx_mtime": stamp}
+
+    def run_kind_refusal(self):
+        """The sentence when the output folder already holds timepoints of another run kind, else None."""
+        return manifest_out.run_kind_refusal(str(self.output / MANIFEST_NAME), self.run_kind())
+
+    def write_manifest(self, results: dict, reference: str, spread: dict) -> Path:
+        """vigil_manifest.json: this run's complete timepoints merged into what the folder already holds."""
+        naming = registry_client.naming()
+        by_id = {r["readable_id"]: r for r in self.rows}
+        left, bottom, right, top = self.grid_event.get("frame") or [None] * 4
+        frame = {"left": left, "bottom": bottom, "right": right, "top": top}
+        run = self.manifest_run()
+        entries = [tally.manifest_entry(results[i], str(self.output), tally.survey_date(by_id[i], naming),
+                                        reference, spread[i], self.limits(), frame, run)
+                   for i in self.ids if i in self.completed]
+        site, transect = locations.site_transect(self.processing)
+        fixed_mm = self.params["orthomosaic"]["resolution_mm"]
+        header = {"name": f"{site}_{transect}", "site": site, "transect": transect,
+                  "written_at": run_state.ast_stamp(), "run_id": self.run_id,
+                  "run_kind": self.run_kind(),
+                  "processing_folder": self.args.test_source or self.args.shelf_source or str(self.processing),
+                  "source_folder": str(self.processing),
+                  "psx": os.path.relpath(self.psx_event["path"], self.output) if self.psx_event.get("path") else None,
+                  "grid": {"resolution_mode": "fixed" if fixed_mm else "native",
+                           "resolution_m": fixed_mm / MM_PER_M if fixed_mm else None,
+                           "left": left, "bottom": bottom, "right": right, "top": top,
+                           "frame": "chunk world frame after manual edit placement",
+                           "projection": "top view, XY plane"}}
+        path = self.output / MANIFEST_NAME
+        merged = manifest_out.merge_manifest(manifest_out.read_manifest(str(path)), entries, header, naming.sort_key)
+        manifest_out.write_manifest(str(path), merged)
+        manifest_out.processing_folder_txt(str(self.output / "PROCESSING_FOLDER.txt"),
+                                           header["processing_folder"], [e["label"] for e in entries])
+        return path
+
+    def mark_unfinished(self, code: int) -> None:
+        """Fail every timepoint the Metashape child neither finished nor failed, with the reason.
+
+        A crash (exit 137 after a kill) or a stop on disk space ends the child
+        without a chunk_failed event for the chunks it never reached; those
+        rows must read failed, never complete.
+        """
+        for rid in self.ids:
+            if rid not in self.done and rid not in self.failures:
+                self.failures[rid] = self.stop_reason or f"Metashape ended with exit code {code} before {rid} finished"
+
+    def chunk_labels(self) -> list:
+        """Every readable-id chunk label of the psx (from the grid event) plus this run's ids, for the spread."""
+        sort_key = registry_client.naming().sort_key
+        labels = list(self.ids)
+        for label in self.grid_event.get("labels") or []:
+            try:
+                sort_key(label)
+            except (ValueError, KeyError, TypeError):
+                continue  # a chunk not named by a readable id takes no part in the alignment
+            if label not in labels:
+                labels.append(label)
+        return labels
+
+    def tally(self) -> None:
+        """Manifest, text files, facts, and for a real run the registry cells, snapshot and artifact log."""
+        run_state.update_project_json(str(self.run_dir), steps={2: "done", 3: "running"}, current_step=3)
+        results = tally.load_results(str(self.output), self.ids)
+        self.completed = {i for i in self.ids if i in self.done and i not in self.failures
+                          and (results.get(i) or {}).get("complete")}
+        labels = self.chunk_labels()
+        reference, spread = tally.spreads(tally.load_results(str(self.output), labels), labels,
+                                          registry_client.naming().sort_key)
+        manifest_path = self.write_manifest(results, reference, spread)
+        site, transect = locations.site_transect(self.processing)
+        params_copy = tally.write_params_copy(str(self.processing), str(self.output), {
+            "run_id": self.run_id, "run_kind": self.run_kind(),
+            "params_version": self.params_version, "params": self.params, "limits": self.limits(),
+            "compute": "gpu" if self.gpu_mask else "cpu"})
+        tally.write_status_copy(str(self.processing), str(self.output), results, self.failures, f"{site}_{transect}")
+        run = {"facts": self.run_facts()}
+        by_id = {r["readable_id"]: r for r in self.rows}
+        self.output_gb = None if self.test else registry_client.tally_size_gb(str(self.output))
+        for rid, result in results.items():
+            facts, links, units = tally.row_facts(result, reference, spread[rid], self.grid_event, run)
+            facts["edit_after_step1"] = self._edit_after_step1(by_id[rid], run["facts"]["psx_saved_at"])
+            registry_client.facts(rid, facts, links=links, units=units)
+            if not self.test and rid in self.completed:
+                self._real_tally(rid, result, manifest_path, params_copy)
+        self.tallied = True
+        self.say(f"Step 3 complete: tallied {len(results)} timepoints into {self.output}")
+
+    def _real_tally(self, rid: str, result: dict, manifest_path: Path, params_copy: str) -> None:
+        """A real run's registry cells, step 2 snapshot and artifact log for one timepoint."""
+        registry_client.update(rid, output_size_gb=str(self.output_gb),
+                               sizes_verified=now_ast())
+        report = (result.get("steps", {}).get("report") or {}).get("path")
+        registry_client.snapshot_step2(rid, str(self.output), {"run_id": self.run_id, "scan": result.get("scan")},
+                                       report_pdf=report, params_yaml=params_copy, manifest=str(manifest_path))
+        for name, step in result.get("steps", {}).items():
+            for path in (step.get("files") or {}):
+                artifact_manifest.append_event(self.processing.name, rid, name, "created", path)
+
+    # -- finish ---------------------------------------------------------------------------
+
+    def finish(self, code: int) -> int:
+        """Stamp run state and (real run) each row's step 2 status; return the exit code."""
+        seconds = int(time.monotonic() - self.started)
+        status = {EXIT_OK: "done", PAUSE_EXIT_CODE: "paused"}.get(code, "failed")
+        run_state.update_project_json(str(self.run_dir), steps={3: status},
+                                      access={"initials": self.initials, "action": f"end ({status})",
+                                              "purpose": self.args.purpose or f"Voyager 2 {self.run_id}"})
+        if not self.test and code != PAUSE_EXIT_CODE:
+            finished = now_ast()
+            for rid in self.ids:
+                ok = self.tallied and code in (EXIT_OK, EXIT_FAILED) and rid in self.completed
+                registry_client.update(rid, step2_status="complete" if ok else "failed", step2_finished=finished,
+                                       step2_seconds=str(seconds))
+                registry_client.stage(rid, "done" if ok else "failed")
+                reason = "" if ok else self.failures.get(rid) or self.stop_note
+                if reason:
+                    registry_client.append_note(rid, reason)
+        for rid, reason in self.failures.items():
+            self.say(f"{rid} failed: {reason}")
+        self.say(f"VOYAGER 2 {self.run_id} finished ({status}) in {seconds} s; exit {code}")
+        if self.log:
+            self.log.close()
+            if self.output.is_dir():
                 try:
-                    log = get_log()
-                    log.process_end(
-                        module="3D_phase2",
-                        status="failed",
-                        duration_sec=time.time() - start_time,
-                        parent_event_id=start_event,
-                        notes=str(e),
-                    )
-                except Exception:
-                    pass
-            sys.exit(1)
+                    tally.copy_console_log(str(self.log_path), str(self.output))
+                except OSError as exc:
+                    print(f"VOYAGER 2: the console log could not be copied into {self.output}: {exc}",
+                          file=sys.stderr)
+        return code
 
-        # Re-read status after step 2
-        banner("SCALING RESULTS")
-        models_after_step2 = read_tracking_status(project_info["csv_file"])
-        counts = print_status_summary(models_after_step2)
-    else:
-        print("\n  All models already scaled. Skipping Step 2.")
-        models_after_step2 = models_before
 
-    # ---- Handle FAIL models ----
-    fail_models = [m for m in models_after_step2 if m["scale"] == "FAIL"]
-    pass_models = [m for m in models_after_step2 if m["scale"] == "PASS"]
+def posix_basename(shelf: str) -> str:
+    """The last folder name of a Shelf string host:/path/name (a trailing slash ignored)."""
+    return shelf.rstrip("/").rsplit("/", 1)[-1]
 
-    if fail_models:
-        print_fail_instructions(fail_models, project_dir)
 
-    # ---- Run Step 3 (if PASS models available) ----
-    if pass_models:
-        if fail_models:
-            print(f"  Proceeding with {len(pass_models)} PASS model(s) for export.")
-            print(f"  ({len(fail_models)} FAIL model(s) will be skipped.)")
-            print()
-
+def execute(args) -> int:
+    """Resolve, lock, preflight, run the child, tally and finish; map every stop to its exit code."""
+    run = Run(args)
+    run.resolve()
+    lock = acquire_project_lock(run.processing, f"Voyager 2 {run.run_id}")
+    try:
+        run.preflight()
+        metashape = detect_metashape()
+        run.start()
         try:
-            run_step3(project_dir, metashape_path)
-        except PipelinePaused as e:
-            _handle_pause(e, start_time, start_event)
-        except RuntimeError as e:
-            print(f"\nERROR: {e}")
-            if VICARIUS_LOGGING and start_event:
-                try:
-                    log = get_log()
-                    log.process_end(
-                        module="3D_phase2",
-                        status="failed",
-                        duration_sec=time.time() - start_time,
-                        parent_event_id=start_event,
-                        notes=str(e),
-                    )
-                except Exception:
-                    pass
-            sys.exit(1)
-    else:
-        if fail_models:
-            print("  No PASS models available for Step 3.")
-            print("  Fix the FAIL models above and re-run this module.")
-        else:
-            print("  No models ready for Step 3.")
+            code = run.run_child(metashape, run.write_plan())
+            if code == PAUSE_EXIT_CODE:
+                return run.finish(code)
+            if code == EXIT_REFUSED:
+                run.stop_note = f"Voyager 2 refused inside Metashape: {run.refused_reason or 'see the console log'}"
+                run.say(run.stop_note)
+                return run.finish(EXIT_REFUSED)
+            run.mark_unfinished(code)
+            if code not in (EXIT_OK, EXIT_FAILED):
+                run.say(f"Metashape ended with exit code {code}")
+                code = EXIT_FAILED
+            run.tally()
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            run.stop_note = f"Voyager 2 failed after it started: {type(exc).__name__}: {exc}"
+            run.say(run.stop_note)
+            return run.finish(EXIT_FAILED)
+        return run.finish(EXIT_FAILED if run.failures else code)
+    finally:
+        lock.close()
 
-    # ---- Read final status and print summary ----
-    models_after = read_tracking_status(project_info["csv_file"])
-    print_completion_summary(project_dir, models_before, models_after)
 
-    # ---- Log completion ----
-    elapsed = time.time() - start_time
-    newly_done = sum(1 for m in models_after if m["scale"] == "DONE") - sum(
-        1 for m in models_before if m["scale"] == "DONE"
-    )
-    remaining_fail = sum(1 for m in models_after if m["scale"] == "FAIL")
-
-    status = "success" if remaining_fail == 0 else "partial"
-
-    if VICARIUS_LOGGING and start_event:
-        try:
-            log = get_log()
-            log.process_end(
-                module="3D_phase2",
-                status=status,
-                duration_sec=elapsed,
-                outputs=[str(project_dir / "output")],
-                parent_event_id=start_event,
-                notes=f"Exported {newly_done} model(s), {remaining_fail} FAIL remaining",
-            )
-        except Exception:
-            pass
-
-    hours = elapsed / 3600
-    if hours >= 1:
-        print(f"\n  Total runtime: {hours:.1f} hours")
-    else:
-        print(f"\n  Total runtime: {elapsed / 60:.1f} minutes")
+def main(argv=None) -> int:
+    """Parse, validate and execute; a refusal prints its sentence and exits 3."""
+    args = build_parser().parse_args(argv)
+    try:
+        validate_args(args)
+        return execute(args)
+    except (Refusal, locations.LocationError, registry_client.RegistryUnavailable) as exc:
+        print(f"VOYAGER 2 refused: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

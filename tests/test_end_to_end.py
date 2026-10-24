@@ -1,0 +1,175 @@
+"""
+Module: tests/test_end_to_end.py
+Purpose: A whole Voyager 2 test run through run_phase2.main, with the fake
+    Metashape executable standing in for the real one: every product of the
+    output folder, the manifest VIGIL reads, the markers CSV, the run state,
+    and the registry left byte-identical except for the voyager2_test facts.
+Inputs: tests/fake_project.py builds the world under pytest's tmp_path.
+Outputs: none outside tmp_path.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fake_project  # noqa: E402
+
+sys.path.insert(0, str(fake_project.SRC))
+import tiff_check  # noqa: E402
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    """A fresh fake world per test."""
+    return fake_project.make_world(tmp_path, monkeypatch)
+
+
+def _registry_bytes(world) -> bytes:
+    """The scratch registry CSV as bytes."""
+    return (world.registry_root / "tcrmp_3d_registry.csv").read_bytes()
+
+
+def test_a_test_run_writes_every_product_and_touches_no_registry_cell(world):
+    before = _registry_bytes(world)
+    assert fake_project.run_cli(world) == 0
+    out = world.output
+    for rid in fake_project.IDS:
+        ortho = out / "ortho" / rid / f"{rid}_ortho.tif"
+        summary = tiff_check.bigtiff_summary(ortho)
+        assert summary["bigtiff"] and summary["samples_per_pixel"] == 4
+        assert (out / "ortho" / rid / f"{rid}_ortho.tfw").exists()
+        assert tiff_check.bigtiff_summary(out / "dems" / rid / f"{rid}_dem.tif")["sample_format"] == 3
+        assert (out / "models" / rid / f"{rid}.obj").exists()
+        assert (out / "models" / rid / f"{rid}.mtl").exists()
+        assert (out / "markers" / f"{rid}_markers.csv").exists()
+        assert (out / "reports" / f"{rid}_step2.pdf").exists()
+        assert (out / "previews" / f"{rid}_preview.jpg").exists()
+        assert (out / "previews" / f"{rid}_preview.jgw").exists()
+    assert (out / "reports" / f"{fake_project.IDS[0]}_manual_edit.pdf").exists()
+    assert not (out / "reports" / f"{fake_project.IDS[1]}_manual_edit.pdf").exists()
+    assert (out / "psx" / "MRS_T1_2023_2025_voyager2.psx").exists()
+    assert (out / "PROCESSING_FOLDER.txt").read_text().splitlines()[1:] == list(fake_project.IDS)
+    assert "voyager2_run:" in (out / "analysis_params.yaml").read_text()
+    assert list((out / "logs").glob("step2_*.log"))
+    assert _registry_bytes(world) == before
+
+
+def test_the_manifest_is_schema_1_2_and_vigil_can_read_it(world):
+    assert fake_project.run_cli(world) == 0
+    manifest = json.loads((world.output / "vigil_manifest.json").read_text())
+    assert manifest["schema_version"] == "1.2.0" and manifest["run_kind"] == "test"
+    for entry in manifest["timepoints"]:
+        assert (entry["run_kind"], entry["run_id"]) == ("test", manifest["run_id"])
+        assert entry["params_version"] and "source_psx_mtime" in entry
+    assert [t["label"] for t in manifest["timepoints"]] == list(fake_project.IDS)
+    first, second = manifest["timepoints"]
+    assert first["date"] == "2023-12-07" and second["date"] == "2024-04-22"
+    assert first["scan_scale_class"] == "single_bar" and second["scan_scale_class"] == "within_limits"
+    assert len(first["ortho_sha256"]) == 64 and first["ortho_bytes"] > 0
+    assert second["align_spread_mm"] is None and second["align_reference"] == fake_project.IDS[1]
+    assert first["align_markers_matched"] == 2
+    for t in manifest["timepoints"]:
+        for key in ("ortho", "dem", "model", "markers", "preview"):
+            assert (world.output / t[key]).exists(), key
+    # both timepoints cover the shared frame: their world files start at the frame's left and top
+    frame = manifest["grid"]
+    for t in manifest["timepoints"]:
+        a, _d, _b, e, c, f = [float(v) for v in (world.output / t["ortho_world"]).read_text().split()]
+        assert abs((c - a / 2) - frame["left"]) <= a and abs((f - e / 2) - frame["top"]) <= abs(e)
+
+
+def test_markers_csv_carries_pixels_from_the_world_file(world):
+    assert fake_project.run_cli(world) == 0
+    rid = fake_project.IDS[0]
+    rows = list(csv.DictReader((world.output / "markers" / f"{rid}_markers.csv").open()))
+    by_label = {r["label"]: r for r in rows}
+    assert by_label["lost"]["in_ortho"] == "false" and by_label["lost"]["world_x"] == ""
+    point = by_label["point 1"]
+    tfw = [float(v) for v in (world.output / "ortho" / rid / f"{rid}_ortho.tfw").read_text().split()]
+    expected_x = (0.1 - (tfw[4] - tfw[0] / 2)) / tfw[0]
+    assert abs(float(point["ortho_x_px"]) - expected_x) < 1e-3 and point["kind"] == "scale"  # a scale bar end
+    assert by_label["megtooth"]["kind"] == "alignment"
+    raw = (world.output / "markers" / f"{rid}_markers.csv").read_text().splitlines()[1]
+    assert raw.startswith('"MRS_T1_2023ann","point 1"')
+
+
+def test_the_facts_are_written_as_a_test_run_and_never_reserve(world):
+    assert fake_project.run_cli(world) == 0
+    registry = world.registry()
+    rows = list(csv.DictReader(open(registry.ROW_FACTS_CSV)))
+    assert not [r for r in rows if r["section"] == "voyager2"], "a test run never writes the real voyager2 section"
+    lines = [r for r in rows if r["section"] == "voyager2_test"]
+    facts = {(r["readable_id"], r["key"]): r for r in lines}
+    rid = fake_project.IDS[1]
+    assert facts[(rid, "run_kind")]["value"] == "test"
+    assert facts[(rid, "compute")]["value"] == "cpu"
+    assert facts[(rid, "resolution_mode")]["value"] == "native"
+    assert facts[(rid, "edit_after_step1")]["value"] == "true"
+    saved = facts[(rid, "psx_saved_at")]["value"]
+    assert saved.endswith("-04:00") and "T" in saved, f"psx_saved_at carries the AST offset: {saved!r}"
+    assert facts[(rid, "ortho")]["link"].endswith(f"{rid}_ortho.tif")
+    assert facts[(rid, "ortho_width_px")]["unit"] == "count"
+    assert all(r["recorded_by"] == "3D_phase2" for r in lines)
+    assert not any(k in ("reserved_by", "reserved_at", "batch_id") for _i, k in facts)
+
+
+def test_run_state_ends_done_with_start_and_end_access(world):
+    assert fake_project.run_cli(world) == 0
+    state = json.loads((world.run_dir / "project.json").read_text())
+    assert state["steps"]["3"]["status"] == "done" and state["current_step"] == 3
+    assert [a["action"] for a in state["access_log"]] == ["start", "end (done)"]
+    assert state["project_dir"] == str(world.source)
+
+
+def test_a_second_run_reuses_verified_products(world, tmp_path, monkeypatch):
+    assert fake_project.run_cli(world) == 0
+    calls = tmp_path / "calls.txt"
+    monkeypatch.setenv("FAKE_MS_CALLS", str(calls))
+    assert fake_project.run_cli(world) == 0
+    made = calls.read_text().splitlines()
+    assert not any(c.startswith(("buildOrthomosaic", "exportModel", "buildDem")) for c in made), made
+
+
+def test_force_rebuilds_everything(world, tmp_path, monkeypatch):
+    assert fake_project.run_cli(world) == 0
+    calls = tmp_path / "calls.txt"
+    monkeypatch.setenv("FAKE_MS_CALLS", str(calls))
+    assert fake_project.run_cli(world, "--force") == 0
+    made = calls.read_text().splitlines()
+    assert sum(c.startswith("buildOrthomosaic") for c in made) == 2
+
+
+def test_one_failing_chunk_fails_the_run_but_keeps_the_other(world, monkeypatch):
+    monkeypatch.setenv("FAKE_MS_FAIL", f"exportModel:{fake_project.IDS[0]}")
+    assert fake_project.run_cli(world) == 1
+    manifest = json.loads((world.output / "vigil_manifest.json").read_text())
+    assert [t["label"] for t in manifest["timepoints"]] == [fake_project.IDS[1]]
+
+
+def test_a_block_split_orthomosaic_is_refused(world, monkeypatch):
+    monkeypatch.setenv("FAKE_MS_SPLIT_ORTHO", "1")
+    assert fake_project.run_cli(world) == 1
+    assert not (world.output / "vigil_manifest.json").exists() or not json.loads(
+        (world.output / "vigil_manifest.json").read_text())["timepoints"]
+
+
+def test_a_fixed_resolution_gives_every_timepoint_one_grid(world):
+    world.params_file.write_text(fake_project.PARAMS_YAML + "  orthomosaic:\n    resolution_mm: 4\n")
+    assert fake_project.run_cli(world) == 0
+    sizes = {tiff_check.bigtiff_summary(world.output / "ortho" / r / f"{r}_ortho.tif")["width"]
+             for r in fake_project.IDS}
+    assert len(sizes) == 1
+    manifest = json.loads((world.output / "vigil_manifest.json").read_text())
+    assert manifest["grid"]["resolution_mode"] == "fixed" and manifest["grid"]["resolution_m"] == 0.004
+
+
+def test_the_pause_sentinel_stops_at_a_chunk_boundary(world):
+    (world.source / ".pause_requested").write_text("")
+    assert fake_project.run_cli(world) == 42
+    state = json.loads((world.run_dir / "project.json").read_text())
+    assert state["steps"]["3"]["status"] == "paused"

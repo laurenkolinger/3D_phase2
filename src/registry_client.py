@@ -1,0 +1,214 @@
+"""
+Module: registry_client.py
+Purpose: Voyager 2's only door to the TCRMP 3D registry
+    (vicarius/_METADATA/3d/registry.py), signed with actor 3D_phase2. A real
+    run writes the step 2 cells, the `voyager2` row facts and the step 2
+    snapshot; a test run writes its facts to their own `voyager2_test`
+    section and nothing else, which this client enforces rather than
+    trusting its callers (registry decision record 0011).
+Inputs: VICARIUS_ROOT (where the shared library lives) and
+    VICARIUS_3D_REGISTRY_ROOT (where registry.py reads and writes; tests point
+    it at a scratch copy).
+Outputs: registry cells, row facts and snapshots/<id>/step2/, each change
+    logged by registry.py in events.csv.
+"""
+from __future__ import annotations
+
+import importlib
+import os
+import shutil
+import sys
+
+import yaml
+
+ACTOR = "3D_phase2"
+SECTION = "voyager2"
+TEST_SECTION = "voyager2_test"      # registry.VOYAGER2_TEST_FACT_SECTION (tests pin the two equal)
+STEP2_RUNNING = "running"
+NOTES_CAP = 500
+NOTE_SEPARATOR = " | "
+SNAPSHOT_SUBDIR = "step2"
+SNAPSHOT_FILE = "snapshot.yaml"
+DEFAULT_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
+
+_registry = None
+_naming3d = None
+_test_run = False
+
+
+class RegistryUnavailable(RuntimeError):
+    """The shared library could not be imported; the message names the folder and the error."""
+
+
+def library_dir() -> str:
+    """The shared registry library folder, <VICARIUS_ROOT>/_METADATA/3d."""
+    return os.path.join(os.environ.get("VICARIUS_ROOT") or DEFAULT_VICARIUS_ROOT, "_METADATA", "3d")
+
+
+def configure(test_run: bool) -> None:
+    """Import (or re-import) registry.py and naming3d.py and set the run kind.
+
+    Reloads registry.py so a VICARIUS_3D_REGISTRY_ROOT set just before takes
+    effect.
+
+    Raises:
+        RegistryUnavailable: when the library cannot be imported.
+    """
+    global _registry, _naming3d, _test_run
+    lib = library_dir()
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import naming3d
+        import registry
+        _registry = importlib.reload(registry)
+        _naming3d = naming3d
+    except Exception as exc:  # any import failure is reported, never hidden
+        raise RegistryUnavailable(f"the TCRMP 3D registry library at {lib} could not be imported: "
+                                  f"{type(exc).__name__}: {exc}") from exc
+    _test_run = bool(test_run)
+
+
+def _lib():
+    """The imported registry module, or RegistryUnavailable when configure() has not run."""
+    if _registry is None:
+        raise RegistryUnavailable("registry_client.configure() has not been called")
+    return _registry
+
+
+def naming():
+    """The imported naming3d module."""
+    _lib()
+    return _naming3d
+
+
+def _real_run_only(what: str) -> None:
+    """Refuse a registry column or snapshot write during a test run."""
+    if _test_run:
+        raise RuntimeError(f"a Voyager 2 test run never writes {what}; only the {TEST_SECTION} facts")
+
+
+def row(readable_id: str):
+    """One registry row as a dict, or None."""
+    return _lib().get(readable_id)
+
+
+def rows_for(ids=None, site=None, transect=None) -> list:
+    """Rows by id (in the given order) or by site and transect (in sort order).
+
+    Raises:
+        KeyError: naming every id the registry does not hold.
+    """
+    reg = _lib()
+    if ids:
+        found = {i: reg.get(i) for i in ids}
+        missing = [i for i, r in found.items() if r is None]
+        if missing:
+            raise KeyError(f"the registry has no row {', '.join(missing)}")
+        return [found[i] for i in ids]
+    rows = [r for r in reg.load() if r.get("site") == site and r.get("transect") == transect]
+    return sorted(rows, key=lambda r: _naming3d.sort_key(r["readable_id"]))
+
+
+def stage(readable_id: str, name: str) -> None:
+    """Write step 2 and the stage name (with its start time) on a row."""
+    _real_run_only("the stage cells")
+    _lib().set_stage(readable_id, 2, name, actor=ACTOR)
+
+
+def update(readable_id: str, protect_operator: bool = False, **fields) -> None:
+    """Write registry cells through the shared upsert; output_location always keeps an operator's value.
+
+    Raises:
+        KeyError: for a column the registry does not have.
+    """
+    _real_run_only("registry cells")
+    protect = protect_operator or "output_location" in fields
+    _lib().upsert(readable_id, fields, actor=ACTOR, protect_operator=protect)
+
+
+def append_note(readable_id: str, text: str) -> None:
+    """Append a note to the row's notes cell, keeping the last NOTES_CAP characters."""
+    _real_run_only("the notes cell")
+    current = (row(readable_id) or {}).get("notes", "") or ""
+    joined = f"{current}{NOTE_SEPARATOR}{text}" if current else text
+    _lib().upsert(readable_id, {"notes": joined[-NOTES_CAP:]}, actor=ACTOR)
+
+
+def facts_section() -> str:
+    """The facts section this run writes: `voyager2_test` for a test run, `voyager2` for a real one."""
+    return TEST_SECTION if _test_run else SECTION
+
+
+def facts(readable_id: str, values: dict, links=None, units=None) -> bool:
+    """Record this run's facts for one row, in facts_section() (the only write a test run makes).
+
+    Returns:
+        True when the sidecar changed.
+
+    Raises:
+        TypeError, ValueError, KeyError: from the shared validation.
+    """
+    return _lib().set_facts(readable_id, facts_section(), values, actor=ACTOR, links=links, units=units)
+
+
+def snapshot_step2(readable_id: str, output_folder: str, extra: dict, report_pdf=None,
+                   params_yaml=None, manifest=None) -> str:
+    """Write snapshots/<id>/step2/ (report, parameters, manifest copy, snapshot.yaml with an inventory).
+
+    Never touches step 1's snapshot.yaml or the snapshot_dir cell.
+
+    Returns:
+        The step 2 snapshot folder.
+
+    Raises:
+        OSError: when a file cannot be copied or written, naming it.
+    """
+    _real_run_only("a snapshot")
+    folder = os.path.join(_lib().SNAPSHOT_ROOT, readable_id, SNAPSHOT_SUBDIR)
+    os.makedirs(folder, exist_ok=True)
+    for source in (report_pdf, params_yaml, manifest):
+        if source and os.path.isfile(source):
+            shutil.copy2(source, os.path.join(folder, os.path.basename(source)))
+    inventory = []
+    for root, _dirs, files in os.walk(output_folder):
+        for name in files:
+            path = os.path.join(root, name)
+            if not os.path.islink(path):
+                inventory.append({"path": os.path.relpath(path, output_folder), "bytes": os.path.getsize(path)})
+    data = {"captured_at": _lib().now(), "readable_id": readable_id, "folder": output_folder}
+    data.update(extra)
+    data["file_inventory"] = sorted(inventory, key=lambda item: item["path"])
+    with open(os.path.join(folder, SNAPSHOT_FILE), "w", encoding="utf-8") as handle:
+        yaml.safe_dump(data, handle, sort_keys=False, allow_unicode=True)
+    return folder
+
+
+def real_turn_holding(ids) -> str | None:
+    """The sentence naming a real Voyager 2 turn that holds any of `ids`, else None. Read only.
+
+    A real turn holds a row while it carries a voyager2 reservation or reads
+    step 2 running; a test run waits for it, so a test never interleaves with
+    the real record (registry decision record 0011).
+    """
+    reg = _lib()
+    wanted = set(ids or ())
+    for line in reg.facts(section=reg.VOYAGER2_FACT_SECTION):
+        holder = (line.get("value") or "").strip()
+        if line.get("readable_id") in wanted and line.get("key") == reg.RESERVED_BY_KEY and holder:
+            return f"{line['readable_id']} is reserved by Voyager 2 turn {holder}"
+    for rid in ids or ():
+        if ((reg.get(rid) or {}).get("step2_status") or "") == STEP2_RUNNING:
+            return f"{rid} reads step 2 running"
+    return None
+
+
+def tally_size_gb(path: str) -> float:
+    """GB (two decimals) of every regular file under `path`, through the shared tally."""
+    return _lib().tally_size_gb(path)
+
+
+def run_is_live(readable_id: str) -> bool:
+    """True when a live process holds the row's processing lock."""
+    current = row(readable_id)
+    return bool(current) and _lib().run_is_live(current)

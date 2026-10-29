@@ -1,6 +1,10 @@
-# VOYAGER 2 (3D_phase2)
+# VOYAGER 2 (`3D_phase2`)
 
-Version 1.0.0. Tags: 3D, TCRMP. Spec: `/mnt/rip/vicarius_drive/docs/superpowers/specs/2026-09-26-chain-d-voyager2-and-space-guard-design.md` (Amendment 1 governs). Contract inherited from Voyager 1: `/mnt/rip/vicarius_drive/vicarius/modules/3D_phase_1/STEP2_HANDOFF.md`.
+VOYAGER 2 exports the delivered products of one manually edited TCRMP transect: DEM, full resolution orthomosaic, textured OBJ, markers for VIGIL, reports and the Voyager 2 project.
+
+- Tags: 3D, TCRMP | Version: 1.0.0 | Status: active, real runs behind the Atlas control panel's run switch | Owner: Lauren K Olinger
+- Repo: `vicarius/modules/3D_phase2/github_repo` (`laurenkolinger/3D_phase2`) | Related studies: `S2_3D_structure`
+- Spec: `/mnt/rip/vicarius_drive/docs/superpowers/specs/2026-09-26-chain-d-voyager2-and-space-guard-design.md` (Amendment 1 governs). The design brief Voyager 1 wrote before Voyager 2 existed, `/mnt/rip/vicarius_drive/vicarius/modules/3D_phase_1/STEP2_HANDOFF.md`, is superseded and kept for history.
 
 ## What it does and why it exists
 
@@ -17,7 +21,7 @@ Per transect it also writes the Voyager 2 psx and `vigil_manifest.json`, the fil
 
 ## Where it sits in the pipeline
 
-Voyager 1 (`3D_phase_1`) builds the psx; the manual edit module straightens and uploads it to the Shelf; the driver pulls it back into the Voyager 2 stage and launches Voyager 2 (a later milestone of the chain); the driver deposits the output folder beside the processing folder on the Shelf; VIGIL (`tagfab`) reads the manifest. Voyager 2 never writes a `manual_edit_*` registry cell and never uploads anything itself.
+Voyager 1 (`3D_phase_1`) builds the psx; the manual edit module straightens and uploads it to the Shelf; the driver pulls it back into the Voyager 2 stage and launches Voyager 2; the driver deposits the output folder beside the processing folder on the Shelf; VIGIL (`tagfab`) reads the manifest. Voyager 2 never writes a `manual_edit_*` registry cell and never uploads anything itself.
 
 ## Inputs
 
@@ -75,7 +79,20 @@ MRS_T1_3doutput/
   logs/step2_results/<id>.json   the numbers each chunk produced, and _run_state.json for resume
 ```
 
-Descriptors live in `/mnt/rip/vicarius_drive/vicarius/_METADATA/dictionary/datasets/`. `3D_phase2_lopoly_models` is deprecated (kept until Lauren decides).
+`module.yaml` binds eight outputs, each to a data-dictionary descriptor with `eml: true`:
+
+| Output dataset | Path template | Descriptor | What it is |
+|---|---|---|---|
+| `3D_phase2_orthomosaics` | `${output_folder}/ortho/{readable_id}/{readable_id}_ortho.tif` | [3D_phase2_orthomosaics](../../../_METADATA/dictionary/datasets/3D_phase2_orthomosaics.yaml) | One timepoint's orthomosaic (native resolution by default), one BigTIFF GeoTIFF over the transect's shared frame, with its `.tfw` world file. |
+| `3D_phase2_dem_rasters` | `${output_folder}/dems/{readable_id}/{readable_id}_dem.tif` | [3D_phase2_dem_rasters](../../../_METADATA/dictionary/datasets/3D_phase2_dem_rasters.yaml) | One timepoint's DEM in float metres over the same frame, with its `.tfw`. |
+| `3D_phase2_hipoly_models` | `${output_folder}/models/{readable_id}/{readable_id}.obj` | [3D_phase2_hipoly_models](../../../_METADATA/dictionary/datasets/3D_phase2_hipoly_models.yaml) | The textured OBJ model with its `.mtl` and texture pages. |
+| `3D_phase2_markers` | `${output_folder}/markers/{readable_id}_markers.csv` | [3D_phase2_markers](../../../_METADATA/dictionary/datasets/3D_phase2_markers.yaml) | Every Metashape marker of the timepoint with its chunk and world coordinates and its pixel in the orthomosaic, for VIGIL. |
+| `3D_phase2_reports` | `${output_folder}/reports/{readable_id}_step2.pdf` | [3D_phase2_reports](../../../_METADATA/dictionary/datasets/3D_phase2_reports.yaml) | The Metashape report of the timepoint. |
+| `3D_phase2_previews` | `${output_folder}/previews/{readable_id}_preview.jpg` | [3D_phase2_previews](../../../_METADATA/dictionary/datasets/3D_phase2_previews.yaml) | An 8-bit JPEG preview with its `.jgw`. |
+| `3D_phase2_output_psx` | `${output_folder}/psx/{psx_stem}_voyager2.psx` | [3D_phase2_output_psx](../../../_METADATA/dictionary/datasets/3D_phase2_output_psx.yaml) | The Voyager 2 psx of the transect with its `.files` bundle. |
+| `3D_phase2_vigil_manifest` | `${output_folder}/vigil_manifest.json` | [3D_phase2_vigil_manifest](../../../_METADATA/dictionary/datasets/3D_phase2_vigil_manifest.yaml) | The manifest VIGIL builds a study from (schema 1.2.0). |
+
+`3D_phase2_lopoly_models` ([descriptor](../../../_METADATA/dictionary/datasets/3D_phase2_lopoly_models.yaml)) is deprecated: Voyager 2 no longer writes it, and the descriptor is kept, not deleted.
 
 Size, measured on the MRS_T1 test run of 2026-09-27 (four timepoints, CPU only, native resolution): orthomosaics 4.77, 0.93, 8.49 and 11.72 GB (2023ann, 2024_pbl, 2024ann, 2025_pbl); models 8.9 GB (8.3 GiB) with their texture pages; DEMs 0.1 GB; reports 6 MB; 34.9 GB of products in all. The Voyager 2 psx that run saved kept every orthomosaic asset and came to 939 GB (875 GiB): the four orthomosaic assets held 932.6 GB (87.5, 74.6, 376.5 and 394.0 GB), the models 4.4 GB, the point clouds 1.4 GB, the thumbnails 0.6 GB and the DEM assets 0.1 GB. With the default `psx.keep_ortho_and_dem: false` the psx is about 6.5 GB (what that bundle held besides the raster assets), so a transect's output folder is about 41 GB. The working copy on the stage still grows by the orthomosaic assets while the run builds them (932.6 GB for MRS_T1), which is what `working_estimate_gb_per_timepoint` reserves.
 
@@ -141,7 +158,7 @@ PY
 
 Pass the printed path as `--run-dir`. A `--params-file` is a `voyager2` version file from the public repository `laurenkolinger/voyagerparams`, checked out at `/mnt/rip/vicarius_drive/vicarius/modules/voyagerparams/github_repo/voyager2/versions/`; that folder holds only the legacy draft `v0.1.0.yaml`, which carries no `voyager2:` block and cannot be chosen, so `--params-file` can be left out and Voyager 2 takes its module defaults in `config/voyager2_defaults.yaml`.
 
-Direct call, the shape the driver uses: `python3 src/run_phase2.py --ids <ids> --run-dir <minted run folder> --shelf-source <host:/.../{SITE}_{T#}_3D> --limit-scale-mm 4.94 --limit-scale-pct 0.66 --limit-spread-mm 8.65 [--params-file <version file>] [--cpu-only] [--force] --yes`. This finishes every step 2 product and registry cell up through `step2_status`, but the Shelf deposit and its verification only run inside an orchestrated driver turn (see Where it sits in the pipeline, above); a cold real run reaches a confirmed, fully completed state only by launching through the driver, from the UI's RUN button or a driver turn made by hand, never from this command alone.
+Direct call, the shape the driver uses: `python3 src/run_phase2.py --ids <ids> --run-dir <minted run folder> --shelf-source <host:/.../{SITE}_{T#}_3D> --limit-scale-mm 4.94 --limit-scale-pct 0.66 --limit-spread-mm 8.65 [--run-id <run id>] [--params-version <version>] [--params-file <version file>] [--settings-saved-at <when>] [--settings-saved-by <XX>] [--cpu-only] [--force] --purpose "<why>" [--initials <XX>] --yes`. `--purpose` and `--initials` (default `LO`) sign the access log in the run folder's `project.json`; the driver sends the purpose `Driver <batch_id> turn<NNN>` and no `--initials`, so a driver run is signed LO. This finishes every step 2 product and registry cell up through `step2_status`, but the Shelf deposit and its verification only run inside an orchestrated driver turn (see Where it sits in the pipeline, above); a cold real run reaches a confirmed, fully completed state only by launching through the driver, from the UI's RUN button or a driver turn made by hand, never from this command alone.
 
 Exit codes: 0 done, 1 failed (one or more timepoints failed; the others are kept), 3 refused before any work, 42 paused.
 
@@ -175,8 +192,8 @@ Read `/mnt/rip/vicarius_drive/docs/superpowers/specs/2026-09-26-chain-d-voyager2
 
 ## Provenance and links
 
-- Glossary: `CONTEXT.md` in this clone. Decisions: `docs/adr/`.
+- Glossary: [CONTEXT.md](CONTEXT.md) in this clone. Decisions: [docs/adr/](docs/adr/README.md), indexed in its README.
 - Every Metashape call was proven on MRS_T1_2024_pbl (CPU only, Metashape 2.2.2) before this build, and the shared frame and the export over it on two MRS_T1 chunks at 5 mm, except the raster removal before the psx save (`drop_rasters` in `src/step2_export.py`). Before the next real run, prove it on a copy of a working copy that holds built orthomosaics: open it, remove every chunk's orthomosaic and elevation assets, save to a new path, reopen both, and confirm the new psx holds no raster assets while the old `.files` bundle still holds its orthomosaic and elevation folders and opens with them. Until then a failed removal is a row note and the psx upload cap still stops a psx that kept them; if the old bundle loses its assets, a resumed run rebuilds every orthomosaic.
-- Rules: `/mnt/rip/vicarius_drive/CLAUDE.md` and `CLAUDE.md` in this clone.
+- Rules: `/mnt/rip/vicarius_drive/CLAUDE.md` and [CLAUDE.md](CLAUDE.md) in this clone.
 
 Lauren Olinger

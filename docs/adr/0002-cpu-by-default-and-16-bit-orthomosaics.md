@@ -4,7 +4,7 @@ Date: 2026-09-27 (LO)
 
 The spec's parameters (4.15 and Amendment 1) have every Voyager 2 run use the cards, with `cpu_only` as a per-batch exception. The module ships `compute.gpu_mask: 0` in `config/voyager2_defaults.yaml` instead, so a run touches no card unless a voyagerparams version sets a mask, because VEGA holds both cards for training and a GPU start would take its memory. The orthomosaic and the texture pages are written 16-bit RGBA, not the 8-bit the spec names, because the frames are 16-bit and Metashape 2.2.2 cannot write 8-bit from them; that roughly doubles each orthomosaic (about 11 GB for MRS_T1_2025_pbl at 0.351 mm).
 
-Status: proposed
+Status: accepted
 
 ## Considered options
 

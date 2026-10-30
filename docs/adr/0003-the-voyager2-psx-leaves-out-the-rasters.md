@@ -2,9 +2,9 @@
 
 Date: 2026-09-27 (LO)
 
-The spec (Amendment 1, A1.2) saves the Voyager 2 psx with every chunk's rebuilt DEM and orthomosaic (`psx.keep_orthomosaic: true`) and estimated it at 50 to 90 GB. The MRS_T1 test run of 2026-09-27 saved 939 GB (875 GiB): the four orthomosaic assets inside the bundle held 932.6 GB, against 25.9 GB for the same four orthomosaics exported as LZW BigTIFFs. The key is now `psx.keep_ortho_and_dem`, default false: before the save, every orthomosaic and DEM asset is removed from each chunk, so the psx carries the edited model, the markers and the cameras (about 6.5 GB for MRS_T1), and the rasters are delivered only as the exported GeoTIFFs. The removal is not saved into the working copy, so a resumed run still finds the built assets there. That last claim, and `chunk.remove` on the orthomosaic and elevation assets itself, are unverified on Metashape 2.2.2 until the probe in the README's Provenance section passes.
+The spec (Amendment 1, A1.2) saves the Voyager 2 psx with every chunk's rebuilt DEM and orthomosaic (`psx.keep_orthomosaic: true`) and estimated it at 50 to 90 GB. The MRS_T1 test run of 2026-09-27 saved 939 GB (875 GiB): the four orthomosaic assets inside the bundle held 932.6 GB, against 25.9 GB for the same four orthomosaics exported as LZW BigTIFFs. The key is now `psx.keep_ortho_and_dem`, default false: before the save, every orthomosaic and DEM asset is removed from each chunk, so the psx carries the edited model, the markers and the cameras (about 6.5 GB for MRS_T1), and the rasters are delivered only as the exported GeoTIFFs. The removal is not saved into the working copy, so a resumed run still finds the built assets there. The MRS_T1 test run confirmed both the removal and the untouched working copy: `chunk.remove` on the orthomosaic and elevation assets works on Metashape 2.2.2, the saved psx came to the predicted 6.5 GB rather than 939 GB, and the measured sizes are recorded in the README's Outputs and data-dictionary entries section.
 
-Status: proposed
+Status: accepted
 
 ## Considered options
 

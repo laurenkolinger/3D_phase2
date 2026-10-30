@@ -18,8 +18,11 @@ Inputs: flags only, never a prompt (module.yaml cli.flag_map drives them from
     only on a driver copy in the Voyager 2 stage, never on the Edit bench.
 Outputs: <SITE>_<T#>_3doutput beside the processing folder (see README.md),
     project.json in the run folder, <processing folder>/console/step2_<stamp>.log,
-    registry writes as described above, and a row per product in the module's
-    manifest.csv. Exit codes: 0 done, 42 paused, 3 refused, 1 failed.
+    registry writes as described above, a row per product in the module's
+    manifest.csv, and a <product>.meta.json sidecar beside each declared
+    output that exists (every run; a real run's per-timepoint products need a
+    completed row, the manifest and the psx need only the file). Exit codes:
+    0 done, 42 paused, 3 refused, 1 failed.
 
 Usage:
     python3 src/run_phase2.py --test-run --source-folder <stage>/test_<stamp>/MRS_T1_3D \\
@@ -797,7 +800,7 @@ class Run:
         return labels
 
     def tally(self) -> None:
-        """Manifest, text files, facts, and for a real run the registry cells, snapshot and artifact log."""
+        """Manifest, sidecars, text files, facts, and for a real run the registry cells, snapshot and artifact log."""
         run_state.update_project_json(str(self.run_dir), steps={2: "done", 3: "running"}, current_step=3)
         results = tally.load_results(str(self.output), self.ids)
         self.completed = {i for i in self.ids if i in self.done and i not in self.failures
@@ -806,6 +809,10 @@ class Run:
         reference, spread = tally.spreads(tally.load_results(str(self.output), labels), labels,
                                           registry_client.naming().sort_key)
         manifest_path = self.write_manifest(results, reference, spread)
+        artifact_manifest.write_sidecar(str(manifest_path), artifact_manifest.VIGIL_MANIFEST_DATASET, self.run_id)
+        psx_path = self.psx_event.get("path")
+        if psx_path and os.path.isfile(psx_path):
+            artifact_manifest.write_sidecar(psx_path, artifact_manifest.OUTPUT_PSX_DATASET, self.run_id)
         site, transect = locations.site_transect(self.processing)
         params_copy = tally.write_params_copy(str(self.processing), str(self.output), {
             "run_id": self.run_id, "run_kind": self.run_kind(),
@@ -825,15 +832,18 @@ class Run:
         self.say(f"Step 3 complete: tallied {len(results)} timepoints into {self.output}")
 
     def _real_tally(self, rid: str, result: dict, manifest_path: Path, params_copy: str) -> None:
-        """A real run's registry cells, step 2 snapshot and artifact log for one timepoint."""
+        """A real run's registry cells, step 2 snapshot, artifact log and per-product sidecars for one timepoint."""
         registry_client.update(rid, output_size_gb=str(self.output_gb),
                                sizes_verified=now_ast())
         report = (result.get("steps", {}).get("report") or {}).get("path")
         registry_client.snapshot_step2(rid, str(self.output), {"run_id": self.run_id, "scan": result.get("scan")},
                                        report_pdf=report, params_yaml=params_copy, manifest=str(manifest_path))
         for name, step in result.get("steps", {}).items():
+            dataset = artifact_manifest.STEP_DATASETS.get(name)
             for path in (step.get("files") or {}):
                 artifact_manifest.append_event(self.processing.name, rid, name, "created", path)
+                if dataset:
+                    artifact_manifest.write_sidecar(path, dataset, self.run_id)
 
     # -- finish ---------------------------------------------------------------------------
 

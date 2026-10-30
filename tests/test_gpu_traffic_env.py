@@ -17,6 +17,11 @@ launch_env(); this file never depends on that being finished. Every scenario
 below stubs run_phase2.gpu_claim.launch_env directly (a plain function
 assigned onto the module, restored in tearDown).
 
+Metashape ignores CUDA_VISIBLE_DEVICES (TODO T20260930-132925), so
+step2_export.py keeps only the plan's gpu_mask bits on the cards pinned
+there, found by PCI bus, and refuses when a pinned card is missing; the last
+part of this file pins that against a stand-in Metashape and nvidia-smi.
+
 CRITICAL TEST SAFETY: subprocess.Popen and subprocess.run are stubbed for the
 length of every test (setUp/tearDown), matching tests/test_gpu_gate.py's
 convention, so nothing here can start a process or touch a card, and no
@@ -25,6 +30,7 @@ test calls gpu_claim.check() or gpu_claim.launch_env() for real.
 import io
 import os
 import sys
+import types
 import unittest
 from unittest import mock
 
@@ -33,6 +39,7 @@ SRC = os.path.join(os.path.dirname(HERE), "src")
 sys.path.insert(0, SRC)
 
 import run_phase2  # noqa: E402
+import step2_export  # noqa: E402
 
 GRANTED_WITH_ENV = {
     "decision": "granted",
@@ -224,6 +231,126 @@ class AdversarialEnvTests(GpuEnvAndNoticeTestCase):
         self.assertIn("LD_PRELOAD", warning)
         self.assertIn("PATH", warning)
         self.assertIn("dropped", warning)
+
+
+# --- step2_export: the pinned cards hold the plan's gpu_mask, by PCI bus ------
+
+# What nvidia-smi --query-gpu=index,uuid,pci.bus_id prints on this box, and
+# what Metashape 2.2.2's enumGPUDevices() listed for the same two cards.
+BUS_LINES = "0, GPU-a, 00000000:41:00.0\n1, GPU-b, 00000000:A1:00.0\n"
+DEVICES = [{"name": "NVIDIA GeForce RTX 5090", "pci_bus_id": 65, "pci_domain_id": 0},
+           {"name": "NVIDIA GeForce RTX 5090", "pci_bus_id": 161, "pci_domain_id": 0}]
+
+
+class _Done:
+    """A stand-in for subprocess.run's CompletedProcess."""
+
+    def __init__(self, stdout="", returncode=0):
+        self.stdout = stdout
+        self.returncode = returncode
+
+
+def _bus_run(stdout=BUS_LINES, returncode=0):
+    """A stand-in nvidia-smi answering the bus query; records each command it gets."""
+    def run(cmd, **kwargs):
+        run.calls.append(list(cmd))
+        return _Done(stdout, returncode)
+    run.calls = []
+    return run
+
+
+def _never_run(cmd, **kwargs):
+    """A runner that fails the test if step2_export asks nvidia-smi anything."""
+    raise AssertionError(f"nvidia-smi must not be asked here: {cmd}")
+
+
+class ExportGpuMaskTestCase(unittest.TestCase):
+    """Base: a stand-in Metashape app and an environment restored after each test."""
+
+    def setUp(self):
+        self.app = types.SimpleNamespace(gpu_mask=0, cpu_enable=False, enumGPUDevices=lambda: list(DEVICES))
+        self.ms = types.SimpleNamespace(app=self.app, Document=mock.MagicMock(
+            side_effect=AssertionError("the psx must not be opened")))
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+
+    def exporter(self, gpu_mask, psx="/nonexistent/MRS_T1_2023_2025.psx"):
+        """An Exporter over a plan that carries only what the GPU mask and the open read."""
+        plan = {"params": {"min_free_disk_gb": 1}, "output_folder": "/nonexistent/out", "psx": psx,
+                "gpu_mask": gpu_mask}
+        return step2_export.Exporter(self.ms, plan)
+
+
+class BusToMask(ExportGpuMaskTestCase):
+    def test_hex_bus_strings_with_or_without_a_domain(self):
+        self.assertEqual(step2_export.pci_bus_number("00000000:41:00.0"), 65)
+        self.assertEqual(step2_export.pci_bus_number("0000:A1:00.0"), 161)
+        self.assertEqual(step2_export.pci_bus_number("a1:00.0"), 161)
+        for bad in ("", "41", "zz:00.0", "00000000:41", "00000000:41:00.9", None, 65):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    step2_export.pci_bus_number(bad)
+
+    def test_both_cards_one_card_and_a_card_metashape_does_not_list(self):
+        self.assertEqual(step2_export.metashape_gpu_mask([65, 161], DEVICES), 3)
+        self.assertEqual(step2_export.metashape_gpu_mask([65], list(reversed(DEVICES))), 2)
+        with self.assertRaises(step2_export.Refused) as ctx:
+            step2_export.metashape_gpu_mask([65, 161], [DEVICES[1], {"pci_bus_id": "65"}, "odd"])
+        self.assertIn("65", str(ctx.exception))
+
+    def test_uuids_and_indexes_map_to_their_bus_and_a_missing_card_refuses(self):
+        self.assertEqual(step2_export.assigned_card_buses(" GPU-b , 0 ", _bus_run()), [161, 65])
+        with self.assertRaises(step2_export.Refused) as ctx:
+            step2_export.assigned_card_buses("GPU-gone", _bus_run())
+        self.assertIn("GPU-gone", str(ctx.exception))
+        for run in (_bus_run(returncode=9), _bus_run("0, GPU-a\n"), _bus_run("")):
+            with self.subTest(run=run):
+                with self.assertRaises(step2_export.Refused):
+                    step2_export.assigned_card_buses("GPU-a", run)
+
+
+class HeldGpuMask(ExportGpuMaskTestCase):
+    def test_a_cpu_run_touches_no_card_and_asks_nothing(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-b"
+        self.app.enumGPUDevices = mock.MagicMock(side_effect=AssertionError("no enumeration on a CPU run"))
+        self.assertEqual(self.exporter(0).gpu_mask(run=_never_run), 0)
+
+    def test_without_a_pin_the_plan_mask_stands(self):
+        self.app.enumGPUDevices = mock.MagicMock(side_effect=AssertionError("no enumeration without a pin"))
+        self.assertEqual(self.exporter(3).gpu_mask(run=_never_run), 3)
+
+    def test_a_pin_keeps_only_the_plan_bits_on_the_pinned_card(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-b"
+        self.assertEqual(self.exporter(3).gpu_mask(run=_bus_run()), 2)
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-a,GPU-b"
+        self.assertEqual(self.exporter(3).gpu_mask(run=_bus_run()), 3)
+
+    def test_a_plan_mask_naming_none_of_the_pinned_cards_refuses(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-b"
+        with self.assertRaises(step2_export.Refused) as ctx:
+            self.exporter(1).gpu_mask(run=_bus_run())
+        self.assertIn("GPU-b", str(ctx.exception))
+
+    def test_open_document_refuses_a_missing_card_before_the_psx_opens(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-gone"
+        exporter = self.exporter(3)
+        with mock.patch.object(step2_export.subprocess, "run", _bus_run()):
+            with self.assertRaises(step2_export.Refused) as ctx:
+                exporter.open_document()
+        self.assertIn("GPU-gone", str(ctx.exception))
+        self.assertEqual(self.app.gpu_mask, 0)
+        self.ms.Document.assert_not_called()
+
+    def test_open_document_sets_the_held_mask(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-a"
+        self.ms.Document = mock.MagicMock(return_value=types.SimpleNamespace(open=lambda *a, **k: None,
+                                                                             read_only=False))
+        with mock.patch.object(step2_export.subprocess, "run", _bus_run()):
+            self.exporter(3).open_document()
+        self.assertEqual(self.app.gpu_mask, 1)
+        self.assertTrue(self.app.cpu_enable)
 
 
 if __name__ == "__main__":

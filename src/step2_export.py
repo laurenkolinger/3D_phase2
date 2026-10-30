@@ -26,7 +26,9 @@ import gc
 import importlib
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import time
 
@@ -71,6 +73,18 @@ RASTER_ASSET_DIRS = ("orthomosaic", "elevation")
 BUNDLE_ASSET_DEPTH = 2
 # (list attribute of Metashape 2, single attribute of the default asset) per raster kind.
 RASTER_ATTRIBUTES = (("orthomosaics", "orthomosaic"), ("elevations", "elevation"))
+# GPU traffic (TODO T20260930-132925): Metashape ignores CUDA_VISIBLE_DEVICES,
+# so a GPU run keeps only the plan's mask bits on the cards a launcher pinned
+# there (card UUIDs or nvidia-smi indexes), found by matching each enumerated
+# device's pci_bus_id to the card's PCI bus as nvidia-smi reports it.
+CUDA_VISIBLE_DEVICES_ENV = "CUDA_VISIBLE_DEVICES"
+CARD_BUS_QUERY = ("nvidia-smi", "--query-gpu=index,uuid,pci.bus_id", "--format=csv,noheader")
+CARD_BUS_TIMEOUT_S = 10
+CARD_BUS_FIELDS = 3
+# nvidia-smi's pci.bus_id, an optional hex domain then bus:device.function
+# ("00000000:A1:00.0"); the bus is the captured group, read as hex.
+PCI_BUS_ID_PATTERN = re.compile(r"^(?:[0-9A-Fa-f]{4,8}:)?([0-9A-Fa-f]{2}):[0-9A-Fa-f]{2}\.[0-7]$")
+HEX_BASE = 16
 
 
 class Refused(RuntimeError):
@@ -135,6 +149,75 @@ def raster_assets(chunk) -> list:
             items = [getattr(chunk, single, None)]
         assets.extend(a for a in items if a is not None)
     return assets
+
+
+def pci_bus_number(bus_id) -> int:
+    """The PCI bus number of one nvidia-smi pci.bus_id ("00000000:A1:00.0" gives 161).
+
+    Raises:
+        ValueError: bus_id is not a string of that shape (the domain prefix may be absent).
+    """
+    parsed = PCI_BUS_ID_PATTERN.match(bus_id.strip()) if isinstance(bus_id, str) else None
+    if parsed is None:
+        raise ValueError(f"{bus_id!r} is not a PCI bus id such as 00000000:A1:00.0")
+    return int(parsed.group(1), HEX_BASE)
+
+
+def assigned_card_buses(visible: str, run=None) -> list:
+    """The PCI bus number of each card a CUDA_VISIBLE_DEVICES value names, in its order.
+
+    Parameters: visible, comma separated card UUIDs ("GPU-...") or nvidia-smi
+        indexes ("1"); run, the command runner, None meaning subprocess.run
+        read when called (tests pass a stand-in).
+    Raises:
+        Refused: nvidia-smi cannot be run or read, or lists no card an entry names.
+    """
+    entries = [entry.strip() for entry in visible.split(",") if entry.strip()]
+    run = run if run is not None else subprocess.run
+    try:
+        done = run(list(CARD_BUS_QUERY), capture_output=True, text=True, timeout=CARD_BUS_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refused(f"nvidia-smi could not be asked for the cards' PCI bus ({exc})") from exc
+    if done.returncode != 0:
+        raise Refused(f"nvidia-smi exited {done.returncode} when asked for the cards' PCI bus")
+    bus_of = {}
+    for line in (done.stdout or "").splitlines():
+        fields = [field.strip() for field in line.split(",")]
+        try:
+            if len(fields) != CARD_BUS_FIELDS:
+                raise ValueError("not three fields")
+            bus_of[fields[0]] = bus_of[fields[1]] = pci_bus_number(fields[2])
+        except ValueError as exc:
+            raise Refused(f"nvidia-smi printed a card line that does not parse ({exc}): "
+                          f"{line.strip()[:80]!r}") from exc
+    missing = [entry for entry in entries if entry not in bus_of]
+    if missing:
+        raise Refused(f"{CUDA_VISIBLE_DEVICES_ENV} names {', '.join(missing)}, which nvidia-smi does not list")
+    return [bus_of[entry] for entry in entries]
+
+
+def metashape_gpu_mask(buses: list, devices: list) -> int:
+    """The Metashape.app.gpu_mask enabling exactly the devices on `buses`.
+
+    Parameters: buses, the PCI bus number of each pinned card; devices,
+        Metashape.app.enumGPUDevices(), dicts whose "pci_bus_id" is the
+        device's bus number (any other entry never matches).
+    Returns: bit i set for device i when its bus is one of `buses`.
+    Raises:
+        Refused: a pinned bus matches no device Metashape lists.
+    """
+    mask = 0
+    found = set()
+    for position, device in enumerate(devices):
+        bus = device.get("pci_bus_id") if isinstance(device, dict) else None
+        if isinstance(bus, int) and not isinstance(bus, bool) and bus in buses:
+            mask |= 1 << position
+            found.add(bus)
+    missing = sorted(set(buses) - found)
+    if missing:
+        raise Refused(f"Metashape lists no graphics card on PCI bus {', '.join(map(str, missing))}, "
+                      f"which {CUDA_VISIBLE_DEVICES_ENV} pins")
+    return mask
 
 
 def now_s() -> float:
@@ -236,13 +319,40 @@ class Exporter:
                       "footprints": {}, "ortho_built": {}, **this_run}
         return "fresh"
 
+    def gpu_mask(self, run=None) -> int:
+        """The plan's card mask, held to the cards a launcher pinned in CUDA_VISIBLE_DEVICES.
+
+        A CPU run (mask 0) touches no card and asks nothing; with no pin the
+        plan's mask stands. Metashape ignores that variable, so a GPU run
+        with a pin keeps only the plan's bits on the pinned cards' PCI buses
+        (assigned_card_buses, metashape_gpu_mask).
+
+        Parameters: run, the command runner nvidia-smi is asked through; None means subprocess.run.
+        Raises:
+            Refused: a pinned card is not one both nvidia-smi and Metashape
+                list, or the plan's mask names none of the pinned cards.
+        """
+        mask = int(self.plan["gpu_mask"])
+        pinned = os.environ.get(CUDA_VISIBLE_DEVICES_ENV, "").strip()
+        if not mask or not pinned:
+            return mask
+        held = mask & metashape_gpu_mask(assigned_card_buses(pinned, run), self.ms.app.enumGPUDevices())
+        if not held:
+            raise Refused(f"the plan's gpu_mask {mask} names none of the cards {CUDA_VISIBLE_DEVICES_ENV} "
+                          f"pins ({pinned})")
+        return held
+
     def open_document(self) -> None:
-        """Open the psx writable; refuse while Metashape's own lock file says a window holds it."""
+        """Open the psx writable, once the lock and the pinned cards allow it.
+
+        Refuses while Metashape's own lock file says a window holds the psx,
+        and while a card the launcher pinned cannot be found (gpu_mask).
+        """
         psx = self.plan["psx"]
         lock = os.path.join(os.path.splitext(psx)[0] + ".files", "lock")
         if os.path.exists(lock):
             raise Refused(f"{psx} is open in a Metashape window ({lock} exists); close it first")
-        self.ms.app.gpu_mask = int(self.plan["gpu_mask"])
+        self.ms.app.gpu_mask = self.gpu_mask()
         self.ms.app.cpu_enable = True
         self.doc = self.ms.Document()
         self.doc.open(psx, read_only=False)

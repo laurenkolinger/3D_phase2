@@ -153,8 +153,11 @@ def facts(readable_id: str, values: dict, links=None, units=None) -> bool:
 
 
 def snapshot_step2(readable_id: str, output_folder: str, extra: dict, report_pdf=None,
-                   params_yaml=None, manifest=None) -> str:
-    """Write snapshots/<id>/step2/ (report, parameters, manifest copy, snapshot.yaml with an inventory).
+                   params_yaml=None, manifest=None, settings_yaml=None) -> str:
+    """Write snapshots/<id>/step2/ (report, both parameter files, manifest copy, snapshot.yaml with an inventory).
+
+    params_yaml is Voyager 1's analysis_params.yaml as copied into the
+    output folder, settings_yaml the voyager2_settings.yaml of the run.
 
     Never touches step 1's snapshot.yaml or the snapshot_dir cell.
 
@@ -167,7 +170,7 @@ def snapshot_step2(readable_id: str, output_folder: str, extra: dict, report_pdf
     _real_run_only("a snapshot")
     folder = os.path.join(_lib().SNAPSHOT_ROOT, readable_id, SNAPSHOT_SUBDIR)
     os.makedirs(folder, exist_ok=True)
-    for source in (report_pdf, params_yaml, manifest):
+    for source in (report_pdf, params_yaml, manifest, settings_yaml):
         if source and os.path.isfile(source):
             shutil.copy2(source, os.path.join(folder, os.path.basename(source)))
     inventory = []

@@ -54,7 +54,8 @@ def test_a_test_run_writes_every_product_and_touches_no_registry_cell(world):
     assert not (out / "reports" / f"{fake_project.IDS[1]}_manual_edit.pdf").exists()
     assert (out / "psx" / "MRS_T1_2023_2025_voyager2.psx").exists()
     assert (out / "PROCESSING_FOLDER.txt").read_text().splitlines()[1:] == list(fake_project.IDS)
-    assert "voyager2_run:" in (out / "analysis_params.yaml").read_text()
+    assert "voyager2_run:" in (out / "voyager2_settings.yaml").read_text()
+    assert (out / "analysis_params.yaml").read_bytes() == (world.source / "analysis_params.yaml").read_bytes()
     assert list((out / "logs").glob("step2_*.log"))
     assert _registry_bytes(world) == before
 

@@ -1,0 +1,37 @@
+# params_version: 1.0.0
+# phase: voyager2
+# kind: version
+# base_ref: v0.1.0
+# description: The first Voyager 2 parameter set with a voyager2 block: the module defaults of config/voyager2_defaults.yaml in the Voyager 2 clone, every survey exported on its own extent at its own resolution.
+voyager2:
+  min_free_disk_gb: 200
+  output_estimate_gb_per_timepoint: 20
+  working_estimate_gb_per_timepoint: 300
+  compute:
+    gpu_mask: 0
+    min_available_gb: 40
+  dem:
+    source: model
+    resolution_mm: 0
+  orthomosaic:
+    resolution_mm: 0
+    surface: model
+    blending_mode: MosaicBlending
+    fill_holes: true
+    ghosting_filter: false
+    cull_faces: false
+    refine_seamlines: false
+  model_export:
+    texture_format: TIFF
+    save_texture: true
+    save_uv: true
+    save_normals: true
+    save_colors: false
+  report:
+    enabled: true
+  preview:
+    max_side_px: 2048
+  psx:
+    save: true
+    keep_ortho_and_dem: false
+    upload_cap_gb: 50

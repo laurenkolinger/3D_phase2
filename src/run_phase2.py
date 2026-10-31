@@ -637,6 +637,13 @@ class Run:
         path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
         return path
 
+    def settings_run(self) -> dict:
+        """The voyager2_run block of voyager2_settings.yaml: the run and where its parameters came from."""
+        return {"run_id": self.run_id, "run_kind": self.run_kind(), "params_version": self.params_version,
+                "params_file": self.args.params_file or str(params_mod.DEFAULTS_PATH),
+                "limits": self.limits(), "compute": "gpu" if self.gpu_mask else "cpu",
+                "written_at": run_state.ast_stamp()}
+
     def limits(self) -> dict:
         """The thresholds in force, as recorded with every product."""
         a = self.args
@@ -819,10 +826,8 @@ class Run:
         if psx_path and os.path.isfile(psx_path):
             artifact_manifest.write_sidecar(psx_path, artifact_manifest.OUTPUT_PSX_DATASET, self.run_id)
         site, transect = locations.site_transect(self.processing)
-        params_copy = tally.write_params_copy(str(self.processing), str(self.output), {
-            "run_id": self.run_id, "run_kind": self.run_kind(),
-            "params_version": self.params_version, "params": self.params, "limits": self.limits(),
-            "compute": "gpu" if self.gpu_mask else "cpu"})
+        settings = tally.write_settings(str(self.output), self.settings_run(), self.params)
+        analysis = tally.copy_analysis_params(str(self.processing), str(self.output))
         tally.write_status_copy(str(self.processing), str(self.output), results, self.failures, f"{site}_{transect}")
         run = {"facts": self.run_facts()}
         by_id = {r["readable_id"]: r for r in self.rows}
@@ -832,17 +837,18 @@ class Run:
             facts["edit_after_step1"] = self._edit_after_step1(by_id[rid], run["facts"]["psx_saved_at"])
             registry_client.facts(rid, facts, links=links, units=units)
             if not self.test and rid in self.completed:
-                self._real_tally(rid, result, manifest_path, params_copy)
+                self._real_tally(rid, result, manifest_path, settings, analysis)
         self.tallied = True
         self.say(f"Step 3 complete: tallied {len(results)} timepoints into {self.output}")
 
-    def _real_tally(self, rid: str, result: dict, manifest_path: Path, params_copy: str) -> None:
+    def _real_tally(self, rid: str, result: dict, manifest_path: Path, settings: str, analysis) -> None:
         """A real run's registry cells, step 2 snapshot, artifact log and per-product sidecars for one timepoint."""
         registry_client.update(rid, output_size_gb=str(self.output_gb),
                                sizes_verified=now_ast())
         report = (result.get("steps", {}).get("report") or {}).get("path")
         registry_client.snapshot_step2(rid, str(self.output), {"run_id": self.run_id, "scan": result.get("scan")},
-                                       report_pdf=report, params_yaml=params_copy, manifest=str(manifest_path))
+                                       report_pdf=report, params_yaml=analysis, manifest=str(manifest_path),
+                                       settings_yaml=settings)
         for name, step in result.get("steps", {}).items():
             dataset = artifact_manifest.STEP_DATASETS.get(name)
             for path in (step.get("files") or {}):

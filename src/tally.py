@@ -3,8 +3,9 @@ Module: tally.py
 Purpose: Turn the per-chunk results step2_export.py wrote into what a reader
     of the output folder and the atlas needs: the alignment spread between
     timepoints, the VIGIL manifest entries, the `voyager2` row facts, and the
-    output folder's text files (PROCESSING_FOLDER.txt, analysis_params.yaml
-    with the voyager2 block, status.csv with the step 2 columns).
+    output folder's text files (PROCESSING_FOLDER.txt, voyager2_settings.yaml
+    with the Voyager 2 settings the run used, Voyager 1's analysis_params.yaml
+    copied unchanged, status.csv with the step 2 columns).
 Inputs: the output folder's logs/step2_results/<id>.json files and the run's
     header facts from run_phase2.py.
 Outputs: dicts for the manifest and the facts, and the three text files.
@@ -24,6 +25,13 @@ from fileio import atomic_write_text, sha256_of
 
 RESULTS_SUBDIR = os.path.join("logs", "step2_results")
 SHA_CACHE = "_sha256_cache.json"   # {path relative to the output folder: {size, mtime_ns, sha256}}
+ANALYSIS_PARAMS = "analysis_params.yaml"
+SETTINGS_NAME = "voyager2_settings.yaml"
+SETTINGS_BLOCK = "voyager2"          # params.BLOCK: the block a version file carries
+SETTINGS_RUN_BLOCK = "voyager2_run"
+SETTINGS_HEADER = ("# The Voyager 2 settings this run used, written by Voyager 2 into the output folder.\n"
+                   "# voyager2_run names the run and where its parameters came from; the voyager2 block is the\n"
+                   "# whole parameter set, so this file can be given back to Voyager 2 with --params-file.\n")
 MM_PER_M = 1000.0
 GB = 1_000_000_000
 STATUS_COMPLETE = "Step 2 complete"
@@ -232,20 +240,43 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
     return facts, links, units
 
 
-def write_params_copy(processing_folder: str, output_folder: str, block: dict) -> str:
-    """analysis_params.yaml: the processing folder's file verbatim, then the voyager2 block appended.
+def write_settings(output_folder: str, run: dict, params: dict) -> str:
+    """voyager2_settings.yaml: who ran with what (the voyager2_run block) and the whole parameter set.
+
+    Parameters:
+        output_folder: the run's output folder.
+        run: run_id, run_kind, params_version ("module-defaults" without a
+            version file), params_file (the file the parameters were read
+            from), limits, compute and written_at.
+        params: the validated parameters the run used (params.load).
+
+    Returns:
+        The path written.
+
+    Raises:
+        OSError: when the file cannot be written.
+    """
+    body = yaml.safe_dump({SETTINGS_RUN_BLOCK: run, SETTINGS_BLOCK: params}, sort_keys=False, allow_unicode=True)
+    target = os.path.join(output_folder, SETTINGS_NAME)
+    atomic_write_text(target, SETTINGS_HEADER + body)
+    return target
+
+
+def copy_analysis_params(processing_folder: str, output_folder: str):
+    """Copy Voyager 1's analysis_params.yaml from the processing folder unchanged; None when there is none.
+
+    The file holds the parameters the model and its texture were built with
+    in Voyager 1; Voyager 2 reads nothing from it and adds nothing to it.
 
     Raises:
         OSError: when the source cannot be read or the copy written.
     """
-    source = os.path.join(processing_folder, "analysis_params.yaml")
-    text = ""
-    if os.path.exists(source):
-        with open(source, encoding="utf-8") as handle:
-            text = handle.read().rstrip("\n") + "\n\n"
-    text += "# Written by Voyager 2: the parameters, limits and resolution rules this run used.\n"
-    text += yaml.safe_dump({"voyager2_run": block}, sort_keys=False, allow_unicode=True)
-    target = os.path.join(output_folder, "analysis_params.yaml")
+    source = os.path.join(processing_folder, ANALYSIS_PARAMS)
+    if not os.path.isfile(source):
+        return None
+    with open(source, encoding="utf-8") as handle:
+        text = handle.read()
+    target = os.path.join(output_folder, ANALYSIS_PARAMS)
     atomic_write_text(target, text)
     return target
 

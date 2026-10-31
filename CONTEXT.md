@@ -30,6 +30,10 @@ _Avoid_: full res (in prose), max resolution
 `previews/<id>_preview.jpg`: an 8-bit picture of a timepoint's orthomosaic at a coarser pixel size, cut to the bounding box of the pixels the model covers, with the `.jgw` world file of the cut.
 _Avoid_: thumbnail, quicklook
 
+**Voyager 2 settings**:
+`voyager2_settings.yaml` at the top of the output folder: the run, the parameter version it used (a voyagerparams `voyager2` version such as v1.0.0, or `module-defaults`), the file the parameters came from, the limits, the compute, and the whole `voyager2:` parameter set, which loads back as a version file. Voyager 1's `analysis_params.yaml` sits beside it unchanged.
+_Avoid_: params copy, analysis params (that is Voyager 1's file)
+
 **Markers CSV**:
 `markers/<id>_markers.csv`: every Metashape marker of a timepoint with its chunk and world coordinates and its pixel in that timepoint's orthomosaic, for VIGIL.
 

@@ -1,0 +1,62 @@
+name: 3D_phase2_output_psx
+schema_version: "3.0.1"
+last_updated: "2026-10-31"
+title: Voyager 2 psx project
+description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Metashape by src/run_phase2.py)
+  into the transect''s output folder {SITE}_{T#}_3doutput, which sits beside the processing folder {SITE}_{T#}_3D
+  on the Voyager 2 stage and, after the driver''s deposit, on the Shelf.
+
+
+  Path: psx/{psx_stem}_voyager2.psx with its {psx_stem}_voyager2.files/ bundle (for MRS_T1: MRS_T1_2023_2025_voyager2.psx).
+  Revived 2026-09-27 (chain D spec, Amendment 1): after every chunk''s products verify, the working copy
+  is saved into the output folder with every chunk as edited: the edited mesh and texture, the markers,
+  scale bars and cameras. Since 3.0.0 every orthomosaic and DEM asset is removed from each chunk before
+  the save (psx.keep_ortho_and_dem: false, the default in config/voyager2_defaults.yaml; true keeps them),
+  because the rasters are delivered as the exported GeoTIFFs and the MRS_T1 test run of 2026-09-27 saved
+  a 939 GB psx whose orthomosaic assets held 932.6 GB. Camera photo paths point at the frames of the
+  sibling processing folder. The save is reopened read only and checked (every chunk present, sampled
+  photos resolving); a failed save is a row note and a blank psx fact, and a saved psx still holding a
+  raster asset is a row note. About 6.5 GB for MRS_T1 (four timepoints) without the rasters, 939 GB with
+  them. The free space is read before the removal for the bundle without the raster assets, and again after
+  it for the whole bundle when the removal raised or left an asset behind; a stop there fails every
+  timepoint of the run. A real turn''s saved psx over REAL_TURN_PSX_CAP_GB (50 GB, fixed in
+  src/run_phase2.py) while psx.keep_ortho_and_dem is false fails every timepoint, so the driver uploads
+  nothing. The test-run tool reports a saved psx over psx.upload_cap_gb (50 GB), and the driver''s test
+  deposit refuses it without --allow-large-psx.'
+module: 3D_phase2
+dataType: binary
+format: psx
+status: draft
+license: TBD
+keywords:
+- psx
+- metashape
+- project
+- photogrammetry
+sources: []
+spatialCoverage: null
+temporalCoverage:
+  start: null
+  end: null
+taxonomicCoverage: []
+contact:
+  name: Lauren K Olinger
+  email: lauren.olinger@uvi.edu
+  orcid: null
+schema:
+  fields:
+  - name: chunks
+    type: array
+    description: One chunk per timepoint, labelled with its readable id, as the manual edit left it.
+    constraints: {}
+    unit: null
+  - name: assets
+    type: array
+    description: 'Per chunk: the edited mesh and texture; the rebuilt DEM and the orthomosaic only when psx.keep_ortho_and_dem is true.'
+    constraints: {}
+    unit: null
+  - name: photo_paths
+    type: string
+    description: Camera photo paths into the processing folder's frames/{readable_id}/.
+    constraints: {}
+    unit: null

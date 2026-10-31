@@ -22,6 +22,7 @@ Inputs: a fake psx JSON written by tests/fake_project.py (a chunk may carry
       FAKE_MS_RESAMPLE=<label>        that chunk's native exports come out at twice the built pixel size
       FAKE_MS_WORLD_PIXEL=<label>     that chunk's native exports keep their size but their world files
                                       give a pixel size a part in a million off the built one
+      FAKE_MS_REMOVE=raise|ignore     chunk.remove raises, or returns having removed nothing
     A writable open writes <stem>.files/lock as Metashape does, a save to a
     new path moves it, and only a clean exit removes it, so a kill leaves it
     behind exactly as a crashed session does.
@@ -343,6 +344,12 @@ class Chunk:
 
     def remove(self, items):
         """Remove the orthomosaic and DEM assets passed; anything else passed is refused like an unknown item."""
+        _record("remove", self.label)
+        mode = os.environ.get("FAKE_MS_REMOVE", "")
+        if mode == "raise":
+            raise RuntimeError(f"injected failure removing the assets of {self.label}")
+        if mode == "ignore":
+            return
         for item in items:
             if item is not None and item is self.orthomosaic:
                 self.orthomosaic = None

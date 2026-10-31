@@ -94,6 +94,12 @@ CELL_STAMP = "%Y-%m-%d %H:%M:%S"
 SHELF_STRING = re.compile(r"^[^\s/:]+:/\S+\Z")
 STALE_LOCK_NOTE = "removed a lock left by an ended Metashape session"
 TEST_RUN_KIND, DRIVER_RUN_KIND = "test", "driver"   # manifest_out.RUN_KINDS
+# The largest saved Voyager 2 psx a real turn hands the driver to upload while
+# psx.keep_ortho_and_dem is false. Without its orthomosaic and DEM assets the
+# MRS_T1 psx is about 6.5 GB; one that kept them is about 939 GB, which only a
+# failed removal produces. Above the cap every row of the run fails, so the
+# driver's turn stops at its module stage and uploads nothing.
+REAL_TURN_PSX_CAP_GB = 50
 MANIFEST_NAME = "vigil_manifest.json"
 # The manifest header's description of where every raster sits: the chunk
 # world frame the manual edit placed every chunk in, seen from above.
@@ -711,12 +717,11 @@ class Run:
         """Facts shared by every timepoint of the run."""
         mtime = self._source_mtime()
         saved_at = datetime.fromtimestamp(mtime, AST).isoformat(timespec="seconds") if mtime else None
-        psx_path = self.psx_event.get("path")
+        psx_path, psx_bytes = self.psx_event.get("path"), self.psx_event.get("bytes")
         facts = {"run_kind": self.run_kind(), "compute": "gpu" if self.gpu_mask else "cpu",
                  "resolution_mode": "fixed" if self.params["orthomosaic"]["resolution_mm"] else "native",
                  "psx_saved_at": saved_at, "psx": psx_path,
-                 "psx_gb": (registry_client.tally_size_gb(str(Path(psx_path).with_suffix(".files"))) +
-                            round(os.path.getsize(psx_path) / GB, 2)) if psx_path else None,
+                 "psx_gb": round(psx_bytes / GB, 2) if psx_path and isinstance(psx_bytes, int) else None,
                  "psx_save_seconds": self.psx_event.get("seconds")}
         if self.test:
             limits = self.limits()
@@ -792,11 +797,18 @@ class Run:
 
         A crash (exit 137 after a kill) or a stop on disk space ends the child
         without a chunk_failed event for the chunks it never reached; those
-        rows must read failed, never complete.
+        rows must read failed, never complete. A stop that comes after every
+        timepoint ended was the Voyager 2 psx save's, so the transect's output
+        is incomplete and every finished timepoint fails with that reason too.
         """
+        stopped_at_psx = bool(self.stop_reason) and all(rid in self.done or rid in self.failures for rid in self.ids)
         for rid in self.ids:
-            if rid not in self.done and rid not in self.failures:
+            if rid in self.failures:
+                continue
+            if rid not in self.done:
                 self.failures[rid] = self.stop_reason or f"Metashape ended with exit code {code} before {rid} finished"
+            elif stopped_at_psx:
+                self.failures[rid] = f"the Voyager 2 psx was not saved: {self.stop_reason}"
 
     def chunk_labels(self) -> list:
         """Every readable-id chunk label of the psx (from the scanned event) plus this run's ids, for the spread."""
@@ -811,9 +823,34 @@ class Run:
                 labels.append(label)
         return labels
 
+    def psx_over_cap(self):
+        """The sentence when a real turn's saved psx is over REAL_TURN_PSX_CAP_GB, else None.
+
+        Only a real run whose parameters drop the orthomosaic and DEM assets
+        (psx.keep_ortho_and_dem false) is held to the cap: a psx over it
+        kept assets it should have shed. A test run's psx is reported by
+        tools/voyager2_test_run.py and refused by the driver's test deposit.
+        """
+        saved = self.psx_event.get("bytes")
+        if self.test or self.params["psx"]["keep_ortho_and_dem"] or not self.psx_event.get("path") \
+                or not isinstance(saved, int) or saved <= REAL_TURN_PSX_CAP_GB * GB:
+            return None
+        return (f"the saved Voyager 2 psx {self.psx_event['path']} is {saved / GB:,.1f} GB, over the "
+                f"{REAL_TURN_PSX_CAP_GB} GB a real turn may upload (REAL_TURN_PSX_CAP_GB), because it kept "
+                f"orthomosaic or DEM assets; every timepoint of this run fails so the driver uploads nothing, "
+                f"and the products stay in {self.output}")
+
     def tally(self) -> None:
-        """Manifest, sidecars, text files, facts, and for a real run the registry cells, snapshot and artifact log."""
+        """Manifest, sidecars, text files, facts, and for a real run the registry cells, snapshot and artifact log.
+
+        A real turn's psx over the cap fails every timepoint first (psx_over_cap).
+        """
         run_state.update_project_json(str(self.run_dir), steps={2: "done", 3: "running"}, current_step=3)
+        over = self.psx_over_cap()
+        if over:
+            self.say(f"VOYAGER 2: {over}")
+            for rid in self.ids:
+                self.failures.setdefault(rid, over)
         results = tally.load_results(str(self.output), self.ids)
         self.completed = {i for i in self.ids if i in self.done and i not in self.failures
                           and (results.get(i) or {}).get("complete")}

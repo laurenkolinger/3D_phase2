@@ -856,10 +856,12 @@ class Exporter:
 
         The removal is not saved into the working copy (the save that follows
         writes the output folder's psx), so a resume still finds the built
-        assets there.
+        assets there. Every chunk is read again afterwards, so a removal
+        that returns without removing is caught as surely as one that
+        raises.
 
         Returns:
-            None, or the note when an asset cannot be removed.
+            None, or the note when an asset could not be removed.
         """
         try:
             for chunk in self.doc.chunks:
@@ -868,15 +870,29 @@ class Exporter:
                     chunk.remove(assets)
         except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
             return f"the orthomosaic and DEM assets could not be removed before the save, so the psx keeps them: {exc}"
+        left = [chunk.label for chunk in self.doc.chunks if raster_assets(chunk)]
+        if left:
+            return (f"the orthomosaic and DEM assets of {', '.join(left)} were still there after their removal, "
+                    f"so the psx keeps them")
         return None
 
     def save_psx(self) -> dict:
-        """Save the working copy as the Voyager 2 psx in psx/ of the output folder; a failure is a note.
+        """Save the working copy as the Voyager 2 psx in psx/ of the output folder; a failed save is a note.
 
         Unless psx.keep_ortho_and_dem is true, every orthomosaic and DEM asset
         is removed first, so the psx carries the edited model and markers
-        (the rasters are delivered as the exported GeoTIFFs), and the space
-        need is the working bundle without those asset folders.
+        (the rasters are delivered as the exported GeoTIFFs). The free space
+        is read before the removal, for the bundle without those asset
+        folders, and again after it, for the whole bundle when the removal
+        failed; the saved psx is then measured, so the parent can hold a real
+        turn's psx to its cap.
+
+        Returns:
+            {path, seconds, note, bytes (the saved psx and its bundle),
+            holds_rasters (True when it was kept, or saved with rasters)}.
+
+        Raises:
+            space_check.SpaceShort: when either reading leaves too little room.
         """
         target = self.plan["psx_out"]
         if not target:
@@ -884,9 +900,12 @@ class Exporter:
         events.emit("stage", id=None, stage="tallying")
         keep = self.params["psx"]["keep_ortho_and_dem"]
         bundle = os.path.splitext(self.plan["psx"])[0] + ".files"
-        need = bundle_bytes(bundle, skip_rasters=not keep)
-        space_check.require_free(self.out, need, self.floor, "the Voyager 2 psx")
+        space_check.require_free(self.out, bundle_bytes(bundle, skip_rasters=not keep), self.floor,
+                                 "the Voyager 2 psx")
         note = None if keep else self.drop_rasters()
+        if note:
+            space_check.require_free(self.out, bundle_bytes(bundle, skip_rasters=False), self.floor,
+                                     "the Voyager 2 psx with the orthomosaic and DEM assets it could not shed")
         os.makedirs(os.path.dirname(target), exist_ok=True)
         started = now_s()
         try:
@@ -896,7 +915,9 @@ class Exporter:
             return {"path": None, "note": f"the Voyager 2 psx could not be saved: {exc}"}
         if holding and not keep and note is None:
             note = f"the saved psx still holds orthomosaic or DEM assets on {holding} chunks"
-        return {"path": target, "seconds": round(now_s() - started, 1), "note": note}
+        saved = os.path.getsize(target) + bundle_bytes(os.path.splitext(target)[0] + ".files", skip_rasters=False)
+        return {"path": target, "seconds": round(now_s() - started, 1), "note": note, "bytes": saved,
+                "holds_rasters": bool(keep or holding or note)}
 
     # -- the whole run ------------------------------------------------------------------
 

@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -81,9 +82,10 @@ class _Asset:
 
 
 class _ListChunk:
-    """A Metashape 2 chunk: asset lists plus the default single attribute."""
+    """A Metashape 2 chunk: asset lists plus the default single attribute; remove takes them away."""
 
-    def __init__(self):
+    def __init__(self, label="A"):
+        self.label = label
         self.orthomosaics = [_Asset(), _Asset()]
         self.elevations = [_Asset()]
         self.orthomosaic, self.elevation = self.orthomosaics[0], self.elevations[0]
@@ -91,15 +93,38 @@ class _ListChunk:
 
     def remove(self, items):
         self.removed.extend(items)
+        self.orthomosaics = [a for a in self.orthomosaics if a not in items]
+        self.elevations = [a for a in self.elevations if a not in items]
+        self.orthomosaic = self.orthomosaics[0] if self.orthomosaics else None
+        self.elevation = self.elevations[0] if self.elevations else None
 
 
 class _SingleChunk:
-    """An older chunk with only the single attributes."""
+    """An older chunk with only the single attributes; remove takes them away."""
 
-    def __init__(self, ortho=True, dem=True):
+    def __init__(self, ortho=True, dem=True, label="B"):
+        self.label = label
         self.orthomosaic = _Asset() if ortho else None
         self.elevation = _Asset() if dem else None
         self.removed = []
+
+    def remove(self, items):
+        self.removed.extend(items)
+        if self.orthomosaic in items:
+            self.orthomosaic = None
+        if self.elevation in items:
+            self.elevation = None
+
+
+class _Stuck(_SingleChunk):
+    """A chunk whose remove raises."""
+
+    def remove(self, items):
+        raise RuntimeError("asset in use")
+
+
+class _Deaf(_SingleChunk):
+    """A chunk whose remove returns having removed nothing."""
 
     def remove(self, items):
         self.removed.extend(items)
@@ -115,8 +140,11 @@ def test_raster_assets_take_every_listed_asset_or_the_single_ones():
 
 # -- save_psx on a stub document ---------------------------------------------------------
 
+SAVED_PSX_BYTES = 3     # what _Doc.save writes as the psx file; its bundle stays empty
+
+
 class _Doc:
-    """A working copy: its chunks and the save calls it received."""
+    """A working copy: its chunks and the save calls it received; a save writes the psx file."""
 
     def __init__(self, chunks):
         self.chunks = chunks
@@ -124,6 +152,7 @@ class _Doc:
 
     def save(self, path=None):
         self.saved.append(path)
+        Path(path).write_bytes(b"x" * SAVED_PSX_BYTES)
 
 
 def _exporter(tmp_path, keep: bool, chunks):
@@ -138,43 +167,62 @@ def _exporter(tmp_path, keep: bool, chunks):
     return exporter
 
 
-def test_save_psx_removes_every_orthomosaic_and_dem_and_asks_for_the_bundle_without_them(tmp_path, monkeypatch):
+def _spy(monkeypatch) -> list:
+    """Record every (need, what) the free-space check is asked; never refuse."""
     needs = []
     monkeypatch.setattr(space_check, "require_free", lambda path, need, floor, what: needs.append((need, what)))
+    return needs
+
+
+def test_save_psx_removes_every_orthomosaic_and_dem_and_asks_for_the_bundle_without_them(tmp_path, monkeypatch):
+    needs = _spy(monkeypatch)
     chunks = [_ListChunk(), _SingleChunk()]
+    removed = [list(step2_export.raster_assets(c)) for c in chunks]
     result = _exporter(tmp_path, False, chunks).save_psx()
     assert result["note"] is None and result["path"].endswith(PSX_OUT)
-    assert chunks[0].removed == chunks[0].orthomosaics + chunks[0].elevations
-    assert len(chunks[1].removed) == 2
+    assert chunks[0].removed == removed[0] and chunks[1].removed == removed[1]
+    assert not any(step2_export.raster_assets(c) for c in chunks)
     assert needs == [(17, "the Voyager 2 psx")]
+    assert result["bytes"] == SAVED_PSX_BYTES and result["holds_rasters"] is False
 
 
 def test_save_psx_keeps_both_when_the_setting_says_so(tmp_path, monkeypatch):
-    needs = []
-    monkeypatch.setattr(space_check, "require_free", lambda path, need, floor, what: needs.append(need))
+    needs = _spy(monkeypatch)
     chunks = [_ListChunk()]
-    _exporter(tmp_path, True, chunks).save_psx()
-    assert chunks[0].removed == [] and needs == [167]
+    result = _exporter(tmp_path, True, chunks).save_psx()
+    assert chunks[0].removed == [] and needs == [(167, "the Voyager 2 psx")]
+    assert result["holds_rasters"] is True
 
 
-def test_a_removal_that_fails_is_a_note_and_the_save_still_happens(tmp_path, monkeypatch):
-    monkeypatch.setattr(space_check, "require_free", lambda *a: None)
-
-    class Stuck(_SingleChunk):
-        def remove(self, items):
-            raise RuntimeError("asset in use")
-
-    exporter = _exporter(tmp_path, False, [Stuck()])
+@pytest.mark.parametrize("chunk,needle", [(_Stuck(), "asset in use"), (_Deaf(), "still there after their removal")])
+def test_a_removal_that_fails_counts_the_whole_bundle_again_and_the_save_still_happens(tmp_path, monkeypatch,
+                                                                                         chunk, needle):
+    needs = _spy(monkeypatch)
+    exporter = _exporter(tmp_path, False, [chunk])
     result = exporter.save_psx()
-    assert "could not be removed" in result["note"] and "asset in use" in result["note"]
-    assert exporter.doc.saved == [str(tmp_path / "out" / "psx" / PSX_OUT)]
+    assert needle in result["note"] and "keeps them" in result["note"]
+    assert needs == [(17, "the Voyager 2 psx"),
+                     (167, "the Voyager 2 psx with the orthomosaic and DEM assets it could not shed")]
+    assert exporter.doc.saved == [str(tmp_path / "out" / "psx" / PSX_OUT)] and result["holds_rasters"] is True
+
+
+def test_a_failed_removal_with_no_room_for_the_whole_bundle_stops_before_the_save(tmp_path, monkeypatch):
+    def short(path, need, floor, what):
+        if "could not shed" in what:
+            raise space_check.SpaceShort(f"Voyager 2 stopped before {what}")
+    monkeypatch.setattr(space_check, "require_free", short)
+    exporter = _exporter(tmp_path, False, [_Stuck()])
+    with pytest.raises(space_check.SpaceShort, match="could not shed"):
+        exporter.save_psx()
+    assert exporter.doc.saved == []
 
 
 def test_a_saved_psx_still_holding_rasters_is_a_note(tmp_path, monkeypatch):
-    monkeypatch.setattr(space_check, "require_free", lambda *a: None)
+    _spy(monkeypatch)
     exporter = _exporter(tmp_path, False, [_SingleChunk()])
     exporter.verify_saved_psx = lambda path: 2
-    assert "2 chunks" in exporter.save_psx()["note"]
+    result = exporter.save_psx()
+    assert "2 chunks" in result["note"] and result["holds_rasters"] is True
 
 
 # -- the run's space estimate ------------------------------------------------------------

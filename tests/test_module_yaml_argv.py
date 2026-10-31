@@ -21,7 +21,7 @@ import pytest
 import yaml
 
 CLONE = Path(__file__).resolve().parents[1]
-MODULES_ROOT = CLONE.parent.parent
+MODULE_FOLDER = "3D_phase2"
 UI_OS = Path(os.environ.get("VICARIUS_UI_OS_DIR") or "/mnt/rip/vicarius_drive/vicarius_ui_os")
 sys.path.insert(0, str(CLONE / "src"))
 import run_phase2  # noqa: E402
@@ -45,20 +45,39 @@ def desktop():
     return runner, registry
 
 
-def _argv(desktop, monkeypatch, **extra):
+@pytest.fixture(scope="module")
+def modules_root(tmp_path_factory) -> Path:
+    """The modules folder that holds this clone as 3D_phase2/github_repo.
+
+    The live clone sits at vicarius/modules/3D_phase2/github_repo, so its
+    grandparent is the modules folder. A clone checked out elsewhere (a
+    build worktree) gets a scratch modules folder whose
+    3D_phase2/github_repo is a link to it, so the registry reads this
+    clone's module.yaml either way.
+    """
+    live = CLONE.parent.parent
+    if (live / MODULE_FOLDER / "github_repo").resolve() == CLONE:
+        return live
+    scratch = tmp_path_factory.mktemp("modules")
+    (scratch / MODULE_FOLDER).mkdir()
+    (scratch / MODULE_FOLDER / "github_repo").symlink_to(CLONE)
+    return scratch
+
+
+def _argv(desktop, modules_root, monkeypatch, **extra):
     runner, registry = desktop
-    detail = registry.get_module("3D_phase2", modules_root=MODULES_ROOT)
+    detail = registry.get_module(MODULE_FOLDER, modules_root=modules_root)
     raw = yaml.safe_load((CLONE / "module.yaml").read_text())
     detail["cli"], detail["ui"] = raw.get("cli") or {}, raw.get("ui") or {}  # as the driver's resolve_module_detail does
-    monkeypatch.setattr(runner, "MODULES_ROOT", MODULES_ROOT)
+    monkeypatch.setattr(runner, "MODULES_ROOT", modules_root)
     argv = runner._build_argv(detail, "", "", dict(FORM, **extra))
     assert argv[1].endswith("src/run_phase2.py")
     return argv[2:]
 
 
 @pytest.mark.parametrize("force,cpu", [(True, True), (False, False)])
-def test_the_runner_argv_parses(desktop, monkeypatch, force, cpu):
-    argv = _argv(desktop, monkeypatch, force=force, cpu_only=cpu)
+def test_the_runner_argv_parses(desktop, modules_root, monkeypatch, force, cpu):
+    argv = _argv(desktop, modules_root, monkeypatch, force=force, cpu_only=cpu)
     args = run_phase2.build_parser().parse_args(argv)
     assert args.run_dir == FORM["run_dir"] and args.yes and args.purpose == FORM["__purpose"]
     assert args.force is force and args.cpu_only is cpu

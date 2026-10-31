@@ -1,23 +1,27 @@
 """
 Module: manifest_out.py
-Purpose: vigil_manifest.json (schema 1.2.0), the file VIGIL builds a study
+Purpose: vigil_manifest.json (schema 2.0.0), the file VIGIL builds a study
     from, and PROCESSING_FOLDER.txt, the link from an output folder back to
     the processing folder it came from.
 Inputs: the manifest already in the output folder (if any), one entry per
     timepoint this run produced, and the run's header facts.
 Outputs: both files written atomically in the output folder.
 
-Every key VIGIL's current reader uses (name, site, transect, timepoints[].label,
-.ortho, .date, .meters_per_pixel) is kept from schema 1.0.0; 1.1.0 and 1.2.0
-only add keys, so a reader that accepts major 1 reads it unchanged. Every path
-is relative to the output folder.
+Schema 2.0.0 exports every timepoint on its own extent at its own pixel
+size: there is no shared frame, so the header's grid and each timepoint's
+frame of schema 1 are gone, and each timepoint carries its own ortho_extent
+and ortho_pixel_size (and dem_extent, dem_pixel_size), read from the world
+files its exports wrote, all in the one chunk world frame the manual edit
+placed every chunk in. Where the surveys overlap is decided in VIGIL. A
+schema 1 manifest is never merged: its timepoints were padded to the shared
+frame, so a run refuses an output folder holding one before Metashape
+starts. Every path is relative to the output folder.
 
-Schema 1.2.0 stamps every timepoint with the run that built it (run_id,
-run_kind, params_version, source_psx_mtime), and a manifest never mixes run
-kinds: a test run's timepoints never survive into a real run's manifest, nor
-a real run's into a test's (hardening finding F07). A timepoint written
-before 1.2.0 carries the kind of its manifest's header; a manifest with no
-header kind (schema 1.0.0) counts as unknown, which no run adopts.
+Every timepoint names the run that built it (run_id, run_kind,
+params_version, source_psx_mtime), and a manifest never mixes run kinds: a
+test run's timepoints never survive into a real run's manifest, nor a real
+run's into a test's (hardening finding F07). A timepoint without its own
+run_kind carries the kind of its manifest's header.
 """
 from __future__ import annotations
 
@@ -27,8 +31,8 @@ import posixpath
 
 from fileio import atomic_write_text
 
-SCHEMA_VERSION = "1.2.0"
-SCHEMA_MAJOR = "1"
+SCHEMA_VERSION = "2.0.0"
+SCHEMA_MAJOR = "2"
 PIXEL_ORIGIN = "top-left corner of the top-left pixel"
 REQUIRED_HEADER = ("name", "site", "transect", "written_at", "run_id", "run_kind")
 REQUIRED_ENTRY = ("label", "ortho")
@@ -91,7 +95,7 @@ def run_kind_refusal(path, run_kind: str):
     try:
         existing = read_manifest(path)
     except ManifestError as exc:
-        return f"{exc}; its run kinds cannot be checked, so move that folder aside first"
+        return f"{exc}; move that folder aside first"
     kinds = entry_run_kinds(existing)
     foreign = _foreign_labels(kinds, run_kind)
     return _mix_sentence(str(path), foreign, kinds, run_kind) if foreign else None
@@ -107,7 +111,7 @@ def merge_manifest(existing, entries, header: dict, sort_key) -> dict:
         entries: one dict per timepoint this run produced; each needs
             "label" and "ortho" and may carry any schema key.
         header: the top-level keys (REQUIRED_HEADER plus optional
-            processing_folder, source_folder, psx, grid, test_source).
+            processing_folder, source_folder, psx, rasters).
         sort_key: callable giving the chronological key of a label
             (naming3d.sort_key).
 
@@ -157,7 +161,8 @@ def read_manifest(path):
 
     Raises:
         ManifestError: when the file exists but is not JSON, not an object,
-            or carries a schema major other than 1.
+            or carries a schema major other than 2 (a schema 1 manifest's
+            timepoints were padded to one shared frame).
     """
     if not os.path.exists(path):
         return None
@@ -170,7 +175,9 @@ def read_manifest(path):
         raise ManifestError(f"the manifest at {path} is not a JSON object")
     version = str(data.get("schema_version", ""))
     if version.split(".")[0] != SCHEMA_MAJOR:
-        raise ManifestError(f"the manifest at {path} has schema {version!r}; this Voyager 2 writes major 1")
+        raise ManifestError(f"the manifest at {path} has schema {version!r}; this Voyager 2 writes schema "
+                            f"{SCHEMA_MAJOR}, each survey on its own extent, and never merges it with a manifest "
+                            f"whose surveys were padded to one shared frame")
     return data
 
 

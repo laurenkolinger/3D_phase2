@@ -13,8 +13,9 @@ from __future__ import annotations
 import json
 
 PREFIX = "VOYAGER2_EVENT "
+# "scanned" ends the scan of every chunk (the psx's chunk labels, for the alignment reference);
 # "stopped" carries the sentence of a stop that ends the whole run early (the disk ran short).
-KINDS = ("stage", "chunk_done", "chunk_failed", "note", "grid", "psx_saved", "refused", "stopped")
+KINDS = ("stage", "chunk_done", "chunk_failed", "note", "scanned", "psx_saved", "refused", "stopped")
 
 
 def line(kind: str, **fields) -> str:

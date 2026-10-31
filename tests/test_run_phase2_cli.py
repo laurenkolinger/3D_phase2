@@ -192,7 +192,7 @@ def test_a_driver_run_writes_the_step2_cells_and_the_snapshot(real_world):
     assert not (world.registry_root / "snapshots" / fake_project.IDS[0] / "snapshot.yaml").exists()
     events = list(csv.DictReader(open(world.registry_root / "events.csv")))
     stages = [e["new"] for e in events if e["field"] == "stage" and e["actor"] == "3D_phase2"]
-    for stage in ("scanning", "grid", "dem_export", "ortho", "model_export", "markers", "report", "preview",
+    for stage in ("scanning", "dem_build", "dem_export", "ortho", "model_export", "markers", "report", "preview",
                   "tallying", "done"):
         assert stage in stages, stage
     assert "manual_edit_report" not in stages

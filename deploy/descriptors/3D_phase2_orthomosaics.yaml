@@ -1,0 +1,105 @@
+name: 3D_phase2_orthomosaics
+schema_version: "3.0.0"
+last_updated: "2026-10-31"
+title: Orthomosaic GeoTIFFs (Voyager 2, full resolution)
+description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Metashape by src/run_phase2.py)
+  into the transect''s output folder {SITE}_{T#}_3doutput, which sits beside the processing folder {SITE}_{T#}_3D
+  on the Voyager 2 stage and, after the driver''s deposit, on the Shelf.
+
+
+  Path: ortho/{readable_id}/{readable_id}_ortho.tif with its world file {readable_id}_ortho.tfw (and a
+  .prj Metashape writes). One BigTIFF per timepoint, never split into blocks (exportRaster split_in_blocks=False;
+  a block sibling fails the run), tiled 256 px, LZW, with overviews. Built by buildOrthomosaic draped
+  on the edited mesh (surface: model; the DEM surface caps the pixel size at the DEM''s) at the timepoint''s
+  native resolution unless orthomosaic.resolution_mm fixes one pixel size for every timepoint, and exported
+  on its own extent: the export passes no region and no resolution, so the file is exactly the grid Metashape
+  built for that timepoint, never padded to another timepoint''s area, cropped or resampled. Since 3.0.0
+  there is no shared frame: each timepoint''s world file places it in the chunk world frame, the rasters of a
+  transect overlay in metres where their surveys overlap, and VIGIL decides that overlap. Voyager 2 refuses
+  an export whose world file is rotated, has pixels that are not square, or gives a pixel size other than the
+  built one. Four bands, 16-bit unsigned: red, green,
+  blue and the alpha mask (the frames are 16-bit, and Metashape 2.2.2 exportRaster has no 8-bit setting).
+  Measured on MRS_T1_2024_pbl: 0.351 mm native, 17107 by 6186 px, 914 MB, about 8.6 bytes per pixel with
+  overviews; a four-timepoint transect is about 25 GiB.'
+module: 3D_phase2
+dataType: geotiff
+format: tif
+status: draft
+license: TBD
+keywords:
+- orthomosaic
+- geotiff
+- bigtiff
+- photogrammetry
+- raster
+- coral-reef
+sources: []
+spatialCoverage: null
+temporalCoverage:
+  start: null
+  end: null
+taxonomicCoverage: []
+contact:
+  name: Lauren K Olinger
+  email: lauren.olinger@uvi.edu
+  orcid: null
+consumers:
+- tagfab
+schema:
+  fields:
+  - name: crs
+    type: string
+    description: Local Cartesian metric system (Metashape "Local Coordinates (m)"), the chunk world frame
+      after the manual edit placement; scaled by scale bars, not georeferenced, so there is no EPSG code.
+      Shared definition crs in the field library (_METADATA/library/definitions/custom/crs.yaml).
+    constraints: {}
+    unit: null
+  - name: file_format
+    type: string
+    description: BigTIFF (TIFF version 43), internally tiled 256 by 256, LZW, with overview pyramids;
+      checked by src/tiff_check.py before the product is recorded.
+    constraints: {}
+    unit: null
+  - name: bands
+    type: array
+    description: '[red, green, blue, alpha]; 16-bit unsigned samples; alpha 0 outside the model.'
+    constraints: {}
+    unit: null
+  - name: resolution_m
+    type: number
+    description: Pixel size in metres, the world file's first line; recorded as ortho_resolution_mm in
+      the voyager2 row facts and meters_per_pixel in vigil_manifest.json.
+      Shared definition resolution-m in the field library (_METADATA/library/definitions/custom/resolution-m.yaml).
+    constraints: {}
+    unit: meters/pixel
+  - name: width_px
+    type: integer
+    description: 'Raster width: the built orthomosaic''s own width in pixels (within one pixel, as the
+      TIFF check allows); recorded as ortho_width_px.'
+    constraints: {}
+    unit: pixel
+  - name: height_px
+    type: integer
+    description: 'Raster height: the built orthomosaic''s own height in pixels; recorded as ortho_height_px.'
+    constraints: {}
+    unit: pixel
+  - name: world_file
+    type: string
+    description: '{readable_id}_ortho.tfw: A, D, B, E, C, F with C and F the centre of the top-left pixel;
+      north up (D and B zero).
+      Shared definition world-file in the field library (_METADATA/library/definitions/custom/world-file.yaml).'
+    constraints: {}
+    unit: null
+  - name: extent
+    type: object
+    description: 'left, top, right, bottom in the chunk world frame (metres when the timepoint is scaled):
+      left and top are the world file''s C - A/2 and F - E/2, right and bottom follow from the raster''s size;
+      recorded as ortho_extent in vigil_manifest.json and in the voyager2 row facts.'
+    constraints: {}
+    unit: meters
+  - name: sha256
+    type: string
+    description: SHA-256 of the file, streamed at tallying and stored as ortho_sha256 in vigil_manifest.json
+      so a copy can be proven whole.
+    constraints: {}
+    unit: null

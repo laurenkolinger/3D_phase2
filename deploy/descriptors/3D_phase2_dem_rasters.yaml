@@ -1,0 +1,77 @@
+name: 3D_phase2_dem_rasters
+schema_version: "2.0.0"
+last_updated: "2026-10-31"
+title: DEM GeoTIFFs (Voyager 2)
+description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Metashape by src/run_phase2.py)
+  into the transect''s output folder {SITE}_{T#}_3doutput, which sits beside the processing folder {SITE}_{T#}_3D
+  on the Voyager 2 stage and, after the driver''s deposit, on the Shelf.
+
+
+  Path: dems/{readable_id}/{readable_id}_dem.tif with {readable_id}_dem.tfw. The elevation model rebuilt
+  inside the edited chunk from its edited mesh (buildDem source_data=ModelData, EnabledInterpolation),
+  because the manual edit moved and cropped the chunk after Voyager 1 built its elevation (dem.source:
+  step1_elevation exports that older asset instead, recorded as dem_source). Rebuilt at its own native
+  resolution (about 1.3 to 3.2 mm on MRS_T1, the mesh face size) unless dem.resolution_mm sets one for a
+  rebuilt DEM, and exported on its own extent: the export passes no region and no resolution, so the file
+  is exactly the grid Metashape built, never padded to another timepoint''s area or resampled (no shared
+  frame since 2.0.0). One BigTIFF, tiled, LZW, overviews, float32 metres, nodata -32767 outside the model.'
+module: 3D_phase2
+dataType: geotiff
+format: tif
+status: draft
+license: TBD
+keywords:
+- dem
+- elevation
+- geotiff
+- bigtiff
+- photogrammetry
+- rugosity
+sources: []
+spatialCoverage: null
+temporalCoverage:
+  start: null
+  end: null
+taxonomicCoverage: []
+contact:
+  name: Lauren K Olinger
+  email: lauren.olinger@uvi.edu
+  orcid: null
+schema:
+  fields:
+  - name: crs
+    type: string
+    description: Local Cartesian metric system (Metashape "Local Coordinates (m)"), the chunk world frame
+      after the manual edit placement; scaled by scale bars, not georeferenced, so there is no EPSG code.
+      Shared definition crs in the field library (_METADATA/library/definitions/custom/crs.yaml).
+    constraints: {}
+    unit: null
+  - name: elevation
+    type: number
+    description: Height in metres along the chunk world frame's z axis, float32, one band.
+    constraints: {}
+    unit: meters
+  - name: nodata
+    type: number
+    description: -32767 where the model does not cover the raster's own extent.
+    constraints: {}
+    unit: null
+  - name: resolution_m
+    type: number
+    description: Pixel size in metres; recorded as dem_resolution_mm in the voyager2 row facts.
+      Shared definition resolution-m in the field library (_METADATA/library/definitions/custom/resolution-m.yaml).
+    constraints: {}
+    unit: meters/pixel
+  - name: extent
+    type: object
+    description: left, top, right, bottom in the chunk world frame (metres when the timepoint is scaled),
+      from the world file and the raster's size; recorded as dem_extent with dem_width_px and dem_height_px in
+      vigil_manifest.json and the voyager2 row facts.
+    constraints: {}
+    unit: meters
+  - name: world_file
+    type: string
+    description: '{readable_id}_dem.tfw, same convention as the orthomosaic''s.
+      Shared definition world-file in the field library (_METADATA/library/definitions/custom/world-file.yaml).'
+    constraints: {}
+    unit: null

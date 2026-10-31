@@ -1,6 +1,6 @@
 # 3D_phase2 (VOYAGER 2): glossary
 
-Last updated: 2026-09-27 (LO)
+Last updated: 2026-10-31 (LO)
 
 The vocabulary of Voyager 2. Terms every module shares are in `/mnt/rip/vicarius_drive/CONTEXT.md`; the TCRMP 3D registry's own terms (readable id, processing folder, row facts, processing lock) are in `/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/CONTEXT.md`. Format rules: `/mnt/rip/vicarius_drive/docs/agents/domain.md`.
 
@@ -18,13 +18,17 @@ _Avoid_: disposable copy, scratch psx
 A working copy at `<Voyager 2 stage>/test_<YYYYMMDD-HHMMSS>/{SITE}_{T#}_3D`, made with its frames hard-linked; a run on it writes only row facts.
 _Avoid_: spike copy
 
-**Shared frame**:
-The rectangle in the chunk world frame, seen from above, that is the union of every timepoint's DEM footprint; every orthomosaic and DEM of the transect is exported over it, snapped outward to its own pixel size.
-_Avoid_: shared grid (there is one frame but one pixel grid per timepoint unless a fixed resolution is set), union extent
+**Own extent**:
+The area one timepoint's DEM or orthomosaic covers in the chunk world frame, seen from above: exactly the grid Metashape built for that timepoint, as the world file of its export records it (left, top, right, bottom, and the pixel size). Voyager 2 never pads, crops or resamples a raster to another timepoint's area; where timepoints overlap is decided in VIGIL.
+_Avoid_: shared frame (the union rectangle earlier Voyager 2 runs padded every raster to), union extent
 
 **Native resolution**:
 The orthomosaic pixel size Metashape chooses for a chunk when asked for resolution 0, set by the cameras' ground resolution; Voyager 2 exports at exactly that size unless `orthomosaic.resolution_mm` fixes one.
 _Avoid_: full res (in prose), max resolution
+
+**Preview**:
+`previews/<id>_preview.jpg`: an 8-bit picture of a timepoint's orthomosaic at a coarser pixel size, cut to the bounding box of the pixels the model covers, with the `.jgw` world file of the cut.
+_Avoid_: thumbnail, quicklook
 
 **Markers CSV**:
 `markers/<id>_markers.csv`: every Metashape marker of a timepoint with its chunk and world coordinates and its pixel in that timepoint's orthomosaic, for VIGIL.
@@ -34,7 +38,7 @@ The mean distance, in mm, between a timepoint's alignment markers and the marker
 _Avoid_: alignment error, RMSE
 
 **VIGIL manifest**:
-`vigil_manifest.json` at the top of the output folder, schema 1.2.0: the file VIGIL's project creation reads to build a study from the orthomosaics. Every timepoint names the run that built it, and a manifest never mixes run kinds.
+`vigil_manifest.json` at the top of the output folder, schema 2.0.0: the file VIGIL's project creation reads to build a study from the orthomosaics. Every timepoint carries its own extent and pixel size and names the run that built it, and a manifest never mixes run kinds or merges with a schema 1 manifest of the shared frame.
 
 **Run kind**:
 `driver` for a real run the driver launched on a pulled-back copy, `test` for a run on a test copy; a test run never writes a registry column, writes its facts to the `voyager2_test` section, and goes to the Shelf as `{SITE}_{T#}_3doutput_test_{YYYYMMDD-HHMMSS}`.

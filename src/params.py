@@ -21,6 +21,8 @@ VERSION_LINE = re.compile(r"^#\s*params_version:\s*(\S+)\s*$", re.MULTILINE)
 MAX_PREVIEW_SIDE_PX = 16384
 MIN_PREVIEW_SIDE_PX = 64
 MAX_GPU_MASK = 2 ** 16 - 1
+# The DEM source Voyager 2 rebuilds itself; any other source is exported as built.
+DEM_REBUILT = "model"
 
 CHOICES = {
     ("dem", "source"): ("model", "step1_elevation"),
@@ -96,6 +98,11 @@ def _validate(params: dict, path: Path) -> None:
     if isinstance(side, bool) or not isinstance(side, int) or not MIN_PREVIEW_SIDE_PX <= side <= MAX_PREVIEW_SIDE_PX:
         raise ParamsError(f"{path}: preview.max_side_px must be a whole number from "
                           f"{MIN_PREVIEW_SIDE_PX} to {MAX_PREVIEW_SIDE_PX}")
+    dem = params["dem"]
+    if dem["source"] != DEM_REBUILT and dem["resolution_mm"]:
+        raise ParamsError(f"{path}: dem.resolution_mm sets the pixel size of the DEM Voyager 2 rebuilds; with "
+                          f"dem.source {dem['source']} the DEM is exported exactly as Voyager 1 built it, so "
+                          f"dem.resolution_mm must stay 0")
 
 
 def run_estimate_bytes(params: dict, timepoints: int) -> int:

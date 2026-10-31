@@ -3,7 +3,8 @@
 # carries the same `voyager2:` block and may set any subset of these keys; an
 # unknown key is refused. Everything Voyager 2 reads at run time is here, so
 # nothing about the products is fixed in the code except the one-file BigTIFF
-# pattern (BigTIFF, tiled, overviews, LZW, never split in blocks).
+# pattern (BigTIFF, tiled, overviews, LZW, never split in blocks) and the rule
+# that every DEM and orthomosaic is exported on its own extent, as built.
 voyager2:
   min_free_disk_gb: 200              # free space kept on the output disk after each heavy write; 0 disables
   # Space estimates per timepoint, from the MRS_T1 test run of 2026-09-27 (measured mean times 1.25,
@@ -19,9 +20,9 @@ voyager2:
     min_available_gb: 40             # system memory (MemAvailable) a CPU run needs at start; beside a manual edit window, gpu_ladder.yaml's beside_editor_min_available_gb when larger
   dem:
     source: model                    # model = rebuilt from the edited mesh; step1_elevation = the elevation asset Voyager 1 built
-    resolution_mm: 0                 # 0 = the DEM's own native resolution; a positive value = that pixel size in mm
+    resolution_mm: 0                 # 0 = rebuilt at its own native resolution; a positive value = rebuilt at that pixel size in mm (source model only; step1_elevation is exported as built)
   orthomosaic:
-    resolution_mm: 0                 # 0 = each timepoint at its own full native resolution; a positive value = that one resolution for every timepoint
+    resolution_mm: 0                 # 0 = each timepoint at its own full native resolution; a positive value = that one pixel size for every timepoint, each on its own extent
     surface: model                   # model = draped on the mesh (full resolution); elevation = on the DEM (capped at the DEM pixel size)
     blending_mode: MosaicBlending
     fill_holes: true
@@ -37,7 +38,7 @@ voyager2:
   report:
     enabled: true
   preview:
-    max_side_px: 2048
+    max_side_px: 2048                # longest side of the coarse export the preview is cut from; the preview keeps the part the model covers
   psx:
     save: true                       # write the Voyager 2 psx into psx/ of the output folder
     keep_ortho_and_dem: false        # true keeps every orthomosaic and DEM asset in the saved psx (939 GB for MRS_T1)

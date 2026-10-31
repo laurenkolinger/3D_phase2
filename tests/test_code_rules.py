@@ -18,8 +18,8 @@ import pytest
 CLONE = Path(__file__).resolve().parents[1]
 FILES = sorted(p for d in ("src", "tools", "tests") for p in (CLONE / d).rglob("*.py"))
 # The files step2_export.py imports inside Metashape's own Python 3.9.
-METASHAPE_SIDE = ("step2_export.py", "events.py", "grid.py", "markers_out.py", "space_check.py",
-                  "tiff_check.py", "fileio.py")
+METASHAPE_SIDE = ("step2_export.py", "events.py", "measures.py", "markers_out.py", "space_check.py",
+                  "tiff_check.py", "fileio.py", "raster_extent.py", "preview.py")
 RETIRED_MOUNT = "/mnt/" + "vicarius_drive"
 # src/gpu_claim.py is a verbatim copy of the platform's reference client
 # (vicarius_ui_os/gpu_claim_client.py) shared by six modules; it is kept

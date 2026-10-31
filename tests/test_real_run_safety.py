@@ -243,7 +243,7 @@ def test_a_real_run_blanks_legacy_test_values_and_never_touches_the_test_section
 def test_a_real_run_refuses_an_output_folder_holding_a_test_manifest_before_metashape(real):
     real.output.mkdir(parents=True, exist_ok=True)
     (real.output / "vigil_manifest.json").write_text(json.dumps({
-        "schema_version": "1.1.0", "name": "MRS_T1", "site": "MRS", "transect": "T1", "run_kind": "test",
+        "schema_version": "2.0.0", "name": "MRS_T1", "site": "MRS", "transect": "T1", "run_kind": "test",
         "run_id": "TCRMP_V2TEST_X", "timepoints": [{"label": SECOND, "ortho": f"ortho/{SECOND}/{SECOND}_ortho.tif"}]}))
     before = (real.registry_root / "tcrmp_3d_registry.csv").read_bytes()
     assert fake_project.run_real(real) == run_phase2.EXIT_REFUSED
@@ -256,7 +256,7 @@ def test_a_real_run_refuses_an_output_folder_holding_a_test_manifest_before_meta
 def test_every_real_manifest_entry_names_its_run(real):
     assert fake_project.run_real(real) == 0
     manifest = json.loads((real.output / "vigil_manifest.json").read_text())
-    assert manifest["schema_version"] == "1.2.0"
+    assert manifest["schema_version"] == "2.0.0"
     for entry in manifest["timepoints"]:
         assert entry["run_kind"] == "driver" and entry["run_id"] == manifest["run_id"]
         assert entry["params_version"]
@@ -343,4 +343,4 @@ def test_a_subset_run_measures_the_spread_against_the_last_chunk_of_the_psx(worl
     entry = json.loads((world.output / "vigil_manifest.json").read_text())["timepoints"][0]
     assert entry["label"] == FIRST and entry["align_reference"] == SECOND
     assert entry["align_spread_mm"] is not None
-    assert set(entry["frame"]) == {"left", "bottom", "right", "top"}
+    assert set(entry["ortho_extent"]) == {"left", "bottom", "right", "top"} and "frame" not in entry

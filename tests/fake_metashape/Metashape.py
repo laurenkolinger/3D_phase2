@@ -3,16 +3,25 @@ Module: tests/fake_metashape/Metashape.py
 Purpose: A stand-in for the Metashape Python module, just deep enough for
     step2_export.py: documents stored as JSON "psx" files, chunks with a mesh,
     cameras, markers and scale bars, DEM and orthomosaic builds that record
-    their extent and resolution, and exports that write real BigTIFF headers,
-    world files, OBJ files, reports and previews. No real Metashape runs in the
-    unit tests.
-Inputs: a fake psx JSON written by tests/fake_project.py; environment
-    variables that inject faults:
+    their extent and resolution (a grid anchored at the footprint's top-left
+    corner, never snapped to a multiple of the pixel size), exports that write
+    real BigTIFF headers and world files on the built grid (or on a region and
+    resolution when given), OBJ files, reports, and images whose raw samples
+    carry a valid area for the preview. No real Metashape runs in the tests.
+Inputs: a fake psx JSON written by tests/fake_project.py (a chunk may carry
+    "no_dem": true, so buildDem leaves no DEM, and "ortho_valid": [x0, y0,
+    x1, y1], the fractions of the orthomosaic's width and height its alpha
+    marks valid); environment variables that inject faults:
       FAKE_MS_FAIL="<call>:<label>"   raise RuntimeError in that call for that chunk
       FAKE_MS_KILL_AFTER="<call>:<n>" os._exit(137) after the n-th such call
       FAKE_MS_SPLIT_ORTHO=1           exportRaster of an orthomosaic also writes a block sibling
       FAKE_MS_CALLS=<path>            append one line per build or export call to this file
+      FAKE_MS_EXPORTS=<path>          append one JSON line per exportRaster call: label, source, region, resolution
       FAKE_MS_DISK_SHORT="<call>:<n>" from the n-th such call on, space_check reads 0 bytes free
+      FAKE_MS_ROTATED_WORLD=<label>   that chunk's exported world files carry rotation terms
+      FAKE_MS_RESAMPLE=<label>        that chunk's native exports come out at twice the built pixel size
+      FAKE_MS_WORLD_PIXEL=<label>     that chunk's native exports keep their size but their world files
+                                      give a pixel size a part in a million off the built one
     A writable open writes <stem>.files/lock as Metashape does, a save to a
     new path moves it, and only a clean exit removes it, so a kill leaves it
     behind exactly as a crashed session does.
@@ -20,6 +29,7 @@ Outputs: files, as the real exports would write them (headers only).
 """
 from __future__ import annotations
 
+import array
 import atexit
 import json
 import math
@@ -32,9 +42,16 @@ from tiff_fixture import write_tiff  # noqa: E402
 
 DEM_FACTOR = 10          # a DEM pixel is this many times the ground resolution, as on the spike chunk
 LOCK_TEXT = "vicar-mainframe/bizon\n"   # what Metashape writes: host and user, never a process id
+ROTATION_TERM = 1e-4     # the rotation a FAKE_MS_ROTATED_WORLD world file carries
+RESAMPLE_FACTOR = 2      # how much coarser a FAKE_MS_RESAMPLE export comes out
+WORLD_PIXEL_ERROR = 1e-6  # how far off a FAKE_MS_WORLD_PIXEL world file's pixel size is
+FULL_VALID = (0.0, 0.0, 1.0, 1.0)
+# The 16-bit samples of a valid pixel: their high bytes are 0x12, 0x80 and 0xFF.
+VALID_RGBA = (0x1234, 0x80FF, 0xFFFF, 0xFFFF)
 _counts = {}
 _short_counts = {}
 _held_locks = set()
+_pictures = {}           # exported path: {"width", "height", "valid"}, what Image.open reads back
 
 
 def _lock_path(psx: str) -> str:
@@ -183,13 +200,20 @@ class _Obj:
 
 
 class _Raster:
-    """A built DEM or orthomosaic: extent and resolution."""
+    """A built DEM or orthomosaic: its own grid, anchored at the footprint's top-left corner.
+
+    Like Metashape's own assets, left, top, width, height and resolution
+    describe the grid as built; right and bottom follow from them.
+    """
 
     def __init__(self, footprint, resolution):
-        self.left, self.bottom, self.right, self.top = footprint
+        left, bottom, right, top = footprint
         self.resolution = resolution
-        self.width = int(round((self.right - self.left) / resolution))
-        self.height = int(round((self.top - self.bottom) / resolution))
+        self.left, self.top = left, top
+        self.width = int(round((right - left) / resolution))
+        self.height = int(round((top - bottom) / resolution))
+        self.right = self.left + self.width * resolution
+        self.bottom = self.top - self.height * resolution
 
 
 class _Model:
@@ -222,35 +246,73 @@ class Chunk:
         self.elevation = _Raster(**spec["elevation"]) if spec.get("elevation") else None
         self.orthomosaic = _Raster(**spec["orthomosaic"]) if spec.get("orthomosaic") else None
 
-    def buildDem(self, source_data, interpolation, resolution=0, replace_asset=False):
+    def _footprint(self, region):
+        """The footprint a build covers: the region's box when one is given, else the chunk's own."""
+        if region is None:
+            return self.spec["footprint"]
+        return [region.min.x, region.min.y, region.max.x, region.max.y]
+
+    def buildDem(self, source_data, interpolation, resolution=0, replace_asset=False, region=None):
         _record("buildDem", self.label)
+        if self.spec.get("no_dem"):
+            self.elevation = None
+            self.spec.pop("elevation", None)
+            return
         res = resolution or self.spec["gsd"] * DEM_FACTOR
-        self.elevation = _Raster(self.spec["footprint"], res)
-        self.spec["elevation"] = {"footprint": self.spec["footprint"], "resolution": res}
+        footprint = self._footprint(region)
+        self.elevation = _Raster(footprint, res)
+        self.spec["elevation"] = {"footprint": footprint, "resolution": res}
 
     def buildOrthomosaic(self, surface_data, blending_mode, fill_holes, ghosting_filter, cull_faces,
-                         refine_seamlines, resolution=0, replace_asset=False):
+                         refine_seamlines, resolution=0, replace_asset=False, region=None):
         _record("buildOrthomosaic", self.label)
         res = resolution or self.spec["gsd"]
-        self.orthomosaic = _Raster(self.spec["footprint"], res)
-        self.spec["orthomosaic"] = {"footprint": self.spec["footprint"], "resolution": res}
+        footprint = self._footprint(region)
+        self.orthomosaic = _Raster(footprint, res)
+        self.spec["orthomosaic"] = {"footprint": footprint, "resolution": res}
 
-    def exportRaster(self, path, source_data, image_format, image_compression, region, resolution,
-                     split_in_blocks, save_world, save_alpha, white_background, nodata_value):
+    def _export_grid(self, source_data, region, resolution):
+        """(left, top, width, height, pixel size) an export writes: the asset's own grid unless told otherwise."""
+        asset = self.elevation if source_data == DataSource.ElevationData else self.orthomosaic
+        if asset is None:
+            raise RuntimeError(f"{self.label} has no {source_data} to export")
+        size = resolution or asset.resolution
+        if not resolution and os.environ.get("FAKE_MS_RESAMPLE") == self.label:
+            size = asset.resolution * RESAMPLE_FACTOR
+        if region is not None:
+            left, top = region.min.x, region.max.y
+            right, bottom = region.max.x, region.min.y
+        else:
+            left, top, right, bottom = asset.left, asset.top, asset.right, asset.bottom
+        width = max(1, int(round((right - left) / size)))
+        height = max(1, int(round((top - bottom) / size)))
+        return left, top, width, height, size
+
+    def exportRaster(self, path, source_data, image_format, image_compression, split_in_blocks, save_world,
+                     save_alpha, white_background, nodata_value, region=None, resolution=0):
         _record("exportRaster", self.label)
+        log = os.environ.get("FAKE_MS_EXPORTS")
+        if log:
+            with open(log, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"label": self.label, "source": source_data, "region": region is not None,
+                                         "resolution": resolution or None}) + "\n")
         if split_in_blocks or not image_compression.tiff_big:
             raise RuntimeError("the fake only writes one BigTIFF")
-        width = int(round((region.max.x - region.min.x) / resolution))
-        height = int(round((region.max.y - region.min.y) / resolution))
+        left, top, width, height, size = self._export_grid(source_data, region, resolution)
         if source_data == DataSource.ElevationData:
             write_tiff(path, width, height, samples=1, bits=32, sample_format=3)
         else:
             write_tiff(path, width, height, samples=4 if save_alpha else 3)
+            _pictures[path] = {"width": width, "height": height,
+                               "valid": tuple(self.spec.get("ortho_valid") or FULL_VALID)}
             if os.environ.get("FAKE_MS_SPLIT_ORTHO") == "1":
                 write_tiff(path[:-4] + "-1-1.tif", 10, 10)
+        rotation = ROTATION_TERM if os.environ.get("FAKE_MS_ROTATED_WORLD") == self.label else 0
+        world_size = size * (1 + WORLD_PIXEL_ERROR) if not resolution and \
+            os.environ.get("FAKE_MS_WORLD_PIXEL") == self.label else size
         with open(path[:-4] + ".tfw", "w", encoding="ascii") as handle:
-            handle.write("\n".join(str(v) for v in (resolution, 0, 0, -resolution, region.min.x + resolution / 2,
-                                                    region.max.y - resolution / 2)) + "\n")
+            handle.write("\n".join(repr(float(v)) for v in (world_size, rotation, rotation, -world_size,
+                                                            left + world_size / 2, top - world_size / 2)) + "\n")
 
     def exportModel(self, path, format, binary, texture_format, save_texture, save_uv, save_normals,
                     save_colors, save_cameras, save_markers):
@@ -334,24 +396,50 @@ class Document:
             self.path = target
 
 
-class _Image:
-    """Metashape.Image: open, convert, save."""
+def _samples(width, height, valid):
+    """Raw 16-bit RGBA samples in the machine's byte order: VALID_RGBA inside the valid fractions, zero outside."""
+    x0, y0, x1, y1 = valid
+    left, right = int(round(x0 * width)), int(round(x1 * width))
+    top, bottom = int(round(y0 * height)), int(round(y1 * height))
+    pixel = array.array("H", VALID_RGBA).tobytes()
+    empty = bytes(len(pixel))
+    valid_row = empty * left + pixel * (right - left) + empty * (width - right)
+    empty_row = empty * width
+    return empty_row * top + valid_row * (bottom - top) + empty_row * (height - bottom)
 
-    def __init__(self, path):
-        self.path = path
+
+class _Image:
+    """Metashape.Image: open an export (its raw samples), build one from bytes, save it."""
+
+    def __init__(self, width, height, channels, data_type, data):
+        self.width, self.height, self.channels, self.data_type = width, height, channels, data_type
+        self.cn = len(channels)
+        self._data = data
 
     @classmethod
     def open(cls, path):
-        if not os.path.exists(path):
+        if not os.path.exists(path) or path not in _pictures:
             raise RuntimeError(f"cannot open {path}")
-        return cls(path)
+        picture = _pictures[path]
+        data = _samples(picture["width"], picture["height"], picture["valid"])
+        return cls(picture["width"], picture["height"], "RGBA", "U16", data)
 
-    def convert(self, channels, data_type):
-        return self
+    @classmethod
+    def fromstring(cls, data, width, height, channels, datatype="U8"):
+        size = {"U8": 1, "U16": 2}[datatype]
+        if len(data) != width * height * len(channels) * size:
+            raise RuntimeError(f"{len(data)} bytes do not make a {width} by {height} {channels} {datatype} image")
+        return cls(width, height, channels, datatype, bytes(data))
+
+    def tostring(self):
+        return self._data
 
     def save(self, path):
+        """Write a stand-in JPEG: the JPEG mark, then the picture's description as JSON."""
+        body = {"width": self.width, "height": self.height, "channels": self.channels,
+                "data_type": self.data_type, "first_pixel": list(self._data[:self.cn])}
         with open(path, "wb") as handle:
-            handle.write(b"\xff\xd8\xff fake jpeg")
+            handle.write(b"\xff\xd8\xff" + json.dumps(body).encode("ascii"))
 
 
 Image = _Image

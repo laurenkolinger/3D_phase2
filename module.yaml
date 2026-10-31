@@ -2,9 +2,9 @@
 # MODULE INTERFACE DEFINITION: 3D_phase2 (VOYAGER 2)
 # ==============================================================================
 # Voyager 2 exports the delivered products of one edited transect: DEM, full
-# resolution orthomosaic (one BigTIFF per timepoint on the transect's shared
-# frame), textured OBJ, markers CSV for VIGIL, report, preview, the Voyager 2
-# psx and the VIGIL manifest. The driver launches it on a local copy it pulled
+# resolution orthomosaic (one BigTIFF per timepoint, each on its own extent at
+# its own resolution), textured OBJ, markers CSV for VIGIL, report, preview
+# cropped to the model, the Voyager 2 psx and the VIGIL manifest. The driver launches it on a local copy it pulled
 # back from the Shelf; tools/voyager2_test_run.py launches a test run on a copy
 # in the Voyager 2 stage. Spec:
 # /mnt/rip/vicarius_drive/docs/superpowers/specs/2026-09-26-chain-d-voyager2-and-space-guard-design.md

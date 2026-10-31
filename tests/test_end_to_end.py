@@ -59,10 +59,12 @@ def test_a_test_run_writes_every_product_and_touches_no_registry_cell(world):
     assert _registry_bytes(world) == before
 
 
-def test_the_manifest_is_schema_1_2_and_vigil_can_read_it(world):
+def test_the_manifest_is_schema_2_with_each_timepoint_on_its_own_extent(world):
     assert fake_project.run_cli(world) == 0
     manifest = json.loads((world.output / "vigil_manifest.json").read_text())
-    assert manifest["schema_version"] == "1.2.0" and manifest["run_kind"] == "test"
+    assert manifest["schema_version"] == "2.0.0" and manifest["run_kind"] == "test"
+    assert "grid" not in manifest and manifest["rasters"]["resolution_mode"] == "native"
+    assert manifest["rasters"]["coordinate_frame"] == "chunk world frame after manual edit placement"
     for entry in manifest["timepoints"]:
         assert (entry["run_kind"], entry["run_id"]) == ("test", manifest["run_id"])
         assert entry["params_version"] and "source_psx_mtime" in entry
@@ -76,11 +78,16 @@ def test_the_manifest_is_schema_1_2_and_vigil_can_read_it(world):
     for t in manifest["timepoints"]:
         for key in ("ortho", "dem", "model", "markers", "preview"):
             assert (world.output / t[key]).exists(), key
-    # both timepoints cover the shared frame: their world files start at the frame's left and top
-    frame = manifest["grid"]
-    for t in manifest["timepoints"]:
-        a, _d, _b, e, c, f = [float(v) for v in (world.output / t["ortho_world"]).read_text().split()]
-        assert abs((c - a / 2) - frame["left"]) <= a and abs((f - e / 2) - frame["top"]) <= abs(e)
+    # every timepoint sits where its own world file puts it, with no frame or padding of its own
+    for entry in manifest["timepoints"]:
+        assert "frame" not in entry
+        a, _d, _b, e, c, f = [float(v) for v in (world.output / entry["ortho_world"]).read_text().split()]
+        extent = entry["ortho_extent"]
+        assert (extent["left"], extent["top"]) == (c - a / 2, f - e / 2)
+        assert extent["right"] == extent["left"] + entry["ortho_width_px"] * a
+        assert extent["bottom"] == extent["top"] + entry["ortho_height_px"] * e
+        assert entry["ortho_pixel_size"] == a == entry["meters_per_pixel"]
+        assert set(entry["dem_extent"]) == {"left", "top", "right", "bottom"} and entry["dem_pixel_size"] > 0
 
 
 def test_markers_csv_carries_pixels_from_the_world_file(world):
@@ -158,14 +165,14 @@ def test_a_block_split_orthomosaic_is_refused(world, monkeypatch):
         (world.output / "vigil_manifest.json").read_text())["timepoints"]
 
 
-def test_a_fixed_resolution_gives_every_timepoint_one_grid(world):
+def test_a_fixed_resolution_gives_every_timepoint_that_pixel_size_on_its_own_extent(world):
     world.params_file.write_text(fake_project.PARAMS_YAML + "  orthomosaic:\n    resolution_mm: 4\n")
     assert fake_project.run_cli(world) == 0
-    sizes = {tiff_check.bigtiff_summary(world.output / "ortho" / r / f"{r}_ortho.tif")["width"]
-             for r in fake_project.IDS}
-    assert len(sizes) == 1
     manifest = json.loads((world.output / "vigil_manifest.json").read_text())
-    assert manifest["grid"]["resolution_mode"] == "fixed" and manifest["grid"]["resolution_m"] == 0.004
+    assert manifest["rasters"]["resolution_mode"] == "fixed" and manifest["rasters"]["fixed_resolution_m"] == 0.004
+    entries = manifest["timepoints"]
+    assert {e["ortho_pixel_size"] for e in entries} == {0.004}
+    assert len({(e["ortho_extent"]["left"], e["ortho_width_px"]) for e in entries}) == len(entries)
 
 
 def test_the_pause_sentinel_stops_at_a_chunk_boundary(world):

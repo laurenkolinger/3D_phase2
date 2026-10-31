@@ -84,7 +84,7 @@ GPU_PROCEED = ("granted", "unregistered")
 # beside a manual edit window at least the ladder's beside_editor_min_available_gb.
 CPU_RUN_LABEL = "VOYAGER 2 on the CPU"
 CPU_RUN_BESIDE_EDITOR_LABEL = "VOYAGER 2 on the CPU beside a manual edit window"
-STEP_OF_STAGE = {"scanning": 1, "grid": 1, "tallying": 3}
+STEP_OF_STAGE = {"scanning": 1, "tallying": 3}
 RESUMED_NOTE = "resumed after interrupted run"
 INACTIVE_STAGES = ("", "done", "failed")
 RUN_ID_MAX = 200
@@ -95,6 +95,10 @@ SHELF_STRING = re.compile(r"^[^\s/:]+:/\S+\Z")
 STALE_LOCK_NOTE = "removed a lock left by an ended Metashape session"
 TEST_RUN_KIND, DRIVER_RUN_KIND = "test", "driver"   # manifest_out.RUN_KINDS
 MANIFEST_NAME = "vigil_manifest.json"
+# The manifest header's description of where every raster sits: the chunk
+# world frame the manual edit placed every chunk in, seen from above.
+COORDINATE_FRAME = "chunk world frame after manual edit placement"
+PROJECTION = "top view, XY plane"
 
 
 def ast_time(text):
@@ -458,7 +462,7 @@ class Run:
         self.stop_reason = ""
         self.stop_note = ""
         self.notes = {}
-        self.grid_event = {}
+        self.scan_event = {}
         self.psx_event = {}
         self.refused_reason = ""
         self.tallied = False
@@ -660,10 +664,10 @@ class Run:
             self.notes.setdefault(event.get("id"), []).append(event["text"])
             if not self.test and event.get("id"):
                 registry_client.append_note(event["id"], event["text"])
-        elif kind == "grid":
-            self.grid_event = event
+        elif kind == "scanned":
+            self.scan_event = event
             run_state.update_project_json(str(self.run_dir), steps={1: "done"})
-            self.say(f"Step 1 complete: shared frame {event['frame_width_m']} by {event['frame_height_m']} m")
+            self.say(f"Step 1 complete: scanned {len(event.get('scanned') or [])} of {len(self.ids)} timepoints")
         elif kind == "psx_saved":
             self.psx_event = event
         elif kind == "refused":
@@ -746,14 +750,17 @@ class Run:
         return manifest_out.run_kind_refusal(str(self.output / MANIFEST_NAME), self.run_kind())
 
     def write_manifest(self, results: dict, reference: str, spread: dict) -> Path:
-        """vigil_manifest.json: this run's complete timepoints merged into what the folder already holds."""
+        """vigil_manifest.json: this run's complete timepoints merged into what the folder already holds.
+
+        Every timepoint carries its own extent and pixel size (schema 2.0.0);
+        the header says which frame their coordinates are in and how the
+        pixel size was chosen.
+        """
         naming = registry_client.naming()
         by_id = {r["readable_id"]: r for r in self.rows}
-        left, bottom, right, top = self.grid_event.get("frame") or [None] * 4
-        frame = {"left": left, "bottom": bottom, "right": right, "top": top}
         run = self.manifest_run()
         entries = [tally.manifest_entry(results[i], str(self.output), tally.survey_date(by_id[i], naming),
-                                        reference, spread[i], self.limits(), frame, run)
+                                        reference, spread[i], self.limits(), run)
                    for i in self.ids if i in self.completed]
         site, transect = locations.site_transect(self.processing)
         fixed_mm = self.params["orthomosaic"]["resolution_mm"]
@@ -763,11 +770,9 @@ class Run:
                   "processing_folder": self.args.test_source or self.args.shelf_source or str(self.processing),
                   "source_folder": str(self.processing),
                   "psx": os.path.relpath(self.psx_event["path"], self.output) if self.psx_event.get("path") else None,
-                  "grid": {"resolution_mode": "fixed" if fixed_mm else "native",
-                           "resolution_m": fixed_mm / MM_PER_M if fixed_mm else None,
-                           "left": left, "bottom": bottom, "right": right, "top": top,
-                           "frame": "chunk world frame after manual edit placement",
-                           "projection": "top view, XY plane"}}
+                  "rasters": {"resolution_mode": "fixed" if fixed_mm else "native",
+                              "fixed_resolution_m": fixed_mm / MM_PER_M if fixed_mm else None,
+                              "coordinate_frame": COORDINATE_FRAME, "projection": PROJECTION}}
         path = self.output / MANIFEST_NAME
         merged = manifest_out.merge_manifest(manifest_out.read_manifest(str(path)), entries, header, naming.sort_key)
         manifest_out.write_manifest(str(path), merged)
@@ -787,10 +792,10 @@ class Run:
                 self.failures[rid] = self.stop_reason or f"Metashape ended with exit code {code} before {rid} finished"
 
     def chunk_labels(self) -> list:
-        """Every readable-id chunk label of the psx (from the grid event) plus this run's ids, for the spread."""
+        """Every readable-id chunk label of the psx (from the scanned event) plus this run's ids, for the spread."""
         sort_key = registry_client.naming().sort_key
         labels = list(self.ids)
-        for label in self.grid_event.get("labels") or []:
+        for label in self.scan_event.get("labels") or []:
             try:
                 sort_key(label)
             except (ValueError, KeyError, TypeError):
@@ -823,7 +828,7 @@ class Run:
         by_id = {r["readable_id"]: r for r in self.rows}
         self.output_gb = None if self.test else registry_client.tally_size_gb(str(self.output))
         for rid, result in results.items():
-            facts, links, units = tally.row_facts(result, reference, spread[rid], self.grid_event, run)
+            facts, links, units = tally.row_facts(result, reference, spread[rid], run)
             facts["edit_after_step1"] = self._edit_after_step1(by_id[rid], run["facts"]["psx_saved_at"])
             registry_client.facts(rid, facts, links=links, units=units)
             if not self.test and rid in self.completed:

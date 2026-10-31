@@ -36,15 +36,17 @@ TURN_FOLDER = ("batch_v2_20260927-010000", "turn001")
 SHELF_SOURCE = "146.226.147.140:/volume6/Archive8_12TB/driver_deposits/TCRMP_TEST/MRS_T1_3D"
 STEP1_FINISHED = "2026-09-08 15:03:05"
 
+# Two surveys with different extents and pixel sizes; neither footprint sits on a
+# multiple of its pixel size, so a grid that were snapped or shared would show.
 CHUNKS = [
     {"label": "MRS_T1_2023ann", "faces": 1000, "textures": 2, "gsd": 0.002, "scale": 1.0,
-     "footprint": [0.0, 0.0, 1.0, 0.5], "area": 0.5,
+     "footprint": [0.0013, 0.0021, 1.0007, 0.5009], "area": 0.5,
      "markers": [{"label": "point 1", "position": [0.1, 0.1, 0.0]}, {"label": "point 2", "position": [0.4, 0.1, 0.0]},
                  {"label": "megtooth", "position": [0.5, 0.25, 0.0]}, {"label": "sponge", "position": [0.9, 0.4, 0.0]},
                  {"label": "lost", "position": None}],
      "scalebars": [{"p0": "point 1", "p1": "point 2", "distance": 0.3}]},
     {"label": "MRS_T1_2024_pbl", "faces": 2000, "textures": 1, "gsd": 0.001, "scale": 1.0,
-     "footprint": [-0.2, 0.1, 1.2, 0.6], "area": 0.7,
+     "footprint": [-0.2037, 0.1011, 1.1953, 0.6029], "area": 0.7,
      "markers": [{"label": "target 1000", "position": [0.0, 0.2, 0.0]},
                  {"label": "target 1010", "position": [0.75, 0.2, 0.0]},
                  {"label": "target 1020", "position": [0.0, 0.5, 0.0]},

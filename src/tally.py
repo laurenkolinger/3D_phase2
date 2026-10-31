@@ -19,7 +19,7 @@ import shutil
 
 import yaml
 
-import grid
+import measures
 from fileio import atomic_write_text, sha256_of
 
 RESULTS_SUBDIR = os.path.join("logs", "step2_results")
@@ -68,7 +68,7 @@ def spreads(results: dict, all_ids, sort_key) -> tuple:
               if r.get("steps", {}).get("markers")}
     if reference not in points:
         return reference, {i: (None, 0) for i in results}
-    measured = grid.alignment_spread_mm(points, reference)
+    measured = measures.alignment_spread_mm(points, reference)
     return reference, {i: measured.get(i, (None, 0)) for i in results}
 
 
@@ -125,20 +125,28 @@ def ortho_sha256(path: str, output_folder: str) -> str:
 MANIFEST_RUN_KEYS = ("run_id", "run_kind", "params_version", "source_psx_mtime")
 
 
-def manifest_entry(result: dict, output_folder: str, date, reference: str, spread: tuple, limits: dict,
-                   frame=None, run=None) -> dict:
-    """One timepoint of vigil_manifest.json (schema 1.2.0); streams the orthomosaic through SHA-256.
+def _extent(step: dict):
+    """The {left, top, right, bottom} a raster step recorded from its world file, or None."""
+    extent = step.get("extent")
+    return dict(extent) if isinstance(extent, dict) else None
 
-    `frame` is the shared frame {left, bottom, right, top} this timepoint was
-    exported on; it is kept in the entry because a later run over other
-    timepoints may replace the header's grid with a different frame. `run`
-    names the run that built the timepoint (MANIFEST_RUN_KEYS: run_id,
-    run_kind, params_version, and source_psx_mtime, the edited psx's save
-    time as ISO 8601 with the AST offset); a key it lacks is written null.
+
+def manifest_entry(result: dict, output_folder: str, date, reference: str, spread: tuple, limits: dict,
+                   run=None) -> dict:
+    """One timepoint of vigil_manifest.json (schema 2.0.0); streams the orthomosaic through SHA-256.
+
+    Each timepoint carries its own extent and pixel size, read from the
+    world files of its own orthomosaic and DEM (ortho_extent and
+    ortho_pixel_size, dem_extent and dem_pixel_size, in the chunk world
+    frame, metres when the timepoint is scaled; meters_per_pixel and
+    dem_meters_per_pixel are null when it is not). `run` names the run that
+    built the timepoint (MANIFEST_RUN_KEYS: run_id, run_kind,
+    params_version, and source_psx_mtime, the edited psx's save time as ISO
+    8601 with the AST offset); a key it lacks is written null.
     """
     run = run or {}
     scan, ortho, dem = result.get("scan", {}), _step(result, "ortho"), _step(result, "dem_export")
-    scaled = scan.get("scan_scale_class") != grid.SCALE_NO_BARS
+    scaled = scan.get("scan_scale_class") != measures.SCALE_NO_BARS
     readable_id = result["id"]
     return {
         "label": readable_id, "date": date,
@@ -146,8 +154,12 @@ def manifest_entry(result: dict, output_folder: str, date, reference: str, sprea
         "ortho_bytes": os.path.getsize(ortho["path"]), "ortho_sha256": ortho_sha256(ortho["path"], output_folder),
         "ortho_width_px": ortho.get("width_px"), "ortho_height_px": ortho.get("height_px"),
         "ortho_bigtiff": bool(ortho.get("bigtiff")),
+        "ortho_extent": _extent(ortho), "ortho_pixel_size": ortho.get("resolution_m"),
         "meters_per_pixel": ortho.get("resolution_m") if scaled else None,
-        "dem": _rel(dem.get("path"), output_folder), "dem_meters_per_pixel": dem.get("resolution_m"),
+        "dem": _rel(dem.get("path"), output_folder),
+        "dem_width_px": dem.get("width_px"), "dem_height_px": dem.get("height_px"),
+        "dem_extent": _extent(dem), "dem_pixel_size": dem.get("resolution_m"),
+        "dem_meters_per_pixel": dem.get("resolution_m") if scaled else None,
         "model": _rel(_step(result, "model_export").get("path"), output_folder),
         "markers": _rel(_step(result, "markers").get("path"), output_folder),
         "preview": _rel(_step(result, "preview").get("path"), output_folder),
@@ -159,7 +171,6 @@ def manifest_entry(result: dict, output_folder: str, date, reference: str, sprea
         "align_spread_mm": spread[0], "align_markers_matched": spread[1] if spread[0] is not None else None,
         "limits": {"scale_mm": limits["scale_mm"], "scale_pct": limits["scale_pct"],
                    "spread_mm": limits["spread_mm"], "settings_saved_at": limits.get("settings_saved_at")},
-        "frame": frame,
         **{key: run.get(key) for key in MANIFEST_RUN_KEYS},
     }
 
@@ -169,13 +180,18 @@ def _folder_gb(step: dict) -> float:
     return round(sum((step.get("files") or {}).values()) / GB, 2)
 
 
-def row_facts(result: dict, reference: str, spread: tuple, grid_event: dict, run: dict) -> tuple:
+def _extent_fact(step: dict):
+    """A raster step's extent as the JSON text of a fact, or None."""
+    extent = _extent(step)
+    return json.dumps(extent, sort_keys=True) if extent else None
+
+
+def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
     """(facts, links, units) of the `voyager2` section for one timepoint.
 
     Parameters:
         result: the chunk's result record.
         reference, spread: from spreads().
-        grid_event: the frame facts step2_export announced.
         run: run-level facts (run_kind, test_source, compute, resolution_mode, psx path and size).
     """
     scan, ortho, dem, model = (result.get("scan", {}), _step(result, "ortho"), _step(result, "dem_export"),
@@ -188,11 +204,12 @@ def row_facts(result: dict, reference: str, spread: tuple, grid_event: dict, run
     facts.update(run["facts"])
     facts.update({
         "align_reference": reference, "align_spread_mm": spread[0], "align_markers_matched": spread[1],
-        "frame_width_m": grid_event.get("frame_width_m"), "frame_height_m": grid_event.get("frame_height_m"),
         "dem_source": dem.get("source"),
         "dem_resolution_mm": round(dem["resolution_m"] * MM_PER_M, 4) if dem else None,
         "ortho_resolution_mm": round(ortho["resolution_m"] * MM_PER_M, 4) if ortho else None,
         "ortho_width_px": ortho.get("width_px"), "ortho_height_px": ortho.get("height_px"),
+        "ortho_extent": _extent_fact(ortho), "dem_extent": _extent_fact(dem),
+        "dem_width_px": dem.get("width_px"), "dem_height_px": dem.get("height_px"),
         "dem_gb": _folder_gb(dem), "ortho_gb": _folder_gb(ortho), "models_gb": _folder_gb(model),
         "dem_export_seconds": dem.get("seconds"), "ortho_seconds": (ortho.get("build_seconds") or 0) +
         (ortho.get("seconds") or 0) if ortho else None, "model_export_seconds": model.get("seconds"),
@@ -206,7 +223,8 @@ def row_facts(result: dict, reference: str, spread: tuple, grid_event: dict, run
     if run["facts"].get("psx"):
         links["psx"] = run["facts"]["psx"]
     units = {k: "count" for k in ("scale_bars", "mesh_triangles", "scan_texture_pages", "align_markers_matched",
-                                  "ortho_width_px", "ortho_height_px", "markers_exported", "markers_in_ortho")}
+                                  "ortho_width_px", "ortho_height_px", "dem_width_px", "dem_height_px",
+                                  "markers_exported", "markers_in_ortho")}
     units.update({k: "GB" for k in ("dem_gb", "ortho_gb", "models_gb", "psx_gb")})
     units.update({k: "s" for k in ("dem_export_seconds", "ortho_seconds", "model_export_seconds",
                                    "psx_save_seconds")})

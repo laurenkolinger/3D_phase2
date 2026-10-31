@@ -1,0 +1,47 @@
+name: 3D_phase2_previews
+schema_version: "2.0.0"
+last_updated: "2026-10-31"
+title: Orthomosaic previews (Voyager 2)
+description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Metashape by src/run_phase2.py)
+  into the transect''s output folder {SITE}_{T#}_3doutput, which sits beside the processing folder {SITE}_{T#}_3D
+  on the Voyager 2 stage and, after the driver''s deposit, on the Shelf.
+
+
+  Path: previews/{readable_id}_preview.jpg with {readable_id}_preview.jgw. A coarse export of the orthomosaic
+  on its own extent at max(native resolution, its longest side / preview.max_side_px) (2048 px by default),
+  cut to the bounding box of the pixels its alpha marks valid (the model''s extent, so no empty frame
+  surrounds the survey) and converted to 8-bit RGB by keeping each 16-bit sample''s high byte (0 stays 0,
+  65535 becomes 255, an 8-bit value scaled by 257 comes back exactly), so any viewer opens it. The world
+  file is the cut''s own: the export''s, with the top-left pixel moved by the cut.'
+module: 3D_phase2
+dataType: image
+format: jpg
+status: draft
+license: TBD
+keywords:
+- preview
+- orthomosaic
+- jpeg
+sources: []
+spatialCoverage: null
+temporalCoverage:
+  start: null
+  end: null
+taxonomicCoverage: []
+contact:
+  name: Lauren K Olinger
+  email: lauren.olinger@uvi.edu
+  orcid: null
+schema:
+  fields:
+  - name: longest_side_px
+    type: integer
+    description: At most preview.max_side_px (2048 by default); smaller where the cut removed empty rows or columns.
+    constraints: {}
+    unit: pixel
+  - name: world_file
+    type: string
+    description: '{readable_id}_preview.jgw, same convention as the orthomosaic''s .tfw.
+      Shared definition world-file in the field library (_METADATA/library/definitions/custom/world-file.yaml).'
+    constraints: {}
+    unit: null

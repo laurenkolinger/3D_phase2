@@ -1,15 +1,16 @@
 """
 Module: step2_export.py
 Purpose: The Metashape half of Voyager 2. Opens a transect's edited psx
-    writable, re-measures every chunk, rebuilds each chunk's DEM from its
-    edited mesh, computes the transect's shared frame, and per chunk exports
-    the DEM, the full resolution orthomosaic (one BigTIFF, never blocks), the
-    textured OBJ, the markers CSV, the Metashape report and a preview; then
-    saves the Voyager 2 psx (the edited model and markers; the orthomosaic
-    and DEM assets only when psx.keep_ortho_and_dem is true) into the output
-    folder. It never writes the registry: every number goes into a per-chunk
-    result file and an event line that run_phase2.py (the parent) turns into
-    registry writes.
+    writable, re-measures every chunk, and per chunk rebuilds the DEM from
+    the edited mesh and exports, each on that survey's own native grid and
+    extent with no region or resolution imposed, the DEM, the full
+    resolution orthomosaic (one BigTIFF, never blocks), the textured OBJ,
+    the markers CSV, the Metashape report and a preview cropped to the
+    model; then saves the Voyager 2 psx (the edited model and markers; the
+    orthomosaic and DEM assets only when psx.keep_ortho_and_dem is true)
+    into the output folder. It never writes the registry: every number goes
+    into a per-chunk result file and an event line that run_phase2.py (the
+    parent) turns into registry writes.
 Inputs: one argument, the plan JSON run_phase2.py writes (see load_plan):
     metashape -r step2_export.py -platform offscreen <plan.json>
 Outputs: the output folder's dems/, ortho/, models/, markers/, reports/,
@@ -37,8 +38,10 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import events  # noqa: E402
-import grid  # noqa: E402
 import markers_out  # noqa: E402
+import measures  # noqa: E402
+import preview  # noqa: E402
+import raster_extent  # noqa: E402
 import space_check  # noqa: E402
 import tiff_check  # noqa: E402
 from fileio import atomic_write_text  # noqa: E402
@@ -51,6 +54,9 @@ PLAN_KEYS = ("psx", "processing_folder", "output_folder", "ids", "params", "limi
              "run_folder", "run_kind", "scale_utils_dir", "force", "pause_sentinel", "gpu_mask", "psx_out")
 RUN_STATE = "_run_state.json"
 RESULTS_SUBDIR = os.path.join("logs", "step2_results")
+# Stamped into the resume record: products recorded under another layout (the
+# shared frame every survey was once padded to) are never reused.
+RESULTS_LAYOUT = "own_extent"
 MM_PER_M = 1000.0
 PERCENT = 100.0
 GB = 1_000_000_000
@@ -66,6 +72,9 @@ PSX_SAMPLE_CAMERAS = 5
 DEM_NODATA = -32767.0
 REPORT_FONT_SIZE = 12
 PREVIEW_TMP_STEM = ".preview_tmp"
+PREVIEW_CHANNELS = "RGB"
+PREVIEW_DATA_TYPE = "U8"
+WORLD_SUFFIX = ".tfw"
 # A psx bundle keeps each chunk's assets at <bundle>/<chunk>/<frame>/<asset>/
 # (MRS_T1: 0/0/orthomosaic/, 0/0/elevation/, 0/0/model/). These two asset
 # folders held 932.6 GB of the 939 GB psx the MRS_T1 test run saved.
@@ -238,8 +247,8 @@ class Exporter:
         self.floor = int(self.params["min_free_disk_gb"] * GB)
         self.doc = None
         self.state = {}
-        self.frame = None
         self.failures = {}
+        self.finished = []
 
     # -- files ------------------------------------------------------------------
 
@@ -299,24 +308,31 @@ class Exporter:
         Returns "fresh" (nothing reused), "ours" (the working copy is the one
         this module saved: built DEMs, orthomosaics and verified products are
         reused) or "same_edit" (a fresh copy of the same edit: verified
-        products are reused, assets are rebuilt). The record kept names this
-        run's id and run folder from then on, and says unfinished until the
-        run ends with every chunk complete.
+        products are reused, assets are rebuilt). A record of another
+        layout (products padded to the shared frame of an earlier Voyager 2)
+        is never reused. The record kept names this run's id and run folder
+        from then on, and says unfinished until the run ends with every
+        chunk complete.
         """
         mtime = os.path.getmtime(self.plan["psx"])
         old = self.earlier_state()
-        this_run = {"run_id": self.plan["run_id"], "run_folder": self.plan["run_folder"], "finished": False}
+        this_run = {"run_id": self.plan["run_id"], "run_folder": self.plan["run_folder"], "finished": False,
+                    "layout": RESULTS_LAYOUT}
+        if old and old.get("layout") != RESULTS_LAYOUT:
+            events.emit("note", id=None, text="the earlier Voyager 2 run in this folder exported every survey over "
+                                              "one shared frame; every product is rebuilt on its own extent")
+            old = {}
         if old and old.get("saved_psx_mtime") == mtime:
             self.state = dict(old, **this_run)
             return "ours"
         if old and old.get("source_psx_mtime") == mtime:
-            self.state = dict(old, frame=None, footprints={}, ortho_built={}, **this_run)
+            self.state = dict(old, dem_built={}, ortho_built={}, **this_run)
             return "same_edit"
         if old:
             events.emit("note", id=None, text="the psx changed since the earlier Voyager 2 run; "
                                               "every product is rebuilt")
-        self.state = {"source_psx_mtime": mtime, "saved_psx_mtime": None, "frame": None,
-                      "footprints": {}, "ortho_built": {}, **this_run}
+        self.state = {"source_psx_mtime": mtime, "saved_psx_mtime": None, "dem_built": {}, "ortho_built": {},
+                      **this_run}
         return "fresh"
 
     def gpu_mask(self, run=None) -> int:
@@ -407,7 +423,7 @@ class Exporter:
         limits = self.plan["limits"]
         if bars == 0:
             return {"scale_bars": 0, "scale_error_mm": None, "scale_error_pct": None,
-                    "scale_error_ppm": None, "scan_scale_class": grid.SCALE_NO_BARS}
+                    "scale_error_ppm": None, "scan_scale_class": measures.SCALE_NO_BARS}
         error_m = scale_utils.mean_scale_bar_error(chunk)
         lengths = [float(b.reference.distance) for b in chunk.scalebars
                    if b.reference is not None and b.reference.distance]
@@ -415,10 +431,10 @@ class Exporter:
         error_mm = round(error_m * MM_PER_M, 3)
         error_pct = round(error_m / mean_length * PERCENT, 3) if mean_length else None
         if error_pct is None:  # no declared bar length: judge on millimetres alone
-            klass = grid.SCALE_OVER if bars > 1 and error_mm > limits["scale_mm"] else grid.scale_class(
+            klass = measures.SCALE_OVER if bars > 1 and error_mm > limits["scale_mm"] else measures.scale_class(
                 bars, error_mm, 0.0, limits["scale_mm"], limits["scale_pct"])
         else:
-            klass = grid.scale_class(bars, error_mm, error_pct, limits["scale_mm"], limits["scale_pct"])
+            klass = measures.scale_class(bars, error_mm, error_pct, limits["scale_mm"], limits["scale_pct"])
         return {"scale_bars": bars, "scale_error_mm": error_mm, "scale_error_pct": error_pct,
                 "scale_error_ppm": scale_utils.ppm(error_m, mean_length), "scan_scale_class": klass}
 
@@ -469,44 +485,6 @@ class Exporter:
         facts["first_missing_photo"] = first
         return facts
 
-    # -- the shared frame ---------------------------------------------------------
-
-    def build_dem(self, readable_id: str, chunk) -> list:
-        """Rebuild (or, for the step 1 fallback, reuse) the chunk's DEM; return its footprint."""
-        dem_params = self.params["dem"]
-        if dem_params["source"] == "model":
-            resolution = dem_params["resolution_mm"] / MM_PER_M
-            chunk.buildDem(source_data=self.ms.DataSource.ModelData,
-                           interpolation=self.ms.Interpolation.EnabledInterpolation,
-                           resolution=resolution, replace_asset=True)
-        elevation = chunk.elevation
-        if elevation is None:
-            raise ChunkFailed(f"no DEM on {readable_id} after the {dem_params['source']} step")
-        return [elevation.left, elevation.bottom, elevation.right, elevation.top]
-
-    def compute_frame(self, chunks: dict, mode: str) -> None:
-        """Build every DEM (unless the working copy already holds this run's) and the shared frame."""
-        footprints = self.state.get("footprints") or {}
-        reuse = mode == "ours" and self.state.get("frame") and all(i in footprints for i in chunks)
-        if not reuse:
-            footprints = {}
-            for readable_id, chunk in chunks.items():
-                events.emit("stage", id=readable_id, stage="grid")
-                try:
-                    footprints[readable_id] = self.build_dem(readable_id, chunk)
-                except (ChunkFailed, RuntimeError) as exc:
-                    self.fail(readable_id, f"DEM build failed: {exc}")
-            if not footprints:
-                raise Refused("no chunk produced a DEM, so there is no frame to export on")
-            self.state["footprints"] = footprints
-            frame = grid.frame_union(list(footprints.values()))
-            self.state["frame"] = [frame.left, frame.bottom, frame.right, frame.top]
-            self.save_working_copy()
-        self.frame = grid.Frame(*self.state["frame"])
-        events.emit("grid", frame=self.state["frame"], footprints=footprints,
-                    frame_width_m=round(self.frame.width_m, 4), frame_height_m=round(self.frame.height_m, 4),
-                    labels=[c.label for c in self.doc.chunks])
-
     # -- per-chunk products -------------------------------------------------------
 
     def fail(self, readable_id: str, reason: str) -> None:
@@ -523,40 +501,94 @@ class Exporter:
         compression.tiff_compression = self.ms.ImageCompression.TiffCompressionLZW
         return compression
 
-    def region(self, g):
-        """A Metashape BBox for a grid's edges in the orthomosaic plane."""
-        box = self.ms.BBox()
-        box.min = self.ms.Vector([g.left, g.bottom])
-        box.max = self.ms.Vector([g.right, g.top])
-        return box
+    def export_raster(self, chunk, path: str, source, save_alpha: bool, resolution=None) -> None:
+        """exportRaster to one file on the source asset's own extent, never split in blocks.
 
-    def export_raster(self, chunk, path: str, source, g, save_alpha: bool) -> None:
-        """exportRaster to one file on grid `g`, never split in blocks."""
+        No region is ever passed, so Metashape writes the asset's own grid;
+        with no resolution either it writes the asset's own pixels as built
+        (the DEM and the orthomosaic). Only the preview passes a coarser
+        resolution.
+        """
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        chunk.exportRaster(path=path, source_data=source, image_format=self.ms.ImageFormat.ImageFormatTIFF,
-                           image_compression=self.compression(), region=self.region(g),
-                           resolution=g.resolution_m, split_in_blocks=False, save_world=True,
-                           save_alpha=save_alpha, white_background=False, nodata_value=DEM_NODATA)
+        options = {"source_data": source, "image_format": self.ms.ImageFormat.ImageFormatTIFF,
+                   "image_compression": self.compression(), "split_in_blocks": False, "save_world": True,
+                   "save_alpha": save_alpha, "white_background": False, "nodata_value": DEM_NODATA}
+        if resolution is not None:
+            options["resolution"] = resolution
+        chunk.exportRaster(path=path, **options)
+
+    def exported(self, path: str, kind: str, asset, what: str) -> dict:
+        """Check one exported raster against the asset it came from and read where it sits.
+
+        The TIFF must be the one-file BigTIFF of `kind` at the asset's size
+        (tiff_check), and its world file a north-up grid of square pixels at
+        exactly the asset's resolution (raster_extent). The extent recorded
+        is the world file's: the grid Metashape built for this survey.
+
+        Returns:
+            {path, tfw, resolution_m, width_px, height_px, extent {left, top,
+            right, bottom}, bigtiff, bits_per_sample, files {tif and tfw: bytes}}.
+
+        Raises:
+            tiff_check.TiffCheckError, markers_out.MarkersError,
+            raster_extent.ExtentError: naming the rule the export broke.
+        """
+        summary = tiff_check.check_product(path, kind, int(asset.width), int(asset.height))
+        tfw = os.path.splitext(path)[0] + WORLD_SUFFIX
+        extent = raster_extent.extent_from_world(markers_out.read_tfw(tfw), summary["width"], summary["height"])
+        raster_extent.check_built_resolution(extent.pixel_size, asset.resolution, what)
+        return {"path": path, "tfw": tfw, "resolution_m": extent.pixel_size, "width_px": extent.width_px,
+                "height_px": extent.height_px, "extent": extent.as_dict(), "bigtiff": summary["bigtiff"],
+                "bits_per_sample": summary["bits_per_sample"],
+                "files": {path: summary["size_bytes"], tfw: os.path.getsize(tfw)}}
 
     def product_ok(self, step: dict) -> bool:
         """True when a recorded product's files still exist with their recorded sizes."""
         files = step.get("files") or {}
         return bool(files) and all(os.path.exists(p) and os.path.getsize(p) == size for p, size in files.items())
 
-    def step_dem(self, readable_id: str, chunk) -> dict:
-        """Export the DEM over the shared frame at its own resolution; check the BigTIFF."""
-        dem_mm = self.params["dem"]["resolution_mm"]
-        resolution = dem_mm / MM_PER_M if dem_mm else chunk.elevation.resolution
-        g = grid.grid_on_frame(self.frame, resolution)
-        path = os.path.join(self.out, "dems", readable_id, readable_id + "_dem.tif")
-        space_check.require_free(self.out, g.pixels * DEM_BYTES_PER_PIXEL, self.floor, f"the DEM of {readable_id}")
+    def build_dem(self, readable_id: str, chunk, mode: str) -> dict:
+        """Rebuild the chunk's DEM from its edited mesh (or take Voyager 1's), then checkpoint the working copy.
+
+        The working copy's own DEM is reused when it is the one this run
+        last saved ("ours"); a fresh copy of the same edit rebuilds it, so a
+        DEM the orthomosaic is draped on is always this run's.
+
+        Raises:
+            ChunkFailed: when the chunk holds no DEM after the step.
+        """
+        built = self.state["dem_built"].get(readable_id)
+        if mode == "ours" and built and chunk.elevation is not None:
+            return built
+        dem_params = self.params["dem"]
         started = now_s()
-        self.export_raster(chunk, path, self.ms.DataSource.ElevationData, g, save_alpha=False)
-        summary = tiff_check.check_product(path, tiff_check.KIND_DEM, g.width_px, g.height_px)
-        return {"path": path, "tfw": path[:-4] + ".tfw", "resolution_m": g.resolution_m,
-                "width_px": g.width_px, "height_px": g.height_px, "left": g.left, "top": g.top,
-                "seconds": round(now_s() - started, 1), "files": {path: summary["size_bytes"]},
-                "source": self.params["dem"]["source"]}
+        if dem_params["source"] == "model":
+            events.emit("stage", id=readable_id, stage="dem_build")
+            chunk.buildDem(source_data=self.ms.DataSource.ModelData,
+                           interpolation=self.ms.Interpolation.EnabledInterpolation,
+                           resolution=dem_params["resolution_mm"] / MM_PER_M, replace_asset=True)
+        if chunk.elevation is None:
+            raise ChunkFailed(f"no DEM on {readable_id} after the {dem_params['source']} step")
+        built = {"resolution_m": chunk.elevation.resolution, "build_seconds": round(now_s() - started, 1),
+                 "source": dem_params["source"]}
+        self.state["dem_built"][readable_id] = built
+        self.save_working_copy()
+        return built
+
+    def step_dem(self, readable_id: str, chunk) -> dict:
+        """Export the DEM on its own grid, exactly as built; check the BigTIFF and read where it sits."""
+        elevation = chunk.elevation
+        if elevation is None:
+            raise ChunkFailed(f"no DEM on {readable_id} to export")
+        what = f"the DEM of {readable_id}"
+        pixels = raster_extent.check_raster_pixels(int(elevation.width), int(elevation.height), what)
+        path = os.path.join(self.out, "dems", readable_id, readable_id + "_dem.tif")
+        space_check.require_free(self.out, pixels * DEM_BYTES_PER_PIXEL, self.floor, what)
+        started = now_s()
+        self.export_raster(chunk, path, self.ms.DataSource.ElevationData, save_alpha=False)
+        record = self.exported(path, tiff_check.KIND_DEM, elevation, what)
+        record.update(seconds=round(now_s() - started, 1), source=self.params["dem"]["source"])
+        return record
 
     def build_ortho(self, readable_id: str, chunk, mode: str) -> dict:
         """Build the orthomosaic (native unless a fixed resolution is set), then checkpoint the working copy."""
@@ -580,20 +612,19 @@ class Exporter:
         return built
 
     def step_ortho(self, readable_id: str, chunk, mode: str) -> dict:
-        """Build and export the orthomosaic as one BigTIFF over the shared frame at its own resolution."""
+        """Build the orthomosaic and export it as one BigTIFF on its own grid, exactly as built."""
         built = self.build_ortho(readable_id, chunk, mode)
-        g = grid.grid_on_frame(self.frame, built["resolution_m"])
+        orthomosaic = chunk.orthomosaic
+        what = f"the orthomosaic of {readable_id}"
+        pixels = raster_extent.check_raster_pixels(int(orthomosaic.width), int(orthomosaic.height), what)
         path = os.path.join(self.out, "ortho", readable_id, readable_id + "_ortho.tif")
-        space_check.require_free(self.out, g.pixels * ORTHO_BYTES_PER_PIXEL, self.floor,
+        space_check.require_free(self.out, pixels * ORTHO_BYTES_PER_PIXEL, self.floor,
                                  f"the orthomosaic export of {readable_id}")
         started = now_s()
-        self.export_raster(chunk, path, self.ms.DataSource.OrthomosaicData, g, save_alpha=True)
-        summary = tiff_check.check_product(path, tiff_check.KIND_ORTHO, g.width_px, g.height_px)
-        return {"path": path, "tfw": path[:-4] + ".tfw", "resolution_m": g.resolution_m,
-                "width_px": g.width_px, "height_px": g.height_px, "left": g.left, "top": g.top,
-                "bigtiff": summary["bigtiff"], "bits_per_sample": summary["bits_per_sample"],
-                "build_seconds": built["build_seconds"], "seconds": round(now_s() - started, 1),
-                "files": {path: summary["size_bytes"]}}
+        self.export_raster(chunk, path, self.ms.DataSource.OrthomosaicData, save_alpha=True)
+        record = self.exported(path, tiff_check.KIND_ORTHO, orthomosaic, what)
+        record.update(build_seconds=built["build_seconds"], seconds=round(now_s() - started, 1))
+        return record
 
     def step_model(self, readable_id: str, chunk) -> dict:
         """Export the edited mesh as OBJ with its texture pages; check the OBJ, MTL and a texture exist."""
@@ -689,23 +720,50 @@ class Exporter:
         shutil.copy2(source, target)
         return {"path": target, "files": {target: os.path.getsize(target)}}
 
+    def preview_samples(self, tmp: str, readable_id: str) -> tuple:
+        """Read the coarse export at `tmp` into (8-bit RGB bytes cropped to the model, the crop Box, the image).
+
+        Raises:
+            preview.PreviewError: when the export holds no valid pixel, or
+                samples the conversion cannot read.
+        """
+        image = self.ms.Image.open(tmp)
+        raw = image.tostring()
+        width, height, channels, data_type = int(image.width), int(image.height), image.channels, image.data_type
+        box = preview.valid_box(raw, width, height, channels, data_type)
+        if box is None:
+            raise preview.PreviewError(f"the orthomosaic of {readable_id} holds no valid pixel to preview")
+        return preview.rgb8_crop(raw, width, height, channels, data_type, box), box, image
+
     def step_preview(self, readable_id: str, chunk, ortho) -> dict:
-        """A coarse 8-bit JPEG of the orthomosaic over the shared frame, with its .jgw world file."""
+        """An 8-bit JPEG of the orthomosaic cropped to the model, with the .jgw world file of the crop.
+
+        The orthomosaic is exported once more on its own extent at the
+        coarser of its own pixel size and the one that fits
+        preview.max_side_px; the picture is cut to the bounding box of the
+        pixels its alpha marks valid and converted to 8 bits by
+        preview.rgb8_crop, which keeps each 16-bit sample's high byte.
+        """
         side = self.params["preview"]["max_side_px"]
-        resolution = max(ortho["resolution_m"], max(self.frame.width_m, self.frame.height_m) / side)
-        g = grid.grid_on_frame(self.frame, resolution)
+        resolution = preview.preview_resolution(ortho["resolution_m"], ortho["width_px"], ortho["height_px"], side)
         folder = os.path.join(self.out, "previews")
         tmp = os.path.join(folder, f"{PREVIEW_TMP_STEM}_{readable_id}.tif")
-        self.export_raster(chunk, tmp, self.ms.DataSource.OrthomosaicData, g, save_alpha=False)
+        tmp_stem = os.path.splitext(tmp)[0]
+        self.export_raster(chunk, tmp, self.ms.DataSource.OrthomosaicData, save_alpha=True, resolution=resolution)
+        try:
+            tfw = markers_out.read_tfw(tmp_stem + WORLD_SUFFIX)
+            rgb, box, image = self.preview_samples(tmp, readable_id)
+        finally:
+            for leftover in (tmp, tmp_stem + WORLD_SUFFIX, tmp_stem + ".prj"):
+                if os.path.exists(leftover):
+                    os.remove(leftover)
         jpg = os.path.join(folder, readable_id + "_preview.jpg")
-        image = self.ms.Image.open(tmp)
-        image.convert("RGB", "U8").save(jpg)
-        jgw = jpg[:-4] + ".jgw"
-        shutil.copyfile(tmp[:-4] + ".tfw", jgw)
-        for leftover in (tmp, tmp[:-4] + ".tfw", tmp[:-4] + ".prj"):
-            if os.path.exists(leftover):
-                os.remove(leftover)
-        return {"path": jpg, "world": jgw, "width_px": g.width_px, "height_px": g.height_px,
+        self.ms.Image.fromstring(rgb, box.width, box.height, PREVIEW_CHANNELS, PREVIEW_DATA_TYPE).save(jpg)
+        jgw = os.path.splitext(jpg)[0] + ".jgw"
+        atomic_write_text(jgw, preview.world_file_text(preview.cropped_world(tfw, box)))
+        return {"path": jpg, "world": jgw, "width_px": box.width, "height_px": box.height,
+                "resolution_m": tfw[0], "crop": [box.left, box.top, box.right, box.bottom],
+                "export_width_px": int(image.width), "export_height_px": int(image.height),
                 "files": {jpg: os.path.getsize(jpg), jgw: os.path.getsize(jgw)}}
 
     # -- one chunk ------------------------------------------------------------------
@@ -729,13 +787,20 @@ class Exporter:
         return record
 
     def run_chunk(self, readable_id: str, chunk, scan: dict, mode: str) -> dict:
-        """Every product of one chunk, in the order of the handoff; the working copy saved at the end."""
+        """Every product of one chunk; the working copy saved at the end.
+
+        The order: the DEM, then the colour products (the orthomosaic and
+        the textured model), then everything derived from them (the
+        markers, the reports and the preview), so a step that changes the
+        colour products' files finishes before anything reads them.
+        """
         result = self.load_result(readable_id)
         if mode == "fresh":
             result = {"id": readable_id, "complete": False, "steps": {}, "notes": []}
         result["scan"] = scan
         result["complete"] = False
         self.save_result(result)
+        self.build_dem(readable_id, chunk, mode)
         self.run_step(result, "dem_export", readable_id, lambda: self.step_dem(readable_id, chunk), mode)
         ortho = None
         missing = None
@@ -836,7 +901,7 @@ class Exporter:
     # -- the whole run ------------------------------------------------------------------
 
     def run(self) -> int:
-        """Scan, frame, every chunk, the psx; return the exit code."""
+        """Scan every chunk, then each chunk's products on its own extent, then the psx; return the exit code."""
         os.makedirs(self.results_dir, exist_ok=True)
         mode = self.resume_mode()
         self.mark_unfinished(mode)
@@ -850,20 +915,22 @@ class Exporter:
                 scans[readable_id] = self.scan(readable_id, chunk, scale_utils)
             except ChunkFailed as exc:
                 self.fail(readable_id, str(exc))
-        live = {i: c for i, c in chunks.items() if i in scans}
-        self.compute_frame(live, mode)
-        for readable_id, chunk in live.items():
-            if readable_id in self.failures:
+        events.emit("scanned", labels=[c.label for c in self.doc.chunks], scanned=sorted(scans))
+        for readable_id, chunk in chunks.items():
+            if readable_id not in scans:
                 continue
             self.check_pause()
             try:
                 self.run_chunk(readable_id, chunk, scans[readable_id], mode)
+                self.finished.append(readable_id)
                 events.emit("chunk_done", id=readable_id, result=self.result_path(readable_id))
             except space_check.SpaceShort:
                 raise
-            except (ChunkFailed, tiff_check.TiffCheckError, markers_out.MarkersError, RuntimeError, OSError) as exc:
+            except (ChunkFailed, tiff_check.TiffCheckError, markers_out.MarkersError, raster_extent.ExtentError,
+                    preview.PreviewError, RuntimeError, OSError) as exc:
                 self.fail(readable_id, str(exc))
-        psx = self.save_psx()
+        psx = self.save_psx() if self.finished else {
+            "path": None, "note": "no timepoint finished, so the Voyager 2 psx was not saved"}
         events.emit("psx_saved", **psx)
         self.state["psx"] = psx
         self.state["finished"] = not self.failures

@@ -1,0 +1,123 @@
+name: 3D_phase2_vigil_manifest
+schema_version: "2.0.0"
+last_updated: "2026-10-31"
+title: VIGIL manifest (Voyager 2)
+description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Metashape by src/run_phase2.py)
+  into the transect''s output folder {SITE}_{T#}_3doutput, which sits beside the processing folder {SITE}_{T#}_3D
+  on the Voyager 2 stage and, after the driver''s deposit, on the Shelf.
+
+
+  Path: vigil_manifest.json at the top of the output folder, rewritten atomically at tallying. The file''s
+  own schema_version is 2.0.0: every timepoint is exported on its own extent at its own pixel size, so
+  the header''s grid and each timepoint''s frame of schema 1 are gone and each timepoint carries its own
+  ortho_extent, ortho_pixel_size, dem_extent and dem_pixel_size, all in the one chunk world frame the
+  manual edit placed every chunk in; VIGIL places each timepoint from its own world file and decides where
+  the surveys overlap. Every key VIGIL''s study_from_manifest reads (name, site, transect, timepoints[].label,
+  .ortho, .ortho_world, .date, .meters_per_pixel) is kept, plus run, rasters and per-timepoint product,
+  extent, scale, alignment and limit keys. Timepoints this run did not produce are kept, in chronological
+  order; Voyager 2 refuses, before Metashape starts, an output folder whose manifest is schema 1, because
+  its timepoints were padded to one shared frame. Every product path is relative
+  to the output folder and none may leave it; processing_folder and source_folder are absolute. run_kind is driver for a real turn and test for a test run; from 1.2.0 every timepoint names the run that built it (run_id, run_kind, params_version, source_psx_mtime), a timepoint without its own run_kind takes the header''s, and a manifest never mixes run kinds: Voyager 2 refuses to merge into a folder holding another kind''s timepoints, and the driver''s real turn refuses a Shelf output folder whose manifest holds a test timepoint (registry decision record 0011). A test run''s copy goes to the Shelf as {SITE}_{T#}_3doutput_test_{YYYYMMDD-HHMMSS}, never under the real name. VIGIL (module tagfab) builds a project from it: it refuses a manifest whose paths leave the folder, whose labels are not readable ids or whose listed ortho, ortho_world, dem or markers file is missing, and it checks each orthomosaic''s ortho_bytes, ortho_bigtiff, raster size, meters_per_pixel and ortho_extent against the world file, and ortho_sha256, before any project folder is made.'
+module: 3D_phase2
+dataType: log
+format: json
+status: draft
+license: TBD
+keywords:
+- manifest
+- vigil
+- json
+- orthomosaic
+sources: []
+spatialCoverage: null
+temporalCoverage:
+  start: null
+  end: null
+taxonomicCoverage: []
+contact:
+  name: Lauren K Olinger
+  email: lauren.olinger@uvi.edu
+  orcid: null
+consumers:
+- tagfab
+schema:
+  fields:
+  - name: schema_version
+    type: string
+    description: '"2.0.0"; a reader accepts major 2 (each timepoint on its own extent); major 1 manifests
+      carried one shared frame.'
+    constraints: {}
+    unit: null
+  - name: name
+    type: string
+    description: '{SITE}_{T#}, the transect this output folder belongs to.'
+    constraints: {}
+    unit: null
+  - name: site
+    type: string
+    description: The site code.
+    constraints: {}
+    unit: null
+  - name: transect
+    type: string
+    description: The transect code, T followed by its number.
+    constraints: {}
+    unit: null
+  - name: written_at
+    type: string
+    description: When the manifest was last written, "YYYY-MM-DD HH:MM AST".
+      Shared definition written-at in the field library (_METADATA/library/definitions/custom/written-at.yaml).
+    constraints: {}
+    unit: null
+  - name: run_id
+    type: string
+    description: The run id.
+    constraints: {}
+    unit: null
+  - name: run_kind
+    type: string
+    description: driver or test.
+    constraints: {}
+    unit: null
+  - name: processing_folder
+    type: string
+    description: The processing folder the products came from, as its absolute Shelf path host:/.../{SITE}_{T#}_3D
+      for a driver run (the local copy is removed after the deposit), or the folder the test copy was made
+      from for a test run. source_folder beside it is the local copy the run worked on.
+      Shared definition processing-folder in the field library (_METADATA/library/definitions/custom/processing-folder.yaml).
+    constraints: {}
+    unit: null
+  - name: source_folder
+    type: string
+    description: The absolute local path of the processing folder copy the run worked on (a driver turn
+      copy or a test copy on the Voyager 2 stage); the driver removes a turn copy after the deposit.
+    constraints: {}
+    unit: null
+  - name: psx
+    type: string
+    description: psx/{psx_stem}_voyager2.psx, or null when the save failed or was switched off.
+    constraints: {}
+    unit: null
+  - name: rasters
+    type: object
+    description: resolution_mode (native, each timepoint at its own native pixel size, or fixed),
+      fixed_resolution_m (the one pixel size of a fixed run, else null), coordinate_frame ("chunk world
+      frame after manual edit placement", the frame every extent and world file is in) and projection
+      ("top view, XY plane").
+    constraints: {}
+    unit: null
+  - name: timepoints
+    type: array
+    description: 'Per timepoint: label, date, ortho, ortho_world, ortho_bytes, ortho_sha256, ortho_width_px,
+      ortho_height_px, ortho_bigtiff, ortho_extent (left, top, right, bottom of this timepoint''s own
+      orthomosaic in the chunk world frame, metres when scaled, from its world file: left and top are the
+      top-left pixel''s outer corner), ortho_pixel_size (world units per pixel, metres when scaled),
+      meters_per_pixel (null when unscaled), dem, dem_width_px, dem_height_px, dem_extent, dem_pixel_size,
+      dem_meters_per_pixel (null when unscaled), model, markers, preview, report, manual_edit_report, scaled,
+      scan_scale_class, scale_error_mm, scale_error_pct, scale_bars, align_reference, align_spread_mm,
+      align_markers_matched, limits, and run_id, run_kind (driver or test), params_version and
+      source_psx_mtime (the edited psx''s save time, ISO 8601 with the AST offset, or null when unknown),
+      which name the run that built the timepoint. There is no frame key: no timepoint is exported over
+      another''s area.'
+    constraints: {}
+    unit: null

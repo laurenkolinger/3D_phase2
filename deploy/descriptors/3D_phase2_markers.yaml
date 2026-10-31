@@ -1,0 +1,100 @@
+name: 3D_phase2_markers
+schema_version: "1.0.3"
+last_updated: "2026-10-31"
+title: Markers CSV for VIGIL (Voyager 2)
+description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Metashape by src/run_phase2.py)
+  into the transect''s output folder {SITE}_{T#}_3doutput, which sits beside the processing folder {SITE}_{T#}_3D
+  on the Voyager 2 stage and, after the driver''s deposit, on the Shelf.
+
+
+  Path: markers/{readable_id}_markers.csv. UTF-8, comma separated, every field quoted, one row per marker
+  in the chunk. Pixels come from the timepoint''s own orthomosaic world file (each orthomosaic on its own
+  extent, so a marker''s pixel differs between timepoints even where its world position agrees), origin at the top-left corner
+  of the top-left pixel, x right and y down: ortho_x_px = (world_x - (C - A/2)) / A and ortho_y_px = (world_y
+  - (F - E/2)) / E. VIGIL reads it to place the Metashape alignment markers on each orthomosaic. VIGIL (module tagfab) refuses a file whose header is not exactly these columns and takes only the alignment rows with in_ortho true as alignment markers.'
+module: 3D_phase2
+dataType: tabular
+format: csv
+status: draft
+license: TBD
+keywords:
+- markers
+- alignment
+- vigil
+- csv
+sources: []
+spatialCoverage: null
+temporalCoverage:
+  start: null
+  end: null
+taxonomicCoverage: []
+contact:
+  name: Lauren K Olinger
+  email: lauren.olinger@uvi.edu
+  orcid: null
+consumers:
+- tagfab
+schema:
+  fields:
+  - name: readable_id
+    type: string
+    description: The chunk's label, the registry row key.
+      Shared definition readable-id in the field library (_METADATA/library/definitions/custom/readable-id.yaml).
+    constraints: {}
+    unit: null
+  - name: label
+    type: string
+    description: The marker's label as placed in Metashape.
+    constraints: {}
+    unit: null
+  - name: kind
+    type: string
+    description: scale for an end of one of the chunk's scale bars or a coded target (label matching ^target \d+$), the rule of the manual edit's align_chunks.py; else alignment. Only alignment markers enter the alignment spread.
+    constraints: {}
+    unit: null
+  - name: ortho_x_px
+    type: number
+    description: Column in this timepoint's orthomosaic, 3 decimals; blank when in_ortho is false.
+    constraints: {}
+    unit: pixel
+  - name: ortho_y_px
+    type: number
+    description: Row in this timepoint's orthomosaic, 3 decimals; blank when in_ortho is false.
+    constraints: {}
+    unit: pixel
+  - name: chunk_x
+    type: number
+    description: marker.position x in the chunk's internal coordinates, 6 decimals; blank when the marker
+      has no position.
+    constraints: {}
+    unit: null
+  - name: chunk_y
+    type: number
+    description: marker.position y, as chunk_x.
+    constraints: {}
+    unit: null
+  - name: chunk_z
+    type: number
+    description: marker.position z, as chunk_x.
+    constraints: {}
+    unit: null
+  - name: world_x
+    type: number
+    description: chunk.transform.matrix.mulp(marker.position) x, metres in the chunk world frame, 6 decimals.
+    constraints: {}
+    unit: meters
+  - name: world_y
+    type: number
+    description: World y, as world_x.
+    constraints: {}
+    unit: meters
+  - name: world_z
+    type: number
+    description: World z, as world_x.
+    constraints: {}
+    unit: meters
+  - name: in_ortho
+    type: boolean
+    description: true when the pixel lies inside the raster, else false.
+    constraints: {}
+    unit: null

@@ -1,9 +1,8 @@
 """
 Module: tests/test_pure_modules.py
-Purpose: Unit and adversarial tests of Voyager 2's pure modules: the shared
-    frame and grids, scale classes, alignment spread, world files and marker
-    pixels, the markers CSV, the manifest merge, the event protocol and the
-    TIFF header check.
+Purpose: Unit and adversarial tests of Voyager 2's pure modules: scale
+    classes, alignment spread, world files and marker pixels, the markers
+    CSV, the manifest merge, the event protocol and the TIFF header check.
 Inputs: values and files made under pytest's tmp_path.
 Outputs: none outside tmp_path.
 """
@@ -22,89 +21,42 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
 
 import events  # noqa: E402
-import grid  # noqa: E402
 import manifest_out  # noqa: E402
 import markers_out  # noqa: E402
+import measures  # noqa: E402
 import tiff_check  # noqa: E402
 from tiff_fixture import write_tiff  # noqa: E402
 
 
-# -- grid -----------------------------------------------------------------------
-
-def test_frame_union_of_one_and_of_offset_chunks():
-    assert grid.frame_union([(0, 0, 1, 1)]) == grid.Frame(0, 0, 1, 1)
-    assert grid.frame_union([(0, 0, 1, 1), (-2, 0.5, 0.5, 3)]) == grid.Frame(-2, 0, 1, 3)
-
-
-@pytest.mark.parametrize("bad", [[], [(0, 0, 1)], [(1, 0, 0, 1)], [(0, 1, 1, 1)]])
-def test_frame_union_refuses_empty_short_or_flat(bad):
-    with pytest.raises(ValueError):
-        grid.frame_union(bad)
-
-
-@pytest.mark.parametrize("value", [float("nan"), float("inf")])
-def test_frame_union_refuses_non_finite(value):
-    with pytest.raises(ValueError):
-        grid.frame_union([(0, 0, value, 1)])
-
-
-def test_frame_union_refuses_text_and_bool():
-    with pytest.raises(TypeError):
-        grid.frame_union([(0, 0, "1", 1)])
-    with pytest.raises(TypeError):
-        grid.frame_union([(0, 0, True, 1)])
-
-
-def test_grid_snaps_outward_including_negative_extents():
-    g = grid.grid_on_frame(grid.Frame(-0.1234, -0.0501, 0.2, 0.3333), 0.01)
-    assert math.isclose(g.left, -0.13) and math.isclose(g.top, 0.34)
-    assert g.left <= -0.1234 and g.right >= 0.2 and g.bottom <= -0.0501 and g.top >= 0.3333
-    assert (g.width_px, g.height_px) == (33, 40)
-
-
-def test_grid_on_exact_multiples_adds_no_row():
-    g = grid.grid_on_frame(grid.Frame(-0.15, 0.8, 5.85, 3.0), 0.005)
-    assert (g.width_px, g.height_px) == (1200, 440)
-
-
-@pytest.mark.parametrize("resolution", [0, -0.001, float("nan"), True, "0.001"])
-def test_grid_refuses_a_bad_resolution(resolution):
-    with pytest.raises((ValueError, TypeError)):
-        grid.grid_on_frame(grid.Frame(0, 0, 1, 1), resolution)
-
-
-def test_grid_refuses_the_pixel_cap_with_the_size():
-    with pytest.raises(ValueError, match="by"):
-        grid.grid_on_frame(grid.Frame(0, 0, 10, 10), 1e-5)
-
+# -- scale classes and spread ------------------------------------------------------
 
 @pytest.mark.parametrize("bars,mm,pct,expected", [
     (0, 0, 0, "no_bars"), (1, 0.1, 0.1, "single_bar"), (2, 1.0, 0.1, "within_limits"),
     (2, 5.0, 0.1, "within_limits"), (2, 1.0, 1.0, "within_limits"), (3, 5.0, 1.0, "over_limits")])
 def test_scale_class_levels(bars, mm, pct, expected):
-    assert grid.scale_class(bars, mm, pct, 4.94, 0.66) == expected
+    assert measures.scale_class(bars, mm, pct, 4.94, 0.66) == expected
 
 
 @pytest.mark.parametrize("bars", [-1, 1.5, True, "2"])
 def test_scale_class_refuses_a_bad_bar_count(bars):
     with pytest.raises(ValueError):
-        grid.scale_class(bars, 1, 1, 4.94, 0.66)
+        measures.scale_class(bars, 1, 1, 4.94, 0.66)
 
 
 def test_alignment_spread_against_a_hand_computed_mean():
     points = {"ref": {"a": (0, 0, 0), "b": (1, 0, 0), "c": (0, 1, 0)},
               "x": {"a": (0.003, 0.004, 0), "b": (1, 0.006, 0.008), "d": (5, 5, 5)},
               "lonely": {"z": (0, 0, 0)}}
-    out = grid.alignment_spread_mm(points, "ref")
+    out = measures.alignment_spread_mm(points, "ref")
     assert out["ref"] == (None, 0) and out["lonely"] == (None, 0)
     assert out["x"] == (7.5, 2)  # mean of 5 mm and 10 mm over the two shared labels
 
 
 def test_alignment_spread_refuses_an_unknown_reference_and_bad_coordinates():
     with pytest.raises(KeyError):
-        grid.alignment_spread_mm({"a": {}}, "b")
+        measures.alignment_spread_mm({"a": {}}, "b")
     with pytest.raises(ValueError):
-        grid.alignment_spread_mm({"a": {"m": (0, float("nan"), 0)}}, "a")
+        measures.alignment_spread_mm({"a": {"m": (0, float("nan"), 0)}}, "a")
 
 
 # -- markers --------------------------------------------------------------------
@@ -184,13 +136,13 @@ def _key(label):
 
 
 def test_merge_keeps_other_timepoints_in_sort_order():
-    existing = {"schema_version": "1.1.0", "run_kind": "test",
+    existing = {"schema_version": "2.0.0", "run_kind": "test",
                 "timepoints": [{"label": "MRS_T1_2024ann", "ortho": "o/b.tif"},
                                {"label": "MRS_T1_2023ann", "ortho": "o/old.tif"}]}
     merged = manifest_out.merge_manifest(existing, [{"label": "MRS_T1_2023ann", "ortho": "o/new.tif",
                                                      "limits": {"scale_mm": 4.94}}], HEADER, _key)
     assert [t["label"] for t in merged["timepoints"]] == ["MRS_T1_2023ann", "MRS_T1_2024ann"]
-    assert merged["timepoints"][0]["ortho"] == "o/new.tif" and merged["schema_version"] == "1.2.0"
+    assert merged["timepoints"][0]["ortho"] == "o/new.tif" and merged["schema_version"] == "2.0.0"
     # An entry kept from the folder is stamped with the kind it inherited, so the file says it on every entry.
     assert merged["timepoints"][1]["run_kind"] == "test"
 
@@ -244,12 +196,24 @@ def test_a_rerun_of_the_same_kind_replaces_its_own_timepoint():
 
 def test_the_mix_check_names_the_folder_before_metashape(tmp_path):
     path = tmp_path / "vigil_manifest.json"
-    path.write_text(json.dumps({"schema_version": "1.1.0", "run_kind": "test",
+    path.write_text(json.dumps({"schema_version": "2.0.0", "run_kind": "test",
                                 "timepoints": [{"label": "MRS_T1_2023ann", "ortho": "o/t.tif"}]}))
     assert manifest_out.run_kind_refusal(str(path), "test") is None
     sentence = manifest_out.run_kind_refusal(str(path), "driver")
     assert str(path) in sentence and "test" in sentence
     assert manifest_out.run_kind_refusal(str(tmp_path / "absent.json"), "driver") is None
+
+
+@pytest.mark.parametrize("version", ["1.0.0", "1.1.0", "1.2.0"])
+@pytest.mark.parametrize("kind", ["test", "driver"])
+def test_a_shared_frame_manifest_is_refused_for_either_run_kind(tmp_path, version, kind):
+    """A schema 1 folder's timepoints were padded to one shared frame: never merged, whatever its kind."""
+    path = tmp_path / "vigil_manifest.json"
+    path.write_text(json.dumps({"schema_version": version, "run_kind": kind,
+                                "timepoints": [{"label": "MRS_T1_2023ann", "ortho": "o/t.tif"}]}))
+    sentence = manifest_out.run_kind_refusal(str(path), kind)
+    assert sentence and str(path) in sentence and version in sentence
+    assert "shared frame" in sentence and "move that folder aside" in sentence
 
 
 @pytest.mark.parametrize("path", ["/etc/passwd", "../../x.tif", "ortho/../../x.tif", "a\\b.tif", ""])
@@ -268,9 +232,13 @@ def test_merge_refuses_a_bad_header():
 def test_read_manifest_refuses_other_majors_and_junk(tmp_path):
     path = tmp_path / "m.json"
     assert manifest_out.read_manifest(str(path)) is None
-    path.write_text(json.dumps({"schema_version": "2.0.0"}))
-    with pytest.raises(manifest_out.ManifestError):
-        manifest_out.read_manifest(str(path))
+    for version in ("1.2.0", "3.0.0", "", "2"):
+        path.write_text(json.dumps({"schema_version": version}))
+        if version == "2":
+            assert manifest_out.read_manifest(str(path)) == {"schema_version": "2"}
+            continue
+        with pytest.raises(manifest_out.ManifestError):
+            manifest_out.read_manifest(str(path))
     path.write_text("[1, 2]")
     with pytest.raises(manifest_out.ManifestError):
         manifest_out.read_manifest(str(path))

@@ -17,9 +17,11 @@ import pytest
 
 CLONE = Path(__file__).resolve().parents[1]
 FILES = sorted(p for d in ("src", "tools", "tests") for p in (CLONE / d).rglob("*.py"))
-# The files step2_export.py imports inside Metashape's own Python 3.9.
+# The files step2_export.py imports inside Metashape's own Python 3.9, plus
+# tools/probe_own_extent.py, which Metashape also runs via -r.
 METASHAPE_SIDE = ("step2_export.py", "events.py", "measures.py", "markers_out.py", "space_check.py",
                   "tiff_check.py", "fileio.py", "raster_extent.py", "preview.py")
+TOOLS_METASHAPE_SIDE = ("probe_own_extent.py",)
 RETIRED_MOUNT = "/mnt/" + "vicarius_drive"
 # src/gpu_claim.py is a verbatim copy of the platform's reference client
 # (vicarius_ui_os/gpu_claim_client.py) shared by six modules; it is kept
@@ -41,9 +43,11 @@ def test_no_prompt_no_retired_path_and_docstrings(path):
             assert ast.get_docstring(node), f"{path.name}:{node.lineno} {node.name} has no docstring"
 
 
-@pytest.mark.parametrize("name", METASHAPE_SIDE)
-def test_metashape_side_files_parse_as_python_3_9(name):
-    source = (CLONE / "src" / name).read_text(encoding="utf-8")
+@pytest.mark.parametrize("path", [CLONE / "src" / n for n in METASHAPE_SIDE]
+                         + [CLONE / "tools" / n for n in TOOLS_METASHAPE_SIDE],
+                         ids=lambda p: str(p.relative_to(CLONE)))
+def test_metashape_side_files_parse_as_python_3_9(path):
+    source = path.read_text(encoding="utf-8")
     ast.parse(source, feature_version=(3, 9))
     assert "from __future__ import annotations" in source
     assert "match " not in [line.strip()[:6] for line in source.splitlines()]

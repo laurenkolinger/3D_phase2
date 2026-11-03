@@ -47,6 +47,12 @@ def _replace(argv, flag, value):
     return out
 
 
+def _run_notes(world, rid, section="voyager2"):
+    """The run_notes fact of one row (Voyager 2 never writes the notes cell)."""
+    return {r["key"]: r["value"] for r in csv.DictReader(open(world.registry_root / "row_facts.csv"))
+            if r["readable_id"] == rid and r["section"] == section}.get("run_notes", "")
+
+
 def _refused(world, argv, capsys, needle):
     before = (world.registry_root / "tcrmp_3d_registry.csv").read_bytes()
     assert run_phase2.main(argv) == 3
@@ -213,7 +219,7 @@ def test_a_driver_run_after_a_crash_notes_the_resume(real_world):
     for rid in fake_project.IDS:
         registry.upsert(rid, {"stage": "ortho", "step": "2"}, actor="test")
     assert run_phase2.main(world.real_argv()) == 0
-    assert "resumed after interrupted run" in world.registry().get(fake_project.IDS[0])["notes"]
+    assert "resumed after interrupted run" in _run_notes(world, fake_project.IDS[0])
 
 
 def test_a_failed_chunk_marks_only_its_row_failed(real_world, monkeypatch):
@@ -223,7 +229,7 @@ def test_a_failed_chunk_marks_only_its_row_failed(real_world, monkeypatch):
     registry = world.registry()
     assert registry.get(fake_project.IDS[0])["step2_status"] == "complete"
     failed = registry.get(fake_project.IDS[1])
-    assert failed["step2_status"] == "failed" and "injected failure" in failed["notes"]
+    assert failed["step2_status"] == "failed" and "injected failure" in _run_notes(world, fake_project.IDS[1])
 
 
 def test_the_plan_carries_the_gpu_mask_and_limits(world):

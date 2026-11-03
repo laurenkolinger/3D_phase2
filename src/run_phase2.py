@@ -468,6 +468,7 @@ class Run:
         self.stop_reason = ""
         self.stop_note = ""
         self.notes = {}
+        self.row_notes = {}
         self.scan_event = {}
         self.psx_event = {}
         self.refused_reason = ""
@@ -615,17 +616,27 @@ class Run:
         self.output.mkdir(exist_ok=True)
         for note in self.run_notes:
             self.say(f"VOYAGER 2: {note}")
+            for rid in self.ids:
+                self.note(rid, note)
         if self.test:
             return
         for row in self.rows:
             rid = row["readable_id"]
-            for note in self.run_notes:
-                registry_client.append_note(rid, note)
             if rid in self.interrupted:
-                registry_client.append_note(rid, RESUMED_NOTE)
+                self.note(rid, RESUMED_NOTE)
             registry_client.update(rid, console_log=str(self.log_path), step2_status="running",
                                    step2_started=self.started_at, output_folder=self.output.name,
                                    output_location=str(self.output))
+
+    def note(self, rid: str, text: str) -> None:
+        """Add one note to this run's notes for a row and record them as its run_notes fact.
+
+        The registry's notes cell, which holds a person's words, is never
+        touched; the fact is replaced as notes arrive, and events.csv keeps
+        each version.
+        """
+        self.row_notes.setdefault(rid, []).append(text)
+        registry_client.record_run_notes(rid, self.row_notes[rid])
 
     def write_plan(self) -> Path:
         """The plan step2_export.py reads, written into the run folder."""
@@ -675,8 +686,9 @@ class Run:
             self.failures[event["id"]] = event["reason"]
         elif kind == "note":
             self.notes.setdefault(event.get("id"), []).append(event["text"])
-            if not self.test and event.get("id"):
-                registry_client.append_note(event["id"], event["text"])
+            rid = event.get("id")
+            for target in (self.ids if rid is None else [rid] if rid in self.ids else []):
+                self.note(target, event["text"])
         elif kind == "scanned":
             self.scan_event = event
             run_state.update_project_json(str(self.run_dir), steps={1: "done"})
@@ -902,16 +914,17 @@ class Run:
         run_state.update_project_json(str(self.run_dir), steps={3: status},
                                       access={"initials": self.initials, "action": f"end ({status})",
                                               "purpose": self.args.purpose or f"Voyager 2 {self.run_id}"})
-        if not self.test and code != PAUSE_EXIT_CODE:
+        if code != PAUSE_EXIT_CODE:
             finished = now_ast()
             for rid in self.ids:
                 ok = self.tallied and code in (EXIT_OK, EXIT_FAILED) and rid in self.completed
-                registry_client.update(rid, step2_status="complete" if ok else "failed", step2_finished=finished,
-                                       step2_seconds=str(seconds))
-                registry_client.stage(rid, "done" if ok else "failed")
+                if not self.test:
+                    registry_client.update(rid, step2_status="complete" if ok else "failed",
+                                           step2_finished=finished, step2_seconds=str(seconds))
+                    registry_client.stage(rid, "done" if ok else "failed")
                 reason = "" if ok else self.failures.get(rid) or self.stop_note
                 if reason:
-                    registry_client.append_note(rid, reason)
+                    self.note(rid, reason)
         for rid, reason in self.failures.items():
             self.say(f"{rid} failed: {reason}")
         self.say(f"VOYAGER 2 {self.run_id} finished ({status}) in {seconds} s; exit {code}")

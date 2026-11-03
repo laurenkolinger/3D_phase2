@@ -57,6 +57,11 @@ def _facts(world, rid, section="voyager2"):
             if r["readable_id"] == rid and r["section"] == section}
 
 
+def _run_notes(world, rid, section="voyager2"):
+    """The run's notes for a row: its run_notes fact (the notes cell stays a person's)."""
+    return _facts(world, rid, section).get("run_notes", "")
+
+
 def _edit_psx(world, change):
     data = json.loads(world.psx.read_text())
     change(data["chunks"])
@@ -72,7 +77,8 @@ def test_a_kill_before_any_chunk_finishes_fails_every_row(real, monkeypatch):
     for rid in fake_project.IDS:
         row = _row(real, rid)
         assert row["step2_status"] == "failed" and row["stage"] == "failed", rid
-        assert f"Metashape ended with exit code 137 before {rid} finished" in row["notes"]
+        assert f"Metashape ended with exit code 137 before {rid} finished" in _run_notes(real, rid)
+        assert row["notes"] == ""
         assert row["output_size_gb"] == "" and row["sizes_verified"] == ""
         assert not _snapshot_exists(real, rid)
     manifest = json.loads((real.output / "vigil_manifest.json").read_text())
@@ -84,7 +90,7 @@ def test_a_kill_after_the_first_chunk_keeps_only_it_complete(real, monkeypatch):
     assert fake_project.run_real(real) == 1
     assert _row(real, FIRST)["step2_status"] == "complete" and _snapshot_exists(real, FIRST)
     second = _row(real, SECOND)
-    assert second["step2_status"] == "failed" and "exit code 137" in second["notes"]
+    assert second["step2_status"] == "failed" and "exit code 137" in _run_notes(real, SECOND)
     assert not _snapshot_exists(real, SECOND)
 
 
@@ -94,7 +100,7 @@ def test_a_disk_stop_mid_run_fails_the_unfinished_row_with_the_space_sentence(re
     assert _row(real, FIRST)["step2_status"] == "complete"
     second = _row(real, SECOND)
     assert second["step2_status"] == "failed" and not _snapshot_exists(real, SECOND)
-    assert f"Voyager 2 stopped before the DEM of {SECOND}" in second["notes"]
+    assert f"Voyager 2 stopped before the DEM of {SECOND}" in _run_notes(real, SECOND)
 
 
 def test_a_stale_complete_record_from_an_earlier_run_is_not_trusted(real, monkeypatch):
@@ -198,8 +204,25 @@ def test_a_killed_real_run_resumes_past_the_lock_it_left(real, monkeypatch):
     for rid in fake_project.IDS:
         row = _row(real, rid)
         assert row["step2_status"] == "complete", rid
-        assert run_phase2.STALE_LOCK_NOTE in row["notes"]
+        assert run_phase2.STALE_LOCK_NOTE in _run_notes(real, rid)
     assert not real.source.joinpath(*LOCK_REL).exists()
+
+
+def test_a_ten_thousand_character_human_note_survives_every_run_note(real, monkeypatch):
+    """The registry's own notes cell, filled to the platform's text limit, outlives a run that
+    crashes, resumes and writes several run notes of its own along the way (plan W1 item 4)."""
+    registry = real.registry()
+    human_note = "H" * registry.MAX_TEXT_LENGTH
+    for rid in fake_project.IDS:
+        registry.upsert(rid, {"notes": human_note}, actor="test")
+    monkeypatch.setenv("FAKE_MS_KILL_AFTER", "buildOrthomosaic:2")
+    assert fake_project.run_real(real) == 1
+    monkeypatch.delenv("FAKE_MS_KILL_AFTER")
+    assert fake_project.run_real(real) == 0
+    for rid in fake_project.IDS:
+        row = _row(real, rid)
+        assert row["notes"] == human_note, f"{rid}: the person's note was touched"
+        assert run_phase2.STALE_LOCK_NOTE in _run_notes(real, rid)
 
 
 def test_lock_holder_refuses_a_path_that_is_not_a_project_lock(tmp_path):
@@ -305,7 +328,7 @@ def test_missing_frames_fail_only_their_row_and_keep_its_other_products(real):
     assert _row(real, FIRST)["step2_status"] == "complete"
     second = _row(real, SECOND)
     assert second["step2_status"] == "failed"
-    assert second["notes"].count("photos are missing") == 1
+    assert _run_notes(real, SECOND).count("photos are missing") == 1
     assert (real.output / "dems" / SECOND / f"{SECOND}_dem.tif").exists()
     assert (real.output / "models" / SECOND / f"{SECOND}.obj").exists()
     assert not (real.output / "ortho" / SECOND).exists()
@@ -318,7 +341,7 @@ def test_a_chunk_with_no_texture_fails_only_its_row(real):
     assert fake_project.run_real(real) == 1
     assert _row(real, FIRST)["step2_status"] == "complete"
     second = _row(real, SECOND)
-    assert second["step2_status"] == "failed" and "no model or texture" in second["notes"]
+    assert second["step2_status"] == "failed" and "no model or texture" in _run_notes(real, SECOND)
 
 
 def test_a_psx_missing_a_planned_chunk_is_refused_and_every_row_says_why(real):
@@ -326,13 +349,13 @@ def test_a_psx_missing_a_planned_chunk_is_refused_and_every_row_says_why(real):
     assert fake_project.run_real(real) == 3
     for rid in fake_project.IDS:
         row = _row(real, rid)
-        assert row["step2_status"] == "failed" and f"no chunk labelled {SECOND}" in row["notes"], rid
+        assert row["step2_status"] == "failed" and f"no chunk labelled {SECOND}" in _run_notes(real, rid), rid
 
 
 def test_a_psx_with_two_chunks_of_one_label_is_refused(real):
     _edit_psx(real, lambda chunks: chunks[1].update(label=FIRST))
     assert fake_project.run_real(real) == 3
-    assert f"two chunks labelled {FIRST}" in _row(real, FIRST)["notes"]
+    assert f"two chunks labelled {FIRST}" in _run_notes(real, FIRST)
 
 
 def test_a_subset_run_measures_the_spread_against_the_last_chunk_of_the_psx(world):

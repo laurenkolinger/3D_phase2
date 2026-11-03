@@ -5,7 +5,9 @@ Purpose: Voyager 2's only door to the TCRMP 3D registry
     run writes the step 2 cells, the `voyager2` row facts and the step 2
     snapshot; a test run writes its facts to their own `voyager2_test`
     section and nothing else, which this client enforces rather than
-    trusting its callers (registry decision record 0011).
+    trusting its callers (registry decision record 0011). Voyager 2 never
+    writes the notes cell, which holds a person's words: a run's notes are
+    its `run_notes` fact, and every change to it is a registry event.
 Inputs: VICARIUS_ROOT (where the shared library lives) and
     VICARIUS_3D_REGISTRY_ROOT (where registry.py reads and writes; tests point
     it at a scratch copy).
@@ -25,8 +27,10 @@ ACTOR = "3D_phase2"
 SECTION = "voyager2"
 TEST_SECTION = "voyager2_test"      # registry.VOYAGER2_TEST_FACT_SECTION (tests pin the two equal)
 STEP2_RUNNING = "running"
-NOTES_CAP = 500
-NOTE_SEPARATOR = " | "
+RUN_NOTES_KEY = "run_notes"
+RUN_NOTE_SEPARATOR = " | "
+# Put in front of a run's notes when the oldest had to go to fit the registry's text limit.
+RUN_NOTES_CLIP_MARKER = "(earlier notes of this run are in its console log) "
 SNAPSHOT_SUBDIR = "step2"
 SNAPSHOT_FILE = "snapshot.yaml"
 DEFAULT_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
@@ -127,12 +131,40 @@ def update(readable_id: str, protect_operator: bool = False, **fields) -> None:
     _lib().upsert(readable_id, fields, actor=ACTOR, protect_operator=protect)
 
 
-def append_note(readable_id: str, text: str) -> None:
-    """Append a note to the row's notes cell, keeping the last NOTES_CAP characters."""
-    _real_run_only("the notes cell")
-    current = (row(readable_id) or {}).get("notes", "") or ""
-    joined = f"{current}{NOTE_SEPARATOR}{text}" if current else text
-    _lib().upsert(readable_id, {"notes": joined[-NOTES_CAP:]}, actor=ACTOR)
+def run_notes_text(notes, limit: int) -> str:
+    """This run's notes joined oldest first, within `limit` characters.
+
+    When they do not fit, the oldest notes are dropped whole and
+    RUN_NOTES_CLIP_MARKER says so; a single note longer than the limit
+    keeps its last characters. The console log always holds every note.
+
+    Raises:
+        ValueError: for a limit too small to hold the marker.
+    """
+    if limit <= len(RUN_NOTES_CLIP_MARKER):
+        raise ValueError(f"a run notes limit of {limit} characters cannot hold the clip marker")
+    kept = [str(note) for note in notes]
+    text = RUN_NOTE_SEPARATOR.join(kept)
+    if len(text) <= limit:
+        return text
+    room = limit - len(RUN_NOTES_CLIP_MARKER)
+    while len(kept) > 1 and len(RUN_NOTE_SEPARATOR.join(kept)) > room:
+        kept.pop(0)
+    return RUN_NOTES_CLIP_MARKER + RUN_NOTE_SEPARATOR.join(kept)[-room:]
+
+
+def record_run_notes(readable_id: str, notes) -> bool:
+    """Record this run's notes for one row as its `run_notes` fact, in facts_section().
+
+    The notes cell is never read or written. A real run writes the
+    `voyager2` section and a test run its `voyager2_test` section; the
+    registry logs the old and new text of every change in events.csv.
+
+    Returns:
+        True when the fact changed.
+    """
+    text = run_notes_text(notes, _lib().MAX_TEXT_LENGTH)
+    return facts(readable_id, {RUN_NOTES_KEY: text})
 
 
 def facts_section() -> str:

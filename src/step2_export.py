@@ -471,7 +471,11 @@ class Exporter:
         except (AttributeError, RuntimeError) as exc:
             area = None
             events.emit("note", id=readable_id, text=f"the model area could not be read: {exc}")
-        facts = {"scan_area_m2": area, "mesh_triangles": len(model.faces), "scan_texture_pages": len(model.textures)}
+        # The texture page count is not read here: model.textures names the chunk's texture
+        # TYPES (diffuse and so on), almost always 1, not the atlas pages Metashape splits the
+        # export into (2 to 4 on MRS_T1); tally.row_facts() reads the real count from
+        # step_model()'s exported texture files instead (survey-1 ranked item 12).
+        facts = {"scan_area_m2": area, "mesh_triangles": len(model.faces)}
         facts.update(self._scale_numbers(chunk, scale_utils))
         elevation = chunk.elevation
         facts["scan_dem_mm_per_pix"] = round(elevation.resolution * MM_PER_M, 4) if elevation else None

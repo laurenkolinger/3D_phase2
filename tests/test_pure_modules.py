@@ -24,6 +24,7 @@ import events  # noqa: E402
 import manifest_out  # noqa: E402
 import markers_out  # noqa: E402
 import measures  # noqa: E402
+import tally  # noqa: E402
 import tiff_check  # noqa: E402
 from tiff_fixture import write_tiff  # noqa: E402
 
@@ -57,6 +58,22 @@ def test_alignment_spread_refuses_an_unknown_reference_and_bad_coordinates():
         measures.alignment_spread_mm({"a": {}}, "b")
     with pytest.raises(ValueError):
         measures.alignment_spread_mm({"a": {"m": (0, float("nan"), 0)}}, "a")
+
+
+# -- row facts' texture page count -----------------------------------------------
+
+def test_row_facts_reads_the_texture_page_count_from_the_export_not_the_scan():
+    """scan_texture_pages is the exported texture file count; a stale scan-step value is ignored."""
+    result = {"scan": {"scan_texture_pages": 1}, "steps": {"model_export": {"texture_files": 3}}}
+    facts, _links, units = tally.row_facts(result, "ref", (None, 0), {"facts": {}})
+    assert facts["scan_texture_pages"] == 3
+    assert units["scan_texture_pages"] == "count"
+
+
+def test_row_facts_leaves_the_texture_page_count_null_without_a_model_export():
+    result = {"scan": {}, "steps": {}}
+    facts, _links, _units = tally.row_facts(result, "ref", (None, 0), {"facts": {}})
+    assert facts["scan_texture_pages"] is None
 
 
 # -- markers --------------------------------------------------------------------

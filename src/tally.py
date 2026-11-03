@@ -206,7 +206,7 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
                                _step(result, "model_export"))
     markers = _step(result, "markers")
     facts = {k: scan.get(k) for k in ("scan_scale_class", "scale_error_mm", "scale_error_pct", "scale_bars",
-                                      "scale_error_ppm", "scan_area_m2", "mesh_triangles", "scan_texture_pages",
+                                      "scale_error_ppm", "scan_area_m2", "mesh_triangles",
                                       "scan_dem_mm_per_pix")}
     facts["scan_extent"] = json.dumps(scan.get("scan_extent")) if scan.get("scan_extent") else None
     facts.update(run["facts"])
@@ -221,6 +221,10 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
         "dem_gb": _folder_gb(dem), "ortho_gb": _folder_gb(ortho), "models_gb": _folder_gb(model),
         "dem_export_seconds": dem.get("seconds"), "ortho_seconds": (ortho.get("build_seconds") or 0) +
         (ortho.get("seconds") or 0) if ortho else None, "model_export_seconds": model.get("seconds"),
+        # The exported texture image count (one file per atlas page), counted by step_model()
+        # after the export wrote them; the chunk's texture TYPE count at scan time (almost
+        # always 1) is not the page count, so this is never read from the scan step.
+        "scan_texture_pages": model.get("texture_files"),
         "markers_exported": markers.get("markers_exported"), "markers_in_ortho": markers.get("markers_in_ortho"),
     })
     links = {}

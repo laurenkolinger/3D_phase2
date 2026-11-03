@@ -54,6 +54,10 @@ outputs:
   - dataset: "3D_phase2_vigil_manifest"
     path_template: "${output_folder}/vigil_manifest.json"
     eml: true
+  # 3D_phase2_texture_tone (colour/{readable_id}_tone.json) is drafted at
+  # deploy/descriptors/3D_phase2_texture_tone.yaml, status draft, schema 1.0.0; this entry is added here
+  # at the same deploy turn that copies that descriptor into the live dictionary, not before, because
+  # tests/test_module_yaml_argv.py refuses an output whose dataset has no live descriptor yet.
 
 # Hidden parameters: the driver (or the test-run tool) fills every one; the
 # form never shows them to a person. Each still carries a tooltip for the

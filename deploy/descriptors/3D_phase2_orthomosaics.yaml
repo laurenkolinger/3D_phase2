@@ -1,6 +1,6 @@
 name: 3D_phase2_orthomosaics
-schema_version: "3.0.0"
-last_updated: "2026-10-31"
+schema_version: "3.0.1"
+last_updated: "2026-11-03"
 title: Orthomosaic GeoTIFFs (Voyager 2, full resolution)
 description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Metashape by src/run_phase2.py)
   into the transect''s output folder {SITE}_{T#}_3doutput, which sits beside the processing folder {SITE}_{T#}_3D
@@ -20,7 +20,14 @@ description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Me
   built one. Four bands, 16-bit unsigned: red, green,
   blue and the alpha mask (the frames are 16-bit, and Metashape 2.2.2 exportRaster has no 8-bit setting).
   Measured on MRS_T1_2024_pbl: 0.351 mm native, 17107 by 6186 px, 914 MB, about 8.6 bytes per pixel with
-  overviews; a four-timepoint transect is about 25 GiB.'
+  overviews; a four-timepoint transect is about 25 GiB. Since 3.0.1, when colour_correction.enabled is
+  true, this file carries the survey''s one brightness and contrast correction (src/texture_tone.py,
+  the same curve as the survey''s texture pages, dataset 3D_phase2_hipoly_models): the delivered bytes,
+  and the sha256 vigil_manifest.json records, are the corrected ones. The file Metashape first exported
+  is kept, never deleted, at _superseded/<stamp>/ortho/{readable_id}/ under the output folder; the chosen
+  curve and the measured percentiles are in colour/{readable_id}_tone.json (dataset 3D_phase2_texture_tone)
+  and in the voyager2 row facts (tone_exposure_stops, tone_contrast_factor, tone_held_back, tone_low,
+  tone_median, tone_high).'
 module: 3D_phase2
 dataType: geotiff
 format: tif

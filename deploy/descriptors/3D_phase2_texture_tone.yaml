@@ -1,0 +1,131 @@
+name: 3D_phase2_texture_tone
+schema_version: "1.0.0"
+last_updated: "2026-11-03"
+title: Colour correction record (Voyager 2)
+description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Metashape by src/run_phase2.py,
+  calling tools/texture_tone_apply.py as a subprocess under colour_correction.interpreter) into the
+  transect''s output folder {SITE}_{T#}_3doutput, which sits beside the processing folder {SITE}_{T#}_3D
+  on the Voyager 2 stage and, after the driver''s deposit, on the Shelf.
+
+
+  Path: colour/{readable_id}_tone.json, written atomically, whether the correction finished, was held
+  back by a guard, or failed partway. One curve per survey (src/texture_tone.py: exposure then contrast,
+  the same curve on every colour channel so hue is kept) is measured from the survey''s own texture pages
+  (dataset 3D_phase2_hipoly_models) and applied, unchanged, to every texture page and to the orthomosaic
+  (dataset 3D_phase2_orthomosaics); the file Metashape first exported is kept, never deleted, at
+  _superseded/<stamp>/ under the output folder (the same relative position it held), and the corrected
+  copy takes its place at the original path. A survey is held back (the curve chosen is the identity: no
+  change) when applying any other curve on the grid would break a guard (the brightest colours already
+  at white, the darkest tones already at black, the correction would need to flatten the midtones) or
+  when the survey has no tonal range to correct; a held-back survey still goes through this record with
+  held_back true, and its pages and orthomosaic are still written (through the identity curve) and still
+  kept at _superseded/, not skipped. error is null on success (held back counts as success); on a
+  failure it names what stopped the survey, and pages already corrected before the failure still appear
+  in this record''s pages list, so a retry or a person can see exactly how far the survey got. The chosen
+  curve''s exposure_stops, contrast_factor and held_back also reach the voyager2 row facts as
+  tone_exposure_stops, tone_contrast_factor and tone_held_back, with the measured percentiles as
+  tone_low, tone_median and tone_high, for a reader who does not open this file.'
+module: 3D_phase2
+dataType: log
+format: json
+status: draft
+license: TBD
+keywords:
+- colour
+- tone
+- correction
+- texture
+- orthomosaic
+sources: []
+spatialCoverage: null
+temporalCoverage:
+  start: null
+  end: null
+taxonomicCoverage: []
+contact:
+  name: Lauren K Olinger
+  email: lauren.olinger@uvi.edu
+  orcid: null
+consumers: []
+schema:
+  fields:
+  - name: schema
+    type: string
+    description: '"voyager2-texture-tone/1", this record''s own shape version (tools/texture_tone_apply.py
+      TONE_SCHEMA), distinct from schema_version above.'
+    constraints: {}
+    unit: null
+  - name: written_at
+    type: string
+    description: When this record was written, "YYYY-MM-DD HH:MM AST".
+      Shared definition written-at in the field library (_METADATA/library/definitions/custom/written-at.yaml).
+    constraints: {}
+    unit: null
+  - name: mtl
+    type: string
+    description: Absolute path of the survey's material file (models/{readable_id}/{readable_id}.mtl), whose
+      map_Kd lines name the texture pages this record's curve was measured from and applied to.
+    constraints: {}
+    unit: null
+  - name: ortho
+    type: string
+    description: Absolute path of the survey's delivered orthomosaic, or null when the survey has none (for
+      example when photos were missing and Voyager 2 never built one); the same curve is applied to it as to
+      the texture pages, never measured from it separately.
+    constraints: {}
+    unit: null
+  - name: tool
+    type: object
+    description: 'file and commit: which version of tools/texture_tone_apply.py made this record ("unknown"
+      commit when git could not say).'
+    constraints: {}
+    unit: null
+  - name: threads
+    type: integer
+    description: Decoding and compression threads the subprocess used, 1 to 16 (colour_correction.threads).
+    constraints: {}
+    unit: null
+  - name: before
+    type: object
+    description: The survey's measured ToneStats over its texture pages' valid texels (the empty atlas
+      background excluded): full_scale, texels, valid_texels, low, median, high (luminance at the 1st, 50th
+      and 99th percentile, each a fraction of full scale), shadow_guard, highlight_guard, saturated_fraction,
+      black_fraction. Null when the survey could not be measured at all.
+    constraints: {}
+    unit: null
+  - name: curve
+    type: object
+    description: 'The chosen ToneCurve: exposure_stops (-2 to +2), contrast_factor (0.5 to 2.0, pivoted on
+      mid-grey), bounds_reached (which limit of the search grid the choice sits on, if any), limited_by (which
+      guard kept a better fit from being chosen, if any), slope and black_offset (what the curve implies,
+      rounded). Null when the survey could not be measured at all.'
+    constraints: {}
+    unit: null
+  - name: held_back
+    type: boolean
+    description: True when curve changes nothing (an identity exposure and contrast pair), because every
+      better fit would have broken a guard or the survey has no tonal range; also tone_held_back in the
+      voyager2 row facts. Null when the survey could not be measured at all.
+    constraints: {}
+    unit: null
+  - name: pages
+    type: array
+    description: 'One entry per texture page actually corrected, in MTL order, each {path, superseded, bytes}:
+      path is the delivered page (unchanged location, corrected content), superseded is where Metashape''s
+      original now lives under _superseded/, bytes is the corrected file''s size. Shorter than the survey''s
+      full page count when a later page''s correction failed partway through: every page in this list did
+      finish and was kept.'
+    constraints: {}
+    unit: null
+  - name: ortho_record
+    type: object
+    description: '{path, superseded, bytes} for the orthomosaic, the same shape as one entry of pages; null
+      when ortho was null (no orthomosaic to correct) or when the survey failed before reaching it.'
+    constraints: {}
+    unit: null
+  - name: error
+    type: string
+    description: Null when the survey was corrected (held back counts as corrected); otherwise the reason
+      nothing more was corrected, the same text step2_export.py raises ChunkFailed with.
+    constraints: {}
+    unit: null

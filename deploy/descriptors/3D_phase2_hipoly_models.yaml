@@ -1,0 +1,74 @@
+name: 3D_phase2_hipoly_models
+schema_version: "2.0.2"
+last_updated: "2026-11-03"
+title: Textured OBJ models (Voyager 2)
+description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Metashape by src/run_phase2.py)
+  into the transect''s output folder {SITE}_{T#}_3doutput, which sits beside the processing folder {SITE}_{T#}_3D
+  on the Voyager 2 stage and, after the driver''s deposit, on the Shelf.
+
+
+  Path: models/{readable_id}/{readable_id}.obj with {readable_id}.mtl and one TIFF per texture page ({readable_id}.tif,
+  {readable_id}1.tif, ...). The one model export: the delivery mesh as edited (never decimated again)
+  with the texture pages Voyager 1 built (8192 px, 16-bit), exported by exportModel as ASCII OBJ with
+  UVs and normals, vertex coordinates in the chunk world frame (metres when scaled), the same frame as
+  the markers CSV world columns. The dataset name is kept from the retired hi-poly and lo-poly pair so
+  the atlas and older links still resolve; there is no lo-poly any more. Measured on MRS_T1_2024_pbl:
+  184 MB OBJ for 1.73 million faces (about 106 bytes per face) and four 465 MB texture pages. Since
+  2.0.2, when colour_correction.enabled is true, every texture page carries the survey''s one brightness
+  and contrast correction (src/texture_tone.py, one curve per survey measured from these same pages and
+  shared with the orthomosaic, dataset 3D_phase2_orthomosaics): the delivered pages are the corrected
+  ones. The pages Metashape first exported are kept, never deleted, at
+  _superseded/<stamp>/models/{readable_id}/ under the output folder; the Voyager 2 psx (dataset
+  3D_phase2_output_psx) is not re-corrected, since it saves the chunk''s own mesh and texture as
+  Metashape holds them, so its texture stays the uncorrected one even when the delivered pages are
+  corrected. The chosen curve and the measured percentiles are in
+  colour/{readable_id}_tone.json (dataset 3D_phase2_texture_tone) and in the voyager2 row facts
+  (tone_exposure_stops, tone_contrast_factor, tone_held_back, tone_low, tone_median, tone_high).'
+module: 3D_phase2
+dataType: binary
+format: obj
+status: draft
+license: TBD
+keywords:
+- 3D
+- mesh
+- obj
+- photogrammetry
+- texture
+sources: []
+spatialCoverage: null
+temporalCoverage:
+  start: null
+  end: null
+taxonomicCoverage: []
+contact:
+  name: Lauren K Olinger
+  email: lauren.olinger@uvi.edu
+  orcid: null
+schema:
+  fields:
+  - name: crs
+    type: string
+    description: Local Cartesian metric system (Metashape "Local Coordinates (m)"), the chunk world frame
+      after the manual edit placement; scaled by scale bars, not georeferenced, so there is no EPSG code.
+      Shared definition crs in the field library (_METADATA/library/definitions/custom/crs.yaml).
+    constraints: {}
+    unit: null
+  - name: format
+    type: string
+    description: 'Wavefront OBJ, ASCII (binary: false), with a .mtl material file.'
+    constraints: {}
+    unit: null
+  - name: geometry
+    type: object
+    description: Vertices and triangular faces of the edited delivery mesh, with UV coordinates and per-vertex
+      normals (save_uv, save_normals true; save_colors false).
+    constraints: {}
+    unit: null
+  - name: texture_pages
+    type: array
+    description: One 8192 by 8192 16-bit TIFF per texture page named in the .mtl; the count is scan_texture_pages
+      in the voyager2 row facts. Colour corrected in place (src/texture_tone.py) when colour_correction.enabled
+      is true; the page Metashape first exported is kept at _superseded/<stamp>/models/{readable_id}/.
+    constraints: {}
+    unit: null

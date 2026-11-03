@@ -1,10 +1,18 @@
 name: 3D_phase2_output_psx
-schema_version: "3.0.1"
-last_updated: "2026-10-31"
+schema_version: "3.0.2"
+last_updated: "2026-11-03"
 title: Voyager 2 psx project
 description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Metashape by src/run_phase2.py)
   into the transect''s output folder {SITE}_{T#}_3doutput, which sits beside the processing folder {SITE}_{T#}_3D
   on the Voyager 2 stage and, after the driver''s deposit, on the Shelf.
+
+
+  Since 3.0.2: this saved texture is never colour corrected, even when colour_correction.enabled is true.
+  The correction (src/texture_tone.py) runs after this chunk''s products are already saved to disk and
+  rewrites only the delivered files (ortho/ and models/, datasets 3D_phase2_orthomosaics and
+  3D_phase2_hipoly_models), never the chunk''s own mesh and texture inside Metashape; this psx is a save
+  of that live chunk, so it keeps the texture exactly as Metashape built it. A person who reopens this
+  psx to edit further sees the uncorrected colours.
 
 
   Path: psx/{psx_stem}_voyager2.psx with its {psx_stem}_voyager2.files/ bundle (for MRS_T1: MRS_T1_2023_2025_voyager2.psx).

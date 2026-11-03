@@ -197,6 +197,6 @@ Read `/mnt/rip/vicarius_drive/docs/superpowers/specs/2026-09-26-chain-d-voyager2
 
 - Glossary: [CONTEXT.md](CONTEXT.md) in this clone. Decisions: [docs/adr/](docs/adr/README.md), indexed in its README.
 - Every Metashape call was proven on MRS_T1_2024_pbl (CPU only, Metashape 2.2.2) before this build, and the export over a given region on two MRS_T1 chunks at 5 mm, except the export with no region (each survey's own grid), the preview's `Image.tostring` and `Image.fromstring`, and the raster removal before the psx save (`drop_rasters` in `src/step2_export.py`). Before the next real run, prove them on a copy of a working copy that holds built orthomosaics: open it, remove every chunk's orthomosaic and elevation assets, save to a new path, reopen both, and confirm the new psx holds no raster assets while the old `.files` bundle still holds its orthomosaic and elevation folders and opens with them. Until then a failed removal is a note, the second free-space reading counts the whole bundle, and a real turn's psx over `REAL_TURN_PSX_CAP_GB` fails the run before the driver uploads it; if the old bundle loses its assets, a resumed run rebuilds every orthomosaic.
-- Rules: `/mnt/rip/vicarius_drive/CLAUDE.md` and [CLAUDE.md](CLAUDE.md) in this clone.
+- Developer rules: `/mnt/rip/vicarius_drive/CLAUDE.md` and [`CLAUDE.md`](CLAUDE.md) in this clone.
 
 Lauren Olinger

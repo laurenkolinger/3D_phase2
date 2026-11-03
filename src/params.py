@@ -23,6 +23,10 @@ MIN_PREVIEW_SIDE_PX = 64
 MAX_GPU_MASK = 2 ** 16 - 1
 # The DEM source Voyager 2 rebuilds itself; any other source is exported as built.
 DEM_REBUILT = "model"
+# texture_tone.MAX_THREADS, copied rather than imported: this file is also loaded under the UI venv
+# (tests, run_phase2.py's own launch), which has no numpy, and texture_tone.py imports numpy unconditionally.
+MIN_COLOUR_THREADS = 1
+MAX_COLOUR_THREADS = 16
 
 CHOICES = {
     ("dem", "source"): ("model", "step1_elevation"),
@@ -32,7 +36,8 @@ CHOICES = {
 }
 NON_NEGATIVE = {("min_free_disk_gb",), ("compute", "min_available_gb"), ("dem", "resolution_mm"),
                 ("orthomosaic", "resolution_mm")}
-POSITIVE = {("output_estimate_gb_per_timepoint",), ("working_estimate_gb_per_timepoint",), ("psx", "upload_cap_gb")}
+POSITIVE = {("output_estimate_gb_per_timepoint",), ("working_estimate_gb_per_timepoint",), ("psx", "upload_cap_gb"),
+           ("colour_correction", "timeout_s")}
 GB = 1_000_000_000
 
 
@@ -103,6 +108,13 @@ def _validate(params: dict, path: Path) -> None:
         raise ParamsError(f"{path}: dem.resolution_mm sets the pixel size of the DEM Voyager 2 rebuilds; with "
                           f"dem.source {dem['source']} the DEM is exported exactly as Voyager 1 built it, so "
                           f"dem.resolution_mm must stay 0")
+    colour = params["colour_correction"]
+    threads = colour["threads"]
+    if isinstance(threads, bool) or not isinstance(threads, int) or not MIN_COLOUR_THREADS <= threads <= MAX_COLOUR_THREADS:
+        raise ParamsError(f"{path}: colour_correction.threads must be a whole number from "
+                          f"{MIN_COLOUR_THREADS} to {MAX_COLOUR_THREADS}")
+    if not isinstance(colour["interpreter"], str) or not colour["interpreter"].strip():
+        raise ParamsError(f"{path}: colour_correction.interpreter must be the path of a python interpreter")
 
 
 def run_estimate_bytes(params: dict, timepoints: int) -> int:

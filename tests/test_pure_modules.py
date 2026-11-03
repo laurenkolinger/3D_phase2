@@ -76,6 +76,41 @@ def test_row_facts_leaves_the_texture_page_count_null_without_a_model_export():
     assert facts["scan_texture_pages"] is None
 
 
+# -- row facts' colour correction -------------------------------------------------
+
+def test_row_facts_reads_the_tone_curve_and_measured_percentiles():
+    """A corrected survey's exposure, contrast, held-back flag and measured percentiles become facts."""
+    result = {"scan": {}, "steps": {"colour_correction": {
+        "curve": {"exposure_stops": 0.3, "contrast_factor": 1.2, "bounds_reached": [], "limited_by": []},
+        "held_back": False, "before": {"low": 0.05, "median": 0.3, "high": 0.8}}}}
+    facts, _links, units = tally.row_facts(result, "ref", (None, 0), {"facts": {}})
+    assert facts["tone_exposure_stops"] == 0.3 and facts["tone_contrast_factor"] == 1.2
+    assert facts["tone_held_back"] is False
+    assert (facts["tone_low"], facts["tone_median"], facts["tone_high"]) == (0.05, 0.3, 0.8)
+    # no unit entry: the registry's FACT_UNITS is a fixed set ("", "s", "GB", "count") and "stops" is
+    # none of them, the same reason dem_resolution_mm carries no unit either.
+    assert "tone_exposure_stops" not in units
+
+
+def test_row_facts_leaves_the_tone_facts_null_without_colour_correction():
+    """colour_correction switched off (or not yet run): every tone_* fact is null, not a KeyError."""
+    result = {"scan": {}, "steps": {}}
+    facts, _links, _units = tally.row_facts(result, "ref", (None, 0), {"facts": {}})
+    assert facts["tone_exposure_stops"] is None and facts["tone_contrast_factor"] is None
+    assert facts["tone_held_back"] is None
+    assert (facts["tone_low"], facts["tone_median"], facts["tone_high"]) == (None, None, None)
+
+
+def test_row_facts_reads_a_held_back_tone_curve():
+    """A held-back survey (an identity curve) still carries its exposure/contrast (0 and 1) and the flag."""
+    result = {"scan": {}, "steps": {"colour_correction": {
+        "curve": {"exposure_stops": 0.0, "contrast_factor": 1.0, "bounds_reached": [], "limited_by": ["no_tonal_range"]},
+        "held_back": True, "before": {"low": 0.5, "median": 0.5, "high": 0.5}}}}
+    facts, _links, _units = tally.row_facts(result, "ref", (None, 0), {"facts": {}})
+    assert facts["tone_exposure_stops"] == 0.0 and facts["tone_contrast_factor"] == 1.0
+    assert facts["tone_held_back"] is True
+
+
 # -- markers --------------------------------------------------------------------
 
 def _tfw(tmp_path, text):

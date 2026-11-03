@@ -204,7 +204,9 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
     """
     scan, ortho, dem, model = (result.get("scan", {}), _step(result, "ortho"), _step(result, "dem_export"),
                                _step(result, "model_export"))
-    markers = _step(result, "markers")
+    markers, colour = _step(result, "markers"), _step(result, "colour_correction")
+    curve = colour.get("curve") if isinstance(colour.get("curve"), dict) else None
+    before = colour.get("before") if isinstance(colour.get("before"), dict) else None
     facts = {k: scan.get(k) for k in ("scan_scale_class", "scale_error_mm", "scale_error_pct", "scale_bars",
                                       "scale_error_ppm", "scan_area_m2", "mesh_triangles",
                                       "scan_dem_mm_per_pix")}
@@ -226,6 +228,17 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
         # always 1) is not the page count, so this is never read from the scan step.
         "scan_texture_pages": model.get("texture_files"),
         "markers_exported": markers.get("markers_exported"), "markers_in_ortho": markers.get("markers_in_ortho"),
+        # The survey's one brightness and contrast correction (src/texture_tone.py, applied by
+        # tools/texture_tone_apply.py): null when colour_correction is switched off. tone_held_back is
+        # true when the chosen curve changes nothing (a guard would otherwise be broken, or the survey
+        # has no tonal range); the full curve and measured percentiles live in tone.json beside the
+        # delivered files (colour/<id>_tone.json), not fully duplicated here.
+        "tone_exposure_stops": curve["exposure_stops"] if curve else None,
+        "tone_contrast_factor": curve["contrast_factor"] if curve else None,
+        "tone_held_back": colour.get("held_back"),
+        "tone_low": before.get("low") if before else None,
+        "tone_median": before.get("median") if before else None,
+        "tone_high": before.get("high") if before else None,
     })
     links = {}
     for key, (step_name, field) in LINK_KEYS.items():
@@ -240,6 +253,9 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
     units.update({k: "GB" for k in ("dem_gb", "ortho_gb", "models_gb", "psx_gb")})
     units.update({k: "s" for k in ("dem_export_seconds", "ortho_seconds", "model_export_seconds",
                                    "psx_save_seconds")})
+    # tone_exposure_stops, tone_contrast_factor and the tone_* percentiles carry no entry here: the
+    # registry's FACT_UNITS is the fixed set ("", "s", "GB", "count") and "stops" is none of them,
+    # the same reason dem_resolution_mm and the scale_error_* facts beside them carry no unit either.
     units = {k: v for k, v in units.items() if k in facts}
     return facts, links, units
 

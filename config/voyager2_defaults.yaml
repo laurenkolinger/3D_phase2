@@ -35,6 +35,17 @@ voyager2:
     save_uv: true
     save_normals: true
     save_colors: false
+  # Lauren's ruling of 2026-10-31: the brightness and contrast correction comes first, before anything
+  # reads the texture or the orthomosaic. step2_export.py runs inside Metashape's own Python 3.9, which
+  # has no tifffile, so the measuring and the TIFF rewriting (tools/texture_tone_apply.py) always run as
+  # a subprocess under this interpreter, never imported here. Default false, like Voyager 2 runs
+  # themselves staying switched off until this ships (the plan's "Then" section): the module default is
+  # the safe one, and the W2 deploy step's voyagerparams version file is where this turns on for real.
+  colour_correction:
+    enabled: false                     # true runs the correction; false leaves every texture page and the orthomosaic exactly as Metashape exported them
+    interpreter: /home/bizon/anaconda3/envs/vicarius-vanguard/bin/python  # has numpy, tifffile and imagecodecs; a run fails loudly if this is not installed
+    threads: 8                         # decoding and compression threads the subprocess uses, 1 to 16
+    timeout_s: 21600                   # longest the subprocess may run for one survey before the survey fails (6 hours; a many-GB orthomosaic is slow to re-encode)
   report:
     enabled: true
   preview:

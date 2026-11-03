@@ -5,21 +5,36 @@ Purpose: The Metashape half of Voyager 2. Opens a transect's edited psx
     the edited mesh and exports, each on that survey's own native grid and
     extent with no region or resolution imposed, the DEM, the full
     resolution orthomosaic (one BigTIFF, never blocks), the textured OBJ,
-    the markers CSV, the Metashape report and a preview cropped to the
-    model; then saves the Voyager 2 psx (the edited model and markers; the
-    orthomosaic and DEM assets only when psx.keep_ortho_and_dem is true)
-    into the output folder. It never writes the registry: every number goes
-    into a per-chunk result file and an event line that run_phase2.py (the
+    the markers CSV, the Metashape report, the survey's one brightness and
+    contrast correction applied to the texture pages and the orthomosaic in
+    place, and a preview cropped to the model and carrying that same
+    correction; then saves the Voyager 2 psx (the edited model and markers,
+    as Metashape itself holds them, uncorrected; the orthomosaic and DEM
+    assets only when psx.keep_ortho_and_dem is true) into the output
+    folder. It never writes the registry: every number goes into a
+    per-chunk result file and an event line that run_phase2.py (the
     parent) turns into registry writes.
 Inputs: one argument, the plan JSON run_phase2.py writes (see load_plan):
     metashape -r step2_export.py -platform offscreen <plan.json>
 Outputs: the output folder's dems/, ortho/, models/, markers/, reports/,
-    previews/ and psx/ products; logs/step2_results/<id>.json per chunk and
-    _run_state.json for resume; event lines on stdout. Exit 0 when every
-    chunk completed, 42 when paused at a chunk boundary, 3 when refused
-    before any work, 1 when any chunk failed or the disk ran short.
+    previews/, colour/ and psx/ products; logs/step2_results/<id>.json per
+    chunk and _run_state.json for resume; event lines on stdout. Exit 0
+    when every chunk completed, 42 when paused at a chunk boundary, 3 when
+    refused before any work, 1 when any chunk failed or the disk ran short.
 
-Runs in Metashape's own Python 3.9: stdlib and this folder's pure modules only.
+Runs in Metashape's own Python 3.9: stdlib and this folder's pure
+modules; these never import anything else at module load. The colour
+correction's curve and statistics (texture_tone.py's tone_lut and
+apply_tone, used here only for the small preview raster) need numpy,
+which Metashape's own Python carries, so _colour_backend imports numpy
+and texture_tone lazily, on first use, rather than at the top of this
+file: this file is also imported by the fake-Metashape test suite's own
+Python, which has neither, and that suite never calls the one method
+that needs them. Reading or writing a full-resolution TIFF needs
+tifffile and imagecodecs too, which Metashape's own Python does not
+have, so that heavier work (texture_tone_apply.py) always runs as a
+subprocess under a separate interpreter (colour_correction.interpreter),
+never imported here or anywhere this file runs.
 """
 from __future__ import annotations
 
@@ -75,6 +90,20 @@ PREVIEW_TMP_STEM = ".preview_tmp"
 PREVIEW_CHANNELS = "RGB"
 PREVIEW_DATA_TYPE = "U8"
 WORLD_SUFFIX = ".tfw"
+# The colour correction step: tools/texture_tone_apply.py (sibling of this
+# folder) does the measuring and the TIFF reading and writing, under the
+# interpreter colour_correction.interpreter names (never this one, which
+# lacks tifffile); this file only shells out to it and reads back its
+# tone.json. The small preview raster is corrected here directly instead,
+# through texture_tone's own pure-numpy tone_lut and apply_tone.
+COLOUR_JSON_SUBDIR = "colour"
+COLOUR_APPLY_SCRIPT_REL = os.path.join("tools", "texture_tone_apply.py")
+COLOUR_PREVIEW_CHANNELS = "RGBA"
+# numpy dtype names, not numpy objects: this file may be imported where numpy is not (see _colour_backend).
+COLOUR_PREVIEW_DTYPE_NAMES = {"U8": "uint8", "U16": "uint16"}
+# How much of a failed subprocess's stderr to carry into a ChunkFailed
+# message; enough to show the real reason without flooding the console.
+COLOUR_STDERR_TAIL_CHARS = 4000
 # A psx bundle keeps each chunk's assets at <bundle>/<chunk>/<frame>/<asset>/
 # (MRS_T1: 0/0/orthomosaic/, 0/0/elevation/, 0/0/model/). These two asset
 # folders held 932.6 GB of the 939 GB psx the MRS_T1 test run saved.
@@ -106,6 +135,40 @@ class ChunkFailed(RuntimeError):
 
 class Paused(RuntimeError):
     """The pause sentinel appeared; the run stops at a chunk boundary."""
+
+
+_colour_numpy = None
+_colour_texture_tone = None
+
+
+def _colour_backend() -> tuple:
+    """Import numpy and texture_tone on first use; cached after that.
+
+    Metashape's own Python always has numpy, so this never actually fails
+    there; the import stays inside a function, rather than at the top of
+    this file, only because this file is also imported by the
+    fake-Metashape test suite's own Python, which has neither, and that
+    suite never calls the one method (Exporter._apply_curve_to_raw) that
+    needs this.
+
+    Returns:
+        (numpy module, texture_tone module).
+
+    Raises:
+        ChunkFailed: naming this interpreter, when either cannot be
+            imported (this would mean Metashape's own Python has changed
+            underneath Voyager 2, since it ships numpy itself).
+    """
+    global _colour_numpy, _colour_texture_tone
+    if _colour_numpy is None:
+        try:
+            import numpy
+            import texture_tone
+        except ImportError as exc:
+            raise ChunkFailed(f"the colour-corrected preview needs numpy, which this Python "
+                              f"({sys.executable}) does not have: {exc}") from exc
+        _colour_numpy, _colour_texture_tone = numpy, texture_tone
+    return _colour_numpy, _colour_texture_tone
 
 
 def load_plan(path: str) -> dict:
@@ -551,6 +614,23 @@ class Exporter:
         files = step.get("files") or {}
         return bool(files) and all(os.path.exists(p) and os.path.getsize(p) == size for p, size in files.items())
 
+    def _resync_sibling_file_size(self, result: dict, step_name: str, path: str, size: int) -> None:
+        """Update one path's recorded size in another step's own "files" dict, in place.
+
+        The colour correction step rewrites files that step_model and
+        step_ortho already recorded (with their pre-correction sizes) for
+        product_ok's own reuse check. Re-encoding a corrected page rarely
+        keeps the exact byte count, so without this, step_model's or
+        step_ortho's own product_ok would see a size mismatch on every
+        later "ours" or "same_edit" resume and redo the export, which would
+        overwrite the correction and make colour_correction redo its work
+        too. This keeps both steps' own reuse check valid for what is
+        actually on disk now.
+        """
+        files = result.get("steps", {}).get(step_name, {}).get("files")
+        if isinstance(files, dict) and path in files:
+            files[path] = size
+
     def build_dem(self, readable_id: str, chunk, mode: str) -> dict:
         """Rebuild the chunk's DEM from its edited mesh (or take Voyager 1's), then checkpoint the working copy.
 
@@ -652,6 +732,101 @@ class Exporter:
         return {"path": path, "seconds": round(now_s() - started, 1), "files": files,
                 "texture_files": len(textures)}
 
+    def _read_tone_json(self, tone_json: str, readable_id: str, done) -> dict:
+        """The colour correction subprocess's tone.json.
+
+        Parameters:
+            done: the subprocess.run result, read for its exit code and
+                stderr when tone.json was never written.
+
+        Raises:
+            ChunkFailed: when the file does not exist (the subprocess
+                exited before reaching its own error handling) or is not
+                valid JSON.
+        """
+        if not os.path.exists(tone_json):
+            tail = (done.stderr or "")[-COLOUR_STDERR_TAIL_CHARS:] or "(no output on stderr)"
+            raise ChunkFailed(f"colour correction of {readable_id} exited {done.returncode} without writing "
+                              f"{tone_json}: {tail}")
+        try:
+            with open(tone_json, encoding="utf-8") as handle:
+                return json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise ChunkFailed(f"colour correction of {readable_id} wrote {tone_json}, which cannot be "
+                              f"read: {exc}") from exc
+
+    def step_colour_correction(self, readable_id: str, ortho, result: dict) -> dict:
+        """Measure and apply the survey's one brightness and contrast correction, as a subprocess.
+
+        One curve is measured from this chunk's delivered texture pages
+        (src/texture_tone.py, run by tools/texture_tone_apply.py) and
+        applied to every page and, when `ortho` names one, to the
+        delivered orthomosaic; the file Metashape exported is kept at
+        _superseded/ under the output folder (images are never deleted)
+        and the corrected copy takes its place. step_model's and
+        step_ortho's own recorded file sizes are kept in step with what
+        this rewrites (_resync_sibling_file_size), so a later resume does
+        not redo either export only because this step changed their byte
+        counts.
+
+        step2_export.py runs inside Metashape's own Python 3.9, which has
+        no tifffile, so the measuring and the TIFF reading and writing
+        happen in a separate process under colour_correction.interpreter
+        (the vicarius-vanguard conda environment by default); this method
+        only builds that command, runs it, and reads back its tone.json.
+
+        Returns:
+            {"tone_json", "files" (the corrected files and their new
+            sizes, read by this step's own product_ok on a later resume),
+            "curve", "held_back", "before", "seconds"}, or, when
+            colour_correction.enabled is false, {"enabled": False, "note",
+            "files": {}} with no subprocess run.
+
+        Raises:
+            ChunkFailed: when the configured interpreter is not installed,
+                the subprocess cannot be started or times out, or it exits
+                reporting it could not correct the survey.
+        """
+        settings = self.params["colour_correction"]
+        if not settings["enabled"]:
+            return {"enabled": False, "files": {},
+                    "note": "colour correction is switched off (colour_correction.enabled is false)"}
+        interpreter = settings["interpreter"]
+        if not os.path.isfile(interpreter):
+            raise ChunkFailed(f"colour correction of {readable_id} needs the interpreter {interpreter}, which "
+                              f"is not installed; install the vicarius-vanguard conda environment or point "
+                              f"colour_correction.interpreter at one that has numpy, tifffile and imagecodecs")
+        script = os.path.join(os.path.dirname(HERE), COLOUR_APPLY_SCRIPT_REL)
+        mtl = os.path.join(self.out, "models", readable_id, readable_id + ".mtl")
+        tone_json = os.path.join(self.out, COLOUR_JSON_SUBDIR, readable_id + "_tone.json")
+        command = [interpreter, script, "--mtl", mtl, "--output-root", self.out, "--tone-json", tone_json,
+                  "--threads", str(settings["threads"])]
+        if ortho:
+            command += ["--ortho", ortho["path"]]
+        started = now_s()
+        try:
+            done = subprocess.run(command, capture_output=True, text=True, timeout=settings["timeout_s"])
+        except subprocess.TimeoutExpired as exc:
+            raise ChunkFailed(f"colour correction of {readable_id} did not finish within "
+                              f"{settings['timeout_s']} seconds ({interpreter})") from exc
+        except OSError as exc:
+            raise ChunkFailed(f"colour correction of {readable_id} could not be started "
+                              f"({interpreter}): {exc}") from exc
+        record = self._read_tone_json(tone_json, readable_id, done)
+        if record.get("error"):
+            raise ChunkFailed(f"colour correction of {readable_id} failed: {record['error']}")
+        files = {}
+        for page in record.get("pages") or []:
+            files[page["path"]] = page["bytes"]
+            self._resync_sibling_file_size(result, "model_export", page["path"], page["bytes"])
+        ortho_record = record.get("ortho_record")
+        if ortho_record:
+            files[ortho_record["path"]] = ortho_record["bytes"]
+            self._resync_sibling_file_size(result, "ortho", ortho_record["path"], ortho_record["bytes"])
+        return {"tone_json": tone_json, "files": files, "curve": record.get("curve"),
+                "held_back": record.get("held_back"), "before": record.get("before"),
+                "seconds": round(now_s() - started, 1)}
+
     def step_markers(self, readable_id: str, chunk, ortho) -> dict:
         """Write the markers CSV: chunk and world coordinates, and orthomosaic pixels from its world file."""
         matrix = chunk.transform.matrix
@@ -724,8 +899,47 @@ class Exporter:
         shutil.copy2(source, target)
         return {"path": target, "files": {target: os.path.getsize(target)}}
 
-    def preview_samples(self, tmp: str, readable_id: str) -> tuple:
+    def _apply_curve_to_raw(self, raw: bytes, width: int, height: int, channels: str, data_type: str,
+                            curve: dict) -> bytes:
+        """`raw` with a survey's colour curve applied to its red, green and blue samples.
+
+        Builds the lookup table texture_tone.tone_lut uses for the
+        delivered texture pages and the orthomosaic (the survey's own
+        exposure_stops and contrast_factor) and applies it with
+        texture_tone.apply_tone, so the preview carries the same
+        correction the delivered files do. Alpha and background samples
+        are unaffected. Needs only numpy, which Metashape's own Python
+        carries; texture_tone's TIFF reading and writing (which need
+        tifffile and imagecodecs) are never reached from here.
+
+        Raises:
+            ChunkFailed: when numpy cannot be imported here (_colour_backend).
+            texture_tone.ToneError: for a channel layout other than RGBA
+                (the only one Metashape's own preview export writes) or a
+                data type other than U8 or U16.
+        """
+        np, tt = _colour_backend()
+        if channels != COLOUR_PREVIEW_CHANNELS:
+            raise tt.ToneError(f"the preview's channels are {channels!r}; only "
+                               f"{COLOUR_PREVIEW_CHANNELS} can be colour corrected")
+        dtype_name = COLOUR_PREVIEW_DTYPE_NAMES.get(data_type)
+        if dtype_name is None:
+            raise tt.ToneError(f"the preview's samples are {data_type!r}; only "
+                               f"{', '.join(COLOUR_PREVIEW_DTYPE_NAMES)} can be colour corrected")
+        array = np.frombuffer(raw, dtype=getattr(np, dtype_name)).reshape(height, width, len(channels))
+        lut = tt.tone_lut(curve["exposure_stops"], curve["contrast_factor"], array.dtype)
+        return tt.apply_tone(array, lut).tobytes()
+
+    def preview_samples(self, tmp: str, readable_id: str, curve: dict = None) -> tuple:
         """Read the coarse export at `tmp` into (8-bit RGB bytes cropped to the model, the crop Box, the image).
+
+        `curve` (a colour_correction step's "curve", or None) is applied to
+        the raw samples first when given, so the preview shows the same
+        correction the delivered orthomosaic carries; Metashape's own
+        re-export at `tmp` comes from the chunk's live orthomosaic asset,
+        which the correction never touches (only the delivered file was
+        rewritten), so without this the preview would show the
+        uncorrected colours.
 
         Raises:
             preview.PreviewError: when the export holds no valid pixel, or
@@ -734,12 +948,14 @@ class Exporter:
         image = self.ms.Image.open(tmp)
         raw = image.tostring()
         width, height, channels, data_type = int(image.width), int(image.height), image.channels, image.data_type
+        if curve:
+            raw = self._apply_curve_to_raw(raw, width, height, channels, data_type, curve)
         box = preview.valid_box(raw, width, height, channels, data_type)
         if box is None:
             raise preview.PreviewError(f"the orthomosaic of {readable_id} holds no valid pixel to preview")
         return preview.rgb8_crop(raw, width, height, channels, data_type, box), box, image
 
-    def step_preview(self, readable_id: str, chunk, ortho) -> dict:
+    def step_preview(self, readable_id: str, chunk, ortho, colour: dict = None) -> dict:
         """An 8-bit JPEG of the orthomosaic cropped to the model, with the .jgw world file of the crop.
 
         The orthomosaic is exported once more on its own extent at the
@@ -747,6 +963,10 @@ class Exporter:
         preview.max_side_px; the picture is cut to the bounding box of the
         pixels its alpha marks valid and converted to 8 bits by
         preview.rgb8_crop, which keeps each 16-bit sample's high byte.
+        `colour` is the chunk's colour_correction step record (or None);
+        when it carries a "curve", that curve is applied before the crop
+        (preview_samples), so the preview matches the corrected delivered
+        orthomosaic.
         """
         side = self.params["preview"]["max_side_px"]
         resolution = preview.preview_resolution(ortho["resolution_m"], ortho["width_px"], ortho["height_px"], side)
@@ -754,9 +974,10 @@ class Exporter:
         tmp = os.path.join(folder, f"{PREVIEW_TMP_STEM}_{readable_id}.tif")
         tmp_stem = os.path.splitext(tmp)[0]
         self.export_raster(chunk, tmp, self.ms.DataSource.OrthomosaicData, save_alpha=True, resolution=resolution)
+        curve = colour.get("curve") if colour else None
         try:
             tfw = markers_out.read_tfw(tmp_stem + WORLD_SUFFIX)
-            rgb, box, image = self.preview_samples(tmp, readable_id)
+            rgb, box, image = self.preview_samples(tmp, readable_id, curve)
         finally:
             for leftover in (tmp, tmp_stem + WORLD_SUFFIX, tmp_stem + ".prj"):
                 if os.path.exists(leftover):
@@ -794,9 +1015,10 @@ class Exporter:
         """Every product of one chunk; the working copy saved at the end.
 
         The order: the DEM, then the colour products (the orthomosaic and
-        the textured model), then everything derived from them (the
-        markers, the reports and the preview), so a step that changes the
-        colour products' files finishes before anything reads them.
+        the textured model), then the one colour correction every survey
+        gets, then everything that reads the colour products (the
+        markers, the reports and the preview), so the correction finishes
+        before anything downstream sees the files it rewrites.
         """
         result = self.load_result(readable_id)
         if mode == "fresh":
@@ -815,12 +1037,15 @@ class Exporter:
         else:
             ortho = self.run_step(result, "ortho", readable_id, lambda: self.step_ortho(readable_id, chunk, mode), mode)
         self.run_step(result, "model_export", readable_id, lambda: self.step_model(readable_id, chunk), mode)
+        colour = self.run_step(result, "colour_correction", readable_id,
+                               lambda: self.step_colour_correction(readable_id, ortho, result), mode)
         self.run_step(result, "markers", readable_id, lambda: self.step_markers(readable_id, chunk, ortho), mode)
         self.run_step(result, "report", readable_id, lambda: self.step_report(readable_id, chunk, ortho), mode)
         self.run_step(result, "manual_edit_report", readable_id, lambda: self.step_manual_edit_report(readable_id), mode,
                       stage="report")
         if ortho:
-            self.run_step(result, "preview", readable_id, lambda: self.step_preview(readable_id, chunk, ortho), mode)
+            self.run_step(result, "preview", readable_id,
+                          lambda: self.step_preview(readable_id, chunk, ortho, colour), mode)
         self.save_working_copy()
         result["complete"] = ortho is not None
         self.save_result(result)

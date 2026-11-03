@@ -18,9 +18,12 @@ import pytest
 CLONE = Path(__file__).resolve().parents[1]
 FILES = sorted(p for d in ("src", "tools", "tests") for p in (CLONE / d).rglob("*.py"))
 # The files step2_export.py imports inside Metashape's own Python 3.9, plus
-# tools/probe_own_extent.py, which Metashape also runs via -r.
+# tools/probe_own_extent.py, which Metashape also runs via -r. texture_tone.py
+# joined this list in W3b: step_preview imports it for the pure-numpy curve
+# (tone_lut, apply_tone), which needs no tifffile or imagecodecs; its TIFF
+# reading and writing, which does, is never reached from inside Metashape.
 METASHAPE_SIDE = ("step2_export.py", "events.py", "measures.py", "markers_out.py", "space_check.py",
-                  "tiff_check.py", "fileio.py", "raster_extent.py", "preview.py")
+                  "tiff_check.py", "fileio.py", "raster_extent.py", "preview.py", "texture_tone.py")
 TOOLS_METASHAPE_SIDE = ("probe_own_extent.py",)
 RETIRED_MOUNT = "/mnt/" + "vicarius_drive"
 # src/gpu_claim.py is a verbatim copy of the platform's reference client

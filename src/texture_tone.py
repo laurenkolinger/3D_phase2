@@ -19,23 +19,64 @@ Inputs: texture pages (8- or 16-bit RGB or RGBA TIFF, strips or tiles, the
 Outputs: ToneStats (what a survey measures), ToneCurve (the exposure and
     contrast chosen and the limits that held it back), lookup tables, and
     adjusted TIFF copies written only to the destination a caller names.
-Environment: numpy, tifffile and imagecodecs, all present in the conda
-    environment /home/bizon/anaconda3/envs/vicarius-vanguard. Nothing that
-    runs inside Metashape imports this file.
+Environment: the curve and statistics (tone_lut, ToneCurve, ToneStats,
+    apply_tone, valid_mask, luminance, to_8bit, valid_bounding_box) need only
+    numpy, so this module imports cleanly anywhere numpy is present,
+    including Metashape's own Python 3.9 (step2_export.py's preview step
+    applies a survey's already-chosen curve there, in memory, without
+    reading or writing any TIFF). Reading and writing TIFF pages
+    (RasterReader, write_toned_tiff and everything that calls them) needs
+    tifffile and imagecodecs too; those two are imported lazily, on first
+    use, by _tiff_backend, and are only ever present in the conda
+    environment /home/bizon/anaconda3/envs/vicarius-vanguard. Metashape's
+    own Python never reaches that lazy import.
 """
 from __future__ import annotations
 
 import os
 import re
+import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-import imagecodecs
 import numpy as np
-import tifffile
+
+_tifffile = None
+_imagecodecs = None
+
+
+def _tiff_backend() -> tuple:
+    """Import tifffile and imagecodecs on first use; cached after that.
+
+    Most of this module (the curve, the statistics, apply_tone) is plain
+    numpy and works in any Python that has numpy, Metashape's own included.
+    Only reading and writing TIFF pages needs tifffile and imagecodecs, so
+    that import is deferred to here instead of running at module load,
+    where it would make the whole module unimportable inside Metashape.
+
+    Returns:
+        (tifffile module, imagecodecs module).
+
+    Raises:
+        ToneError: naming this interpreter and the environment that has
+            both packages, when either cannot be imported.
+    """
+    global _tifffile, _imagecodecs
+    if _tifffile is None:
+        try:
+            import imagecodecs as _ic
+            import tifffile as _tf
+        except ImportError as exc:
+            raise ToneError(
+                f"reading or writing a TIFF page needs tifffile and imagecodecs, which this Python "
+                f"({sys.executable}) does not have; run this step under an interpreter that has them, for "
+                f"example the vicarius-vanguard conda environment") from exc
+        _tifffile, _imagecodecs = _tf, _ic
+    return _tifffile, _imagecodecs
+
 
 # -- the curve --------------------------------------------------------------------------------------
 # VIGIL's sliders run from -3 to +3 stops and from 0.5 to 2.0 contrast (tagfab/gui/compare.py, the
@@ -751,8 +792,9 @@ class RasterReader:
         self.path = Path(path)
         if not self.path.is_file():
             raise ToneError(f"{self.path} is not a file")
+        self._tifffile, _ = _tiff_backend()
         try:
-            self._tif = tifffile.TiffFile(self.path)
+            self._tif = self._tifffile.TiffFile(self.path)
         except DECODE_ERRORS as exc:
             raise ToneError(f"{self.path} cannot be opened as a TIFF ({type(exc).__name__}: {exc})") from exc
         try:
@@ -779,7 +821,7 @@ class RasterReader:
         if not levels:
             raise ToneError(f"{self.path} holds no image")
         for page in levels:
-            if not isinstance(page, tifffile.TiffPage):
+            if not isinstance(page, self._tifffile.TiffPage):
                 raise ToneError(f"{self.path} stores a level as a frame of another page, which this step does not read")
         return levels
 
@@ -930,6 +972,7 @@ def _adjusted_bands(windows: _PageWindows, lut: np.ndarray, page_number: int,
 def _strip_bytes(windows: _PageWindows, lut: np.ndarray, page_number: int,
                  observer: Optional[Callable]) -> Iterator[bytes]:
     """Yield the LZW-compressed strips of one adjusted page in order, compressing in parallel."""
+    _, imagecodecs = _tiff_backend()
     rows = windows.info.segment_rows
     little_endian = windows.info.dtype.newbyteorder(OUTPUT_BYTEORDER)
     with ThreadPoolExecutor(windows.threads) as pool:
@@ -973,6 +1016,7 @@ def _check_written(part: Path, expected: list) -> None:
     Raises:
         ToneError when the file cannot be read back or a page differs.
     """
+    tifffile, _ = _tiff_backend()
     try:
         with tifffile.TiffFile(part) as written:
             found = [(int(p.imagelength), int(p.imagewidth), int(p.samplesperpixel), np.dtype(p.dtype))
@@ -1008,6 +1052,7 @@ def write_toned_tiff(source: object, destination: object, lut: np.ndarray, *, th
     """
     source_path, destination_path = Path(source), Path(destination)
     check_threads(threads)
+    tifffile, _ = _tiff_backend()
     if not destination_path.parent.is_dir():
         raise ToneError(f"the folder of {destination_path} does not exist")
     if destination_path.exists() and source_path.exists() and os.path.samefile(source_path, destination_path):

@@ -358,6 +358,41 @@ def test_a_psx_with_two_chunks_of_one_label_is_refused(real):
     assert f"two chunks labelled {FIRST}" in _run_notes(real, FIRST)
 
 
+# -- a failure or a refusal never leaves a run-state step running -----------------------------------------
+
+
+def _steps(world) -> dict:
+    """The run folder's project.json "steps" object, {step number: {"name", "status"}}."""
+    return json.loads((world.run_dir / "project.json").read_text())["steps"]
+
+
+def test_a_refusal_before_scanning_fails_the_step_that_was_running_not_a_fabricated_one(real):
+    """A psx refused before any chunk is scanned fails step 1, the one actually running; step 3,
+    never reached, is left alone instead of fabricated as the failure (plan W1 item 5)."""
+    _edit_psx(real, lambda chunks: chunks[1].update(label=FIRST))
+    assert fake_project.run_real(real) == 3
+    steps = _steps(real)
+    assert steps["1"]["status"] == "failed"
+    assert "3" not in steps
+
+
+def test_an_exception_raised_before_tally_fails_the_step_that_was_running(real, monkeypatch):
+    """An exception out of the orchestrator's own event handling, raised while step 1 reads
+    running and before tally() ever sets step 3 running, fails step 1, not a fabricated step 3."""
+    original_stage = run_phase2.registry_client.stage
+
+    def _boom(rid, stage):
+        if stage == "scanning":
+            raise RuntimeError("registry unreachable")
+        return original_stage(rid, stage)
+
+    monkeypatch.setattr(run_phase2.registry_client, "stage", _boom)
+    assert fake_project.run_real(real) == 1
+    steps = _steps(real)
+    assert steps["1"]["status"] == "failed"
+    assert "3" not in steps
+
+
 def test_a_subset_run_measures_the_spread_against_the_last_chunk_of_the_psx(world):
     assert fake_project.run_cli(world) == 0
     argv = world.argv()

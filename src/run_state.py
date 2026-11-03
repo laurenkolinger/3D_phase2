@@ -61,6 +61,30 @@ def _read(path: str, run_dir: str) -> dict:
     return stub(run_dir, os.path.basename(run_dir), "")
 
 
+def running_step(run_dir: str) -> str | None:
+    """The key of the one step project.json marks "running", or None when none is.
+
+    Read without the lock: a caller uses this right before its own locked
+    write (run_phase2.py's finish(), to close out whichever step a failure
+    or a refusal left running instead of always assuming the last one), so
+    a stale read only risks naming the step the very next stage event would
+    have picked anyway.
+
+    Parameters:
+        run_dir: the run folder holding project.json.
+    """
+    path = os.path.join(run_dir, PROJECT_JSON)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    for key, info in (data.get("steps") or {}).items():
+        if isinstance(info, dict) and info.get("status") == "running":
+            return key
+    return None
+
+
 def update_project_json(run_dir: str, steps=None, access=None, **changes) -> dict:
     """Apply changes to project.json under its lock and stamp updated_at.
 

@@ -238,6 +238,19 @@ def test_project_json_steps_access_and_a_corrupt_file(tmp_path, capsys):
         run_state.update_project_json(str(tmp_path), steps={1: "exploded"})
 
 
+def test_running_step_finds_the_one_step_marked_running(tmp_path):
+    run_state.update_project_json(str(tmp_path), steps={1: "done", 2: "running"})
+    assert run_state.running_step(str(tmp_path)) == "2"
+
+
+def test_running_step_is_none_with_nothing_running_or_a_missing_or_corrupt_file(tmp_path):
+    run_state.update_project_json(str(tmp_path), steps={1: "done"})
+    assert run_state.running_step(str(tmp_path)) is None  # every step pending or done
+    assert run_state.running_step(str(tmp_path / "no_such_dir")) is None  # no project.json there
+    (tmp_path / "project.json").write_text("{not json")
+    assert run_state.running_step(str(tmp_path)) is None
+
+
 def test_fifty_concurrent_writers_lose_no_access_entry(tmp_path):
     (tmp_path / "project.json").write_text(json.dumps(run_state.stub(str(tmp_path), "n", "/p")))
     threads = [threading.Thread(target=run_state.update_project_json, args=(str(tmp_path),),

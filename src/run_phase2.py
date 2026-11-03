@@ -85,6 +85,9 @@ GPU_PROCEED = ("granted", "unregistered")
 CPU_RUN_LABEL = "VOYAGER 2 on the CPU"
 CPU_RUN_BESIDE_EDITOR_LABEL = "VOYAGER 2 on the CPU beside a manual edit window"
 STEP_OF_STAGE = {"scanning": 1, "tallying": 3}
+# finish()'s fallback step when project.json shows nothing "running" (the
+# ordinary successful run, where tally() already marked step 3 running).
+FINAL_STEP = "3"
 RESUMED_NOTE = "resumed after interrupted run"
 INACTIVE_STAGES = ("", "done", "failed")
 RUN_ID_MAX = 200
@@ -908,10 +911,18 @@ class Run:
     # -- finish ---------------------------------------------------------------------------
 
     def finish(self, code: int) -> int:
-        """Stamp run state and (real run) each row's step 2 status; return the exit code."""
+        """Stamp run state and (real run) each row's step 2 status; return the exit code.
+
+        The step marked is whichever one project.json shows "running", not
+        always step 3: a refusal before scanning finishes, or an exception
+        raised before tally() runs, must fail the step that was actually in
+        progress instead of leaving it running forever while a step 3 it
+        never reached is fabricated as the failure.
+        """
         seconds = int(time.monotonic() - self.started)
         status = {EXIT_OK: "done", PAUSE_EXIT_CODE: "paused"}.get(code, "failed")
-        run_state.update_project_json(str(self.run_dir), steps={3: status},
+        step = run_state.running_step(str(self.run_dir)) or FINAL_STEP
+        run_state.update_project_json(str(self.run_dir), steps={step: status},
                                       access={"initials": self.initials, "action": f"end ({status})",
                                               "purpose": self.args.purpose or f"Voyager 2 {self.run_id}"})
         if code != PAUSE_EXIT_CODE:

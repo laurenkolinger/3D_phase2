@@ -152,17 +152,27 @@ _LADDER_WITH_EDITOR = ("tiers:\n  - name: voyager\n    kind: model\n    beside_e
                        "  - name: editor\n    kind: editor\n")
 
 
-def _claims(tmp_path, *tiers):
-    """Write a claims file under tmp_path holding one claim per tier named."""
-    path = tmp_path.joinpath(*locations.CLAIMS_REL)
+def _write_claims(path, *tiers):
+    """Write a claims file at `path` holding one claim per tier named."""
     path.parent.mkdir(parents=True, exist_ok=True)
     claims = {f"c-{i}": {"tier": tier, "pid": 1} for i, tier in enumerate(tiers)}
     path.write_text(json.dumps({"schema_version": 1, "claims": claims}))
     return path
 
 
+def _claims(tmp_path, *tiers):
+    """Write the legacy-location claims file under tmp_path holding one claim per tier named."""
+    return _write_claims(tmp_path.joinpath(*locations.CLAIMS_REL), *tiers)
+
+
+def _no_real_default(tmp_path, monkeypatch):
+    """Point CLAIMS_DEFAULT at an absent path under tmp_path, so a test can never read this box's real file."""
+    monkeypatch.setattr(locations, "CLAIMS_DEFAULT", tmp_path / "home_state" / "gpu_claims.json")
+
+
 def test_an_editor_claim_is_seen_only_when_one_is_held(tmp_path, monkeypatch):
     monkeypatch.delenv(locations.CLAIMS_ENV, raising=False)
+    _no_real_default(tmp_path, monkeypatch)
     assert locations.editor_claim_active(tmp_path) is False          # no ladder, no claims file
     ladder = tmp_path.joinpath(*locations.LADDER_REL)
     ladder.parent.mkdir(parents=True)
@@ -177,6 +187,7 @@ def test_an_editor_claim_is_seen_only_when_one_is_held(tmp_path, monkeypatch):
 @pytest.mark.parametrize("text", ["{not json", "[]", '{"claims": []}', '{"claims": {"c-1": "editor"}}'])
 def test_an_unreadable_claims_file_counts_as_an_editor(tmp_path, monkeypatch, text):
     monkeypatch.delenv(locations.CLAIMS_ENV, raising=False)
+    _no_real_default(tmp_path, monkeypatch)
     ladder = tmp_path.joinpath(*locations.LADDER_REL)
     ladder.parent.mkdir(parents=True)
     ladder.write_text(_LADDER_WITH_EDITOR)
@@ -185,6 +196,7 @@ def test_an_unreadable_claims_file_counts_as_an_editor(tmp_path, monkeypatch, te
 
 
 def test_the_claims_path_follows_the_platform_override(tmp_path, monkeypatch):
+    _no_real_default(tmp_path, monkeypatch)
     ladder = tmp_path.joinpath(*locations.LADDER_REL)
     ladder.parent.mkdir(parents=True)
     ladder.write_text(_LADDER_WITH_EDITOR)
@@ -192,6 +204,56 @@ def test_the_claims_path_follows_the_platform_override(tmp_path, monkeypatch):
     elsewhere.write_text(json.dumps({"claims": {"c-1": {"tier": "editor"}}}))
     monkeypatch.setenv(locations.CLAIMS_ENV, str(elsewhere))
     assert locations.editor_claim_active(tmp_path) is True
+
+
+def test_claims_file_resolution_order(tmp_path, monkeypatch):
+    """Env beats the machine-local default beats the legacy synced-drive file beats absent."""
+    monkeypatch.delenv(locations.CLAIMS_ENV, raising=False)
+    _no_real_default(tmp_path, monkeypatch)
+    legacy = tmp_path.joinpath(*locations.CLAIMS_REL)
+
+    assert locations.claims_file(tmp_path) == locations.CLAIMS_DEFAULT  # neither present -> the default, absent
+    assert not locations.claims_file(tmp_path).exists()
+
+    _write_claims(legacy, "voyager")
+    assert locations.claims_file(tmp_path) == legacy                   # legacy read when the default is absent
+
+    _write_claims(locations.CLAIMS_DEFAULT, "editor")
+    assert locations.claims_file(tmp_path) == locations.CLAIMS_DEFAULT  # the default wins once it exists
+
+    elsewhere = tmp_path / "elsewhere.json"
+    _write_claims(elsewhere, "editor")
+    monkeypatch.setenv(locations.CLAIMS_ENV, str(elsewhere))
+    assert locations.claims_file(tmp_path) == elsewhere                # the env override wins over both
+
+
+def test_the_new_default_claims_file_wins_over_a_legacy_one(tmp_path, monkeypatch):
+    """editor_claim_active reads the machine-local default, not a stale legacy file, once the default exists."""
+    monkeypatch.delenv(locations.CLAIMS_ENV, raising=False)
+    _no_real_default(tmp_path, monkeypatch)
+    ladder = tmp_path.joinpath(*locations.LADDER_REL)
+    ladder.parent.mkdir(parents=True)
+    ladder.write_text(_LADDER_WITH_EDITOR)
+    _claims(tmp_path, "editor")                             # the legacy file claims an editor
+    _write_claims(locations.CLAIMS_DEFAULT, "voyager")      # the default claims only voyager
+    assert locations.editor_claim_active(tmp_path) is False  # the default is read, not the stale legacy file
+
+
+def test_a_hostile_default_claims_file_counts_as_an_editor(tmp_path, monkeypatch):
+    """The same never-fail-open rule applies at the new default location as at the legacy one."""
+    monkeypatch.delenv(locations.CLAIMS_ENV, raising=False)
+    _no_real_default(tmp_path, monkeypatch)
+    ladder = tmp_path.joinpath(*locations.LADDER_REL)
+    ladder.parent.mkdir(parents=True)
+    ladder.write_text(_LADDER_WITH_EDITOR)
+    locations.CLAIMS_DEFAULT.parent.mkdir(parents=True)
+    locations.CLAIMS_DEFAULT.write_text("{not json")
+    assert locations.editor_claim_active(tmp_path) is True
+
+
+def test_claims_default_is_outside_the_synced_drive():
+    """The desktop's GPU claims default must never sit inside the Synology sync root."""
+    assert not str(locations.CLAIMS_DEFAULT).startswith("/mnt/rip/vicarius_drive")
 
 
 # -- space and memory -----------------------------------------------------------

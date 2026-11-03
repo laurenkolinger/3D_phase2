@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fake_project  # noqa: E402
 
 sys.path.insert(0, str(fake_project.SRC))
+import locations  # noqa: E402
 import run_phase2  # noqa: E402
 
 
@@ -145,14 +146,27 @@ def _ladder_and_claims(world, *tiers):
     (metadata / "gpu_claims.json").write_text(json.dumps({"claims": claims}), encoding="utf-8")
 
 
+def _no_real_claims_default(world, monkeypatch):
+    """Point locations.CLAIMS_DEFAULT at an absent path under this world's own tmp folder.
+
+    Without this, locations.claims_file() would check the real
+    ~/.local/state/vicarius/gpu_claims.json on this box before falling back
+    to the legacy file these tests write under world.root, so a file left
+    there by a live desktop could change the test's result.
+    """
+    monkeypatch.setattr(locations, "CLAIMS_DEFAULT", world.tmp / "home_state" / "gpu_claims.json")
+
+
 def test_the_ladder_memory_figure_is_left_alone_with_no_editor_window(world, monkeypatch):
     monkeypatch.delenv("VICARIUS_GPU_CLAIMS_PATH", raising=False)
+    _no_real_claims_default(world, monkeypatch)
     _ladder_and_claims(world, "voyager")
     assert run_phase2.main(world.argv()) == 0
 
 
 def test_the_ladder_memory_figure_applies_beside_an_editor_window(world, capsys, monkeypatch):
     monkeypatch.delenv("VICARIUS_GPU_CLAIMS_PATH", raising=False)
+    _no_real_claims_default(world, monkeypatch)
     _ladder_and_claims(world, "editor")
     _refused(world, world.argv(), capsys, "beside a manual edit window")
 

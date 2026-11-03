@@ -44,8 +44,15 @@ METASHAPE_LOCK = "lock"
 FILES_SUFFIX = ".files"
 LADDER_TIER = "voyager"
 LADDER_MEMORY_KEY = "beside_editor_min_available_gb"
-# The GPU claims registry the desktop UI writes (read only here), and the
-# variable that moves it, the same one vicarius_ui_os/gpu_claims.py honours.
+# The GPU claims registry the desktop UI writes (read only here). It is this
+# machine's live process state, meaningless on any other computer, so its
+# default home is the signed-in user's own state folder, never the synced
+# drive. CLAIMS_REL is the legacy location under VICARIUS_ROOT: a desktop
+# not yet restarted onto the new default, or another box still running
+# older desktop code, may still write there, so it is read when the new
+# default is absent. CLAIMS_ENV, the same variable vicarius_ui_os/gpu_claims.py
+# honours, overrides both.
+CLAIMS_DEFAULT = Path.home() / ".local" / "state" / "vicarius" / "gpu_claims.json"
 CLAIMS_REL = ("_METADATA", "gpu_claims.json")
 CLAIMS_ENV = "VICARIUS_GPU_CLAIMS_PATH"
 EDITOR_KIND = "editor"
@@ -269,6 +276,30 @@ def ladder_min_available_gb(root: Path | None = None):
     return None
 
 
+def claims_file(base: Path) -> Path:
+    """The GPU claims registry path to read, in priority order.
+
+    Order: the VICARIUS_GPU_CLAIMS_PATH environment variable when set; else
+    CLAIMS_DEFAULT (the desktop's machine-local state folder) when a file
+    exists there; else <base>/_METADATA/gpu_claims.json (CLAIMS_REL, the
+    legacy location on the synced drive) when a file exists there; else
+    CLAIMS_DEFAULT again, which then reads as absent to the caller, the same
+    as before the registry moved off the synced drive.
+
+    Parameters:
+        base: the VICARIUS root, used only to find the legacy file.
+    """
+    from_env = os.environ.get(CLAIMS_ENV)
+    if from_env:
+        return Path(from_env)
+    if CLAIMS_DEFAULT.exists():
+        return CLAIMS_DEFAULT
+    legacy = base.joinpath(*CLAIMS_REL)
+    if legacy.exists():
+        return legacy
+    return CLAIMS_DEFAULT
+
+
 def editor_claim_active(root: Path | None = None) -> bool:
     """Say whether a manual edit window holds a GPU claim right now.
 
@@ -277,8 +308,10 @@ def editor_claim_active(root: Path | None = None) -> bool:
     port 5090 is its one writer.
 
     Parameters:
-        root: the VICARIUS root, VICARIUS_ROOT by default. The claims file is
-            VICARIUS_GPU_CLAIMS_PATH when set, else <root>/_METADATA/gpu_claims.json.
+        root: the VICARIUS root, VICARIUS_ROOT by default, used only to find
+            the legacy claims file. See claims_file() for how the path to
+            read is chosen among the environment override, the desktop's
+            machine-local default, and that legacy location.
     Returns:
         True when a claim names an editor tier, and also when the claims file
         exists but cannot be read or is not the registry's shape (never fail
@@ -295,7 +328,7 @@ def editor_claim_active(root: Path | None = None) -> bool:
                     if isinstance(tier, dict) and tier.get("kind") == EDITOR_KIND}
     if not editor_tiers:
         return False
-    claims_path = Path(os.environ.get(CLAIMS_ENV) or base.joinpath(*CLAIMS_REL))
+    claims_path = claims_file(base)
     if not claims_path.exists():
         return False
     try:

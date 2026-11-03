@@ -65,6 +65,8 @@ voyager2:
   compute:
     gpu_mask: 0
     min_available_gb: 0
+  colour_correction:
+    enabled: false
 """
 
 

@@ -28,7 +28,7 @@ voyager2:
     save_normals: true
     save_colors: false
   colour_correction:
-    enabled: false
+    enabled: true
     interpreter: /home/bizon/anaconda3/envs/vicarius-vanguard/bin/python
     threads: 8
     timeout_s: 21600

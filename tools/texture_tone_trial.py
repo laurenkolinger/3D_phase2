@@ -348,7 +348,7 @@ class TopDown:
 
 def choose_level(shapes: tuple, coarse_box: tuple) -> int:
     """The coarsest level on which the valid box is still at least READABLE_WIDTH_PX wide (else level 0)."""
-    coarse_height, coarse_width = shapes[-1]
+    coarse_width = shapes[-1][1]
     box_width = coarse_box[3] - coarse_box[2]
     chosen = 0
     for level, (_, width) in enumerate(shapes):
@@ -394,7 +394,7 @@ def topdown(ortho: Path, lut: np.ndarray, threads: int) -> TopDown:
     """Read the orthomosaic at a reduced level, crop it to its valid pixels and render both panels.
 
     The coarsest overview level finds the valid box; the level chosen for READABLE_WIDTH_PX is then
-    read only inside that box, strip by tile, never whole.
+    read only inside that box, tile by tile, never whole.
 
     Raises:
         ToneError when the orthomosaic cannot be read or holds no valid pixel.

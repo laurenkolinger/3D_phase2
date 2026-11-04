@@ -85,7 +85,7 @@ def test_row_facts_reads_the_tone_curve_and_measured_percentiles():
         "held_back": False, "before": {"low": 0.05, "median": 0.3, "high": 0.8}}}}
     facts, _links, units = tally.row_facts(result, "ref", (None, 0), {"facts": {}})
     assert facts["tone_exposure_stops"] == 0.3 and facts["tone_contrast_factor"] == 1.2
-    assert facts["tone_held_back"] is False
+    assert facts["tone_held_back"] == "false"  # the registry stores text or numbers, never a bool
     assert (facts["tone_low"], facts["tone_median"], facts["tone_high"]) == (0.05, 0.3, 0.8)
     # no unit entry: the registry's FACT_UNITS is a fixed set ("", "s", "GB", "count") and "stops" is
     # none of them, the same reason dem_resolution_mm carries no unit either.
@@ -108,7 +108,7 @@ def test_row_facts_reads_a_held_back_tone_curve():
         "held_back": True, "before": {"low": 0.5, "median": 0.5, "high": 0.5}}}}
     facts, _links, _units = tally.row_facts(result, "ref", (None, 0), {"facts": {}})
     assert facts["tone_exposure_stops"] == 0.0 and facts["tone_contrast_factor"] == 1.0
-    assert facts["tone_held_back"] is True
+    assert facts["tone_held_back"] == "true"
 
 
 # -- markers --------------------------------------------------------------------

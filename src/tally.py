@@ -235,7 +235,8 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
         # delivered files (colour/<id>_tone.json), not fully duplicated here.
         "tone_exposure_stops": curve["exposure_stops"] if curve else None,
         "tone_contrast_factor": curve["contrast_factor"] if curve else None,
-        "tone_held_back": colour.get("held_back"),
+        # The registry stores text or numbers, never a bool: "true" or "false", as edit_after_step1 does.
+        "tone_held_back": None if colour.get("held_back") is None else ("true" if colour["held_back"] else "false"),
         "tone_low": before.get("low") if before else None,
         "tone_median": before.get("median") if before else None,
         "tone_high": before.get("high") if before else None,

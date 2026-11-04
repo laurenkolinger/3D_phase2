@@ -41,7 +41,7 @@ All live in `config/voyager2_defaults.yaml`; a version file may set any subset, 
 | `min_free_disk_gb` | 200 | Free space kept on the output disk after each heavy write; 0 disables. |
 | `output_estimate_gb_per_timepoint` | 20 | Space per timepoint for its products and its share of the Voyager 2 psx (measured on MRS_T1, see Size below, times 1.25). |
 | `working_estimate_gb_per_timepoint` | 300 | Space per timepoint for the orthomosaic asset its build adds to the working copy on the stage (233 GB on average on MRS_T1, times 1.25). The run needs both estimates free for every timepoint before it starts, and this one before each orthomosaic build. |
-| `compute.gpu_mask` | 0 | `Metashape.app.gpu_mask`; 0 is CPU only. `--cpu-only` forces 0. A non-zero mask asks the GPU right of way first. |
+| `compute.gpu_mask` | 3 | `Metashape.app.gpu_mask`, a bit mask of cards (3 is both), narrowed to the cards VICARIUS grants the run; 0 is CPU only. `--cpu-only` forces 0. A non-zero mask asks the GPU right of way first. |
 | `compute.min_available_gb` | 40 | System memory a CPU run needs at start. While a manual edit window holds a GPU claim, the run needs the larger of this and the voyager tier's `beside_editor_min_available_gb` in `/mnt/rip/vicarius_drive/vicarius/_METADATA/gpu_ladder.yaml`. |
 | `dem.source` | model | `model` rebuilds the DEM from the edited mesh; `step1_elevation` exports Voyager 1's older elevation. |
 | `dem.resolution_mm` | 0 | 0 rebuilds the DEM at its native resolution; a positive value rebuilds it at that pixel size. It applies only to `dem.source: model`: a `step1_elevation` DEM is exported exactly as Voyager 1 built it, and a version file giving it a pixel size is refused. |

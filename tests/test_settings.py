@@ -41,6 +41,10 @@ LIVE_PARAMS = fake_project.REAL_ROOT / "modules" / "voyagerparams" / "github_rep
 PHASE = "voyager2"
 LEGACY = "v0.1.0"
 PREPARED_VERSION = "v1.0.0"
+# Version 1.0.0 held the module defaults of its day; the module default card mask
+# has been 3 (both cards) since 2026-11-03 (decision record 0002, Amendment), and
+# 1.0.0 keeps its 0 as history.
+PREPARED_GPU_MASK = 0
 # The header keys the parameter store writes, in its order (voyagertools/paramsstore.py HEADER_KEYS).
 STORE_HEADER_ORDER = ("params_version", "phase", "kind", "status", "branch", "base_ref", "run_id",
                       "description", "why", "saved_at", "saved_by")
@@ -126,10 +130,18 @@ def _header(text: str) -> list:
     return pairs
 
 
-def test_the_prepared_version_holds_exactly_the_module_defaults():
+def _defaults_as_prepared():
+    """The module defaults with the card mask version 1.0.0 was prepared with."""
     defaults, _ = params.load()
+    defaults = {**defaults, "compute": {**defaults["compute"], "gpu_mask": PREPARED_GPU_MASK}}
+    return defaults
+
+
+def test_the_prepared_version_holds_the_module_defaults_but_the_card_mask():
+    defaults = _defaults_as_prepared()
     values, version = params.load(PREPARED)
     assert values == defaults and version == "1.0.0"
+    assert params.load()[0]["compute"]["gpu_mask"] == 3, "the module default builds on the cards"
     raw = yaml.safe_load(PREPARED.read_text(encoding="utf-8"))
     assert list(raw) == [PHASE] and raw[PHASE] == defaults
 
@@ -186,7 +198,7 @@ def test_the_setup_reader_can_choose_the_prepared_version(setup_reader, checkout
     chosen = setup_reader._resolve_params(store, {"mode": "version", "ref": default_ref})
     assert chosen["version"] == PREPARED_VERSION and Path(chosen["file"]).name == f"{PREPARED_VERSION}.yaml"
     values, version = params.load(chosen["file"])
-    assert values == params.load()[0] and version == "1.0.0"
+    assert values == _defaults_as_prepared() and version == "1.0.0"
 
 
 def test_the_store_would_save_these_values_as_the_prepared_body(setup_reader, checkout):

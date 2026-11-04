@@ -16,7 +16,7 @@ voyager2:
   output_estimate_gb_per_timepoint: 20
   working_estimate_gb_per_timepoint: 300
   compute:
-    gpu_mask: 0                      # Metashape.app.gpu_mask: 0 = CPU only (no card is touched); a bit mask of cards otherwise
+    gpu_mask: 3                      # Metashape.app.gpu_mask: a bit mask of cards (3 = both), narrowed to the cards VICARIUS grants the run; 0 = CPU only
     min_available_gb: 40             # system memory (MemAvailable) a CPU run needs at start; beside a manual edit window, gpu_ladder.yaml's beside_editor_min_available_gb when larger
   dem:
     source: model                    # model = rebuilt from the edited mesh; step1_elevation = the elevation asset Voyager 1 built

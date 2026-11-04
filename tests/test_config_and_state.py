@@ -29,7 +29,7 @@ import space_check  # noqa: E402
 def test_the_shipped_defaults_load_and_say_where_they_came_from():
     values, version = params.load()
     assert version == "module-defaults"
-    assert values["orthomosaic"]["resolution_mm"] == 0 and values["compute"]["gpu_mask"] == 0
+    assert values["orthomosaic"]["resolution_mm"] == 0 and values["compute"]["gpu_mask"] == 3
     assert values["orthomosaic"]["surface"] == "model" and values["psx"]["save"] is True
     assert values["psx"]["keep_ortho_and_dem"] is False and values["psx"]["upload_cap_gb"] > 0
     assert values["working_estimate_gb_per_timepoint"] > values["output_estimate_gb_per_timepoint"] > 0

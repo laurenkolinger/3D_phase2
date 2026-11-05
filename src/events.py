@@ -14,8 +14,11 @@ import json
 
 PREFIX = "VOYAGER2_EVENT "
 # "scanned" ends the scan of every chunk (the psx's chunk labels, for the alignment reference);
-# "stopped" carries the sentence of a stop that ends the whole run early (the disk ran short).
-KINDS = ("stage", "chunk_done", "chunk_failed", "note", "scanned", "psx_saved", "refused", "stopped")
+# "stopped" carries the sentence of a stop that ends the whole run early (the disk ran short);
+# "progress" is a throttled in-between tick of one chunk's long Metashape build or export call
+# (id, index, count, stage in plain words, pct 0 to 100): far more frequent than "stage", so the
+# parent routes it to the local progress file, never to project.json on the synced drive.
+KINDS = ("stage", "chunk_done", "chunk_failed", "note", "scanned", "psx_saved", "refused", "stopped", "progress")
 
 
 def line(kind: str, **fields) -> str:

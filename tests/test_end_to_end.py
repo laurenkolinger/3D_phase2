@@ -20,6 +20,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fake_project  # noqa: E402
 
 sys.path.insert(0, str(fake_project.SRC))
+import progress_state  # noqa: E402
+import run_state  # noqa: E402
 import tiff_check  # noqa: E402
 
 
@@ -181,3 +183,61 @@ def test_the_pause_sentinel_stops_at_a_chunk_boundary(world):
     assert fake_project.run_cli(world) == 42
     state = json.loads((world.run_dir / "project.json").read_text())
     assert state["steps"]["3"]["status"] == "paused"
+
+
+# -- verbose progress (survey-4 T20261103-212535): project.json versus the local progress file ---
+
+
+def test_project_json_is_written_only_on_a_stage_or_chunk_change_not_on_a_percent_tick(world, monkeypatch):
+    """The hard rule: nothing on the synced drive is written more than about once a minute.
+
+    Two timepoints each build DEM, orthomosaic and model (3 build/export
+    calls), each emitting exactly two progress ticks (0 and the guaranteed
+    100): 12 ticks in total. Every one of them reaches the local progress
+    file (progress_state.ProgressFile.update, asserted below and in
+    test_progress_state.py) and none of them reaches project.json: its
+    write count below is pinned to the exact number this run's "stage" and
+    "scanned" events and the run's own start/tally/finish calls produce
+    (25, measured against this fixture), not a loose upper bound, so a
+    write wrongly added to the "progress" branch of on_event (which would
+    add 12 more) cannot hide behind a bound wide enough to miss it.
+    """
+    project_json_calls = []
+    progress_file_calls = []
+    original_update_project_json = run_state.update_project_json
+    original_progress_update = progress_state.ProgressFile.update
+
+    def spy_project_json(*args, **kwargs):
+        project_json_calls.append(kwargs)
+        return original_update_project_json(*args, **kwargs)
+
+    def spy_progress_update(self, *args, **kwargs):
+        progress_file_calls.append(args)
+        return original_progress_update(self, *args, **kwargs)
+
+    monkeypatch.setattr(run_state, "update_project_json", spy_project_json)
+    monkeypatch.setattr(progress_state.ProgressFile, "update", spy_progress_update)
+    assert fake_project.run_cli(world) == 0
+    assert len(project_json_calls) == 25
+    assert all(set(kwargs.get("steps") or {}).issubset({1, 2, 3, "3"}) for kwargs in project_json_calls)
+    assert len(progress_file_calls) == 12
+    assert {call[3] for call in progress_file_calls} == {"elevation model", "orthomosaic", "model export"}
+    assert {call[4] for call in progress_file_calls} == {0, 100}
+
+
+def test_the_local_progress_file_carries_live_percents_off_the_synced_drive(world, tmp_path, monkeypatch):
+    """The file project.json's monitor would read instead for a live percentage during a run."""
+    state_dir = tmp_path / "progress_state"
+    monkeypatch.setenv(progress_state.STATE_DIR_ENV, str(state_dir))
+    assert fake_project.run_cli(world) == 0
+    # project.json's own "id" is the run FOLDER's name; the progress file is named for the run's
+    # own --run-id (Run.run_id), which the manifest also carries under the same key.
+    run_id = json.loads((world.output / "vigil_manifest.json").read_text())["run_id"]
+    body = json.loads(progress_state.path_for(run_id, environ={progress_state.STATE_DIR_ENV: str(state_dir)})
+                      .read_text())
+    assert set(body["chunks"]) == set(fake_project.IDS)
+    for rid, entry in body["chunks"].items():
+        assert entry["pct"] == 100   # the guaranteed final tick of the last build/export call for that chunk
+        assert entry["stage"] == "model export"   # the last build/export stage each chunk goes through
+    assert body["chunks"][fake_project.IDS[0]]["index"] == 1 and body["chunks"][fake_project.IDS[0]]["count"] == 2
+    assert body["chunks"][fake_project.IDS[1]]["index"] == 2

@@ -49,3 +49,7 @@ _Avoid_: alignment error, RMSE
 
 **Chunk result**:
 `logs/step2_results/<id>.json`: every number and file a timepoint's products produced, which the tally reads and a resumed run checks before reusing a product.
+
+**Progress file**:
+`~/.local/state/vicarius/voyager2/<run id>.progress.json`, off the synced drive: the latest stage and percent per chunk during a live run, written at most every 30 seconds by a throttled callback on the DEM rebuild, the orthomosaic build and the model export, plus a guaranteed tick at 100 percent. `project.json` in the run folder never carries the percent; it changes only on a stage or chunk change.
+_Avoid_: progress bar, live status (the file, not a widget)

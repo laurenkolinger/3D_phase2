@@ -90,6 +90,15 @@ PREVIEW_TMP_STEM = ".preview_tmp"
 PREVIEW_CHANNELS = "RGB"
 PREVIEW_DATA_TYPE = "U8"
 WORLD_SUFFIX = ".tfw"
+# The plain-word stage names a "progress" event carries (survey-4
+# T20261103-212535): the console line and the desktop's monitor read these,
+# never the internal "dem_build" a "stage" event carries.
+STAGE_DEM_LABEL = "elevation model"
+STAGE_ORTHO_LABEL = "orthomosaic"
+STAGE_MODEL_EXPORT_LABEL = "model export"
+PROGRESS_MIN_INTERVAL_S = 30   # ported from 3D_phase_1/github_repo/src/step1.py's _progress_logger
+PROGRESS_FLOOR_PCT = 0
+PROGRESS_CEILING_PCT = 99      # 100 is reserved for the guaranteed terminal event
 # The colour correction step: tools/texture_tone_apply.py (sibling of this
 # folder) does the measuring and the TIFF reading and writing, under the
 # interpreter colour_correction.interpreter names (never this one, which
@@ -277,6 +286,59 @@ def discard_stale_assets(chunk, plural: str, single: str, readable_id: str, what
                text=f"removed {len(assets)} stale {what} asset(s) from an earlier interrupted build "
                     f"before this rebuild")
     return len(assets)
+
+
+def progress_callback(readable_id: str, index: int, count: int, stage: str,
+                      min_interval_s: float = PROGRESS_MIN_INTERVAL_S):
+    """A throttled progress callback for one chunk's long Metashape build or export call.
+
+    Ported from 3D_phase_1/github_repo/src/step1.py's _progress_logger: the
+    same throttle (at most one event per min_interval_s, plus a guaranteed
+    final one at 100 percent), an emitted "progress" event instead of a log
+    line. The first call always emits, so a tailed console shows the chunk
+    the moment it starts moving.
+
+    Returns callback(pct): emits events.emit("progress", id=readable_id,
+    index=index, count=count, stage=stage, pct=<0..100>) at most once per
+    min_interval_s (time.monotonic, so a system clock change cannot mute or
+    flood it). The callback runs inside Metashape's C++ task loop, where a
+    raised exception can abort the whole build, so it swallows every
+    exception of its own and any non-numeric or out-of-range `pct`: worst
+    case one progress tick is lost, never the build it reports on.
+
+    Parameters:
+        readable_id: the chunk this build or export is working on.
+        index: this chunk's 1-based position among the run's planned ids.
+        count: how many ids the run planned.
+        stage: the plain-word operation name (STAGE_DEM_LABEL, STAGE_ORTHO_LABEL, STAGE_MODEL_EXPORT_LABEL).
+        min_interval_s: the throttle window.
+    """
+    state = {"last": None, "logged_done": False}
+
+    def callback(pct) -> None:
+        """Metashape's own progress call, handed one number per tick; see progress_callback above."""
+        try:
+            value = float(pct)
+        except (TypeError, ValueError):
+            return
+        try:
+            if value >= 100:
+                if state["logged_done"]:
+                    return
+                state["logged_done"] = True
+                state["last"] = time.monotonic()
+                events.emit("progress", id=readable_id, index=index, count=count, stage=stage, pct=100)
+                return
+            now = time.monotonic()
+            if state["last"] is not None and (now - state["last"]) < min_interval_s:
+                return
+            state["last"] = now
+            clamped = max(PROGRESS_FLOOR_PCT, min(round(value), PROGRESS_CEILING_PCT))
+            events.emit("progress", id=readable_id, index=index, count=count, stage=stage, pct=clamped)
+        except Exception:  # silent-ok: progress reporting inside a Metashape callback must never interrupt the build it reports on
+            pass
+
+    return callback
 
 
 def pci_bus_number(bus_id) -> int:
@@ -610,6 +672,11 @@ class Exporter:
 
     # -- per-chunk products -------------------------------------------------------
 
+    def chunk_position(self, readable_id: str) -> tuple:
+        """This chunk's 1-based position among the run's planned ids, and how many there are."""
+        ids = self.plan["ids"]
+        return ids.index(readable_id) + 1, len(ids)
+
     def fail(self, readable_id: str, reason: str) -> None:
         """Record a chunk failure and tell the parent."""
         self.failures[readable_id] = reason
@@ -705,9 +772,11 @@ class Exporter:
         if dem_params["source"] == "model":
             discard_stale_assets(chunk, "elevations", "elevation", readable_id, "DEM")
             events.emit("stage", id=readable_id, stage="dem_build")
+            index, count = self.chunk_position(readable_id)
             chunk.buildDem(source_data=self.ms.DataSource.ModelData,
                            interpolation=self.ms.Interpolation.EnabledInterpolation,
-                           resolution=dem_params["resolution_mm"] / MM_PER_M, replace_asset=True)
+                           resolution=dem_params["resolution_mm"] / MM_PER_M, replace_asset=True,
+                           progress=progress_callback(readable_id, index, count, STAGE_DEM_LABEL))
         if chunk.elevation is None:
             raise ChunkFailed(f"no DEM on {readable_id} after the {dem_params['source']} step")
         built = {"resolution_m": chunk.elevation.resolution, "build_seconds": round(now_s() - started, 1),
@@ -742,10 +811,12 @@ class Exporter:
         discard_stale_assets(chunk, "orthomosaics", "orthomosaic", readable_id, "orthomosaic")
         surface = self.ms.DataSource.ModelData if ortho["surface"] == "model" else self.ms.DataSource.ElevationData
         started = now_s()
+        index, count = self.chunk_position(readable_id)
         chunk.buildOrthomosaic(surface_data=surface, blending_mode=getattr(self.ms.BlendingMode, ortho["blending_mode"]),
                                fill_holes=ortho["fill_holes"], ghosting_filter=ortho["ghosting_filter"],
                                cull_faces=ortho["cull_faces"], refine_seamlines=ortho["refine_seamlines"],
-                               resolution=ortho["resolution_mm"] / MM_PER_M, replace_asset=True)
+                               resolution=ortho["resolution_mm"] / MM_PER_M, replace_asset=True,
+                               progress=progress_callback(readable_id, index, count, STAGE_ORTHO_LABEL))
         if chunk.orthomosaic is None:
             raise ChunkFailed("buildOrthomosaic produced no orthomosaic")
         built = {"resolution_m": chunk.orthomosaic.resolution, "build_seconds": round(now_s() - started, 1)}
@@ -777,11 +848,13 @@ class Exporter:
         os.makedirs(folder, exist_ok=True)
         export = self.params["model_export"]
         started = now_s()
+        index, count = self.chunk_position(readable_id)
         chunk.exportModel(path=path, format=self.ms.ModelFormat.ModelFormatOBJ, binary=False,
                           texture_format=getattr(self.ms.ImageFormat, "ImageFormat" + export["texture_format"]),
                           save_texture=export["save_texture"], save_uv=export["save_uv"],
                           save_normals=export["save_normals"], save_colors=export["save_colors"],
-                          save_cameras=False, save_markers=False)
+                          save_cameras=False, save_markers=False,
+                          progress=progress_callback(readable_id, index, count, STAGE_MODEL_EXPORT_LABEL))
         files = {os.path.join(folder, n): os.path.getsize(os.path.join(folder, n)) for n in sorted(os.listdir(folder))}
         mtl = path[:-4] + ".mtl"
         textures = [p for p in files if p != path and p != mtl]

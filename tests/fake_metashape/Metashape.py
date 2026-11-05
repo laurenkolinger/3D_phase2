@@ -23,12 +23,14 @@ Inputs: a fake psx JSON written by tests/fake_project.py (a chunk may carry
       FAKE_MS_WORLD_PIXEL=<label>     that chunk's native exports keep their size but their world files
                                       give a pixel size a part in a million off the built one
       FAKE_MS_REMOVE=raise|ignore     chunk.remove raises, or returns having removed nothing
-    A chunk spec's "orphan_orthomosaics"/"orphan_elevations" (lists of {footprint, resolution},
-    same shape as "orthomosaic"/"elevation") load as extra assets in the chunk's plural list
-    only, never the default single attribute: exactly what a build killed by a previous, separate
-    process leaves behind in a saved bundle Metashape never promoted. chunk.remove() removes one
-    like any other asset. Lets a test prove a fix discards a pre-existing orphan before building,
-    rather than letting it sit beside a fresh asset the next build makes.
+      A chunk spec's "orphan_orthomosaics"/"orphan_elevations" (lists of {footprint, resolution},
+      same shape as "orthomosaic"/"elevation") load as extra assets in the chunk's plural list
+      only, never the default single attribute: exactly what a build killed by a previous, separate
+      process leaves behind in a saved bundle Metashape never promoted. chunk.remove() removes one
+      like any other asset. Lets a test prove a fix discards a pre-existing orphan before building,
+      rather than letting it sit beside a fresh asset the next build makes.
+      FAKE_MS_PROGRESS=<path>         append one "<call>:<label>:<pct>" line per progress() call a
+                                      buildDem, buildOrthomosaic or exportModel callback receives
     A writable open writes <stem>.files/lock as Metashape does, a save to a
     new path moves it, and only a clean exit removes it, so a kill leaves it
     behind exactly as a crashed session does.
@@ -118,6 +120,17 @@ def _record(call: str, label: str) -> None:
         if _counts[call] >= int(kill.split(":")[1]):
             sys.stdout.flush()
             os._exit(137)
+
+
+def _report_progress(call: str, label: str, progress, pct: int) -> None:
+    """Call `progress(pct)` when one was given, and log it when FAKE_MS_PROGRESS asks."""
+    if progress is None:
+        return
+    log = os.environ.get("FAKE_MS_PROGRESS")
+    if log:
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(f"{call}:{label}:{pct}\n")
+    progress(pct)
 
 
 class _Enum:
@@ -265,24 +278,29 @@ class Chunk:
             return self.spec["footprint"]
         return [region.min.x, region.min.y, region.max.x, region.max.y]
 
-    def buildDem(self, source_data, interpolation, resolution=0, replace_asset=False, region=None):
+    def buildDem(self, source_data, interpolation, resolution=0, replace_asset=False, region=None, progress=None):
         _record("buildDem", self.label)
+        _report_progress("buildDem", self.label, progress, 0)
         if self.spec.get("no_dem"):
             self.elevation = None
             self.spec.pop("elevation", None)
+            _report_progress("buildDem", self.label, progress, 100)
             return
         res = resolution or self.spec["gsd"] * DEM_FACTOR
         footprint = self._footprint(region)
         self.elevation = _Raster(footprint, res)
         self.spec["elevation"] = {"footprint": footprint, "resolution": res}
+        _report_progress("buildDem", self.label, progress, 100)
 
     def buildOrthomosaic(self, surface_data, blending_mode, fill_holes, ghosting_filter, cull_faces,
-                         refine_seamlines, resolution=0, replace_asset=False, region=None):
+                         refine_seamlines, resolution=0, replace_asset=False, region=None, progress=None):
         _record("buildOrthomosaic", self.label)
+        _report_progress("buildOrthomosaic", self.label, progress, 0)
         res = resolution or self.spec["gsd"]
         footprint = self._footprint(region)
         self.orthomosaic = _Raster(footprint, res)
         self.spec["orthomosaic"] = {"footprint": footprint, "resolution": res}
+        _report_progress("buildOrthomosaic", self.label, progress, 100)
 
     def _export_grid(self, source_data, region, resolution):
         """(left, top, width, height, pixel size) an export writes: the asset's own grid unless told otherwise."""
@@ -328,8 +346,9 @@ class Chunk:
                                                             left + world_size / 2, top - world_size / 2)) + "\n")
 
     def exportModel(self, path, format, binary, texture_format, save_texture, save_uv, save_normals,
-                    save_colors, save_cameras, save_markers):
+                    save_colors, save_cameras, save_markers, progress=None):
         _record("exportModel", self.label)
+        _report_progress("exportModel", self.label, progress, 0)
         stem = path[:-4]
         with open(path, "w", encoding="ascii") as handle:
             handle.write("v 0 0 0\n" * 3 + "f 1 2 3\n")
@@ -337,6 +356,7 @@ class Chunk:
             handle.write("newmtl m\n")
         for page in range(len(self.model.textures)):
             write_tiff(f"{stem}{page or ''}.tif", 8, 8, samples=3, tiled=False, bigtiff=False)
+        _report_progress("exportModel", self.label, progress, 100)
 
     def exportReport(self, path, title, description, font_size, page_numbers, include_system_info,
                      user_settings=None):

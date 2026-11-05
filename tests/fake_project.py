@@ -185,7 +185,11 @@ def make_world(tmp: Path, monkeypatch, real: bool = False) -> World:
     params_file = tmp / "params.yaml"
     params_file.write_text(PARAMS_YAML, encoding="utf-8")
     env = {"VICARIUS_ROOT": str(root), "VICARIUS_3D_REGISTRY_ROOT": str(registry_root),
-           "VOYAGER2_STAGE_ROOT": str(stage), "METASHAPE_PATH": str(FAKE_BIN), "VICARIUS_GPU_BYPASS": "1"}
+           "VOYAGER2_STAGE_ROOT": str(stage), "METASHAPE_PATH": str(FAKE_BIN), "VICARIUS_GPU_BYPASS": "1",
+           # Off the real ~/.local/state/vicarius/voyager2/: tests/conftest.py's autouse fixture
+           # already does this for every test, but a world keeps its own copy under this same tmp
+           # root too (round 2, D4), so a reader of this fixture sees the isolation is deliberate.
+           "VOYAGER2_PROGRESS_STATE_DIR": str(tmp / "progress_state")}
     proc = tmp / "proc"
     proc.mkdir()
     world = World(tmp, root, registry_root, stage, source, run_dir, params_file, proc, env)

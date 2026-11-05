@@ -44,6 +44,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -123,6 +124,15 @@ COLOUR_STDERR_TAIL_CHARS = 4000
 FLYOVER_SCRIPT_NAME = "flyover.py"
 FLYOVER_RESULTS_SUBDIR = os.path.join("logs", "flyover_results")
 FLYOVER_STDERR_TAIL_CHARS = 4000
+# flyover.py is launched in its own process group (start_new_session=True) and, because it never
+# gives the ffmpeg it spawns a group of its own, ffmpeg inherits that same group: killing the group
+# this step's own timeout reaches, not just the one pid subprocess.Popen hands back, so a hang never
+# orphans ffmpeg (review defect 2, T20261104-171356). flyover.py's own --timeout-s is the outer
+# timeout here minus this margin, clamped to at least the minimum, so its self-cleaning ffmpeg kill
+# (src/flyover.py's own _run_ffmpeg_over_frames) always has time to fire and let flyover.py exit on
+# its own, well before this step's outer timeout below would ever need to act.
+FLYOVER_INNER_TIMEOUT_MARGIN_S = 30
+MIN_FLYOVER_INNER_TIMEOUT_S = 10
 # A psx bundle keeps each chunk's assets at <bundle>/<chunk>/<frame>/<asset>/
 # (MRS_T1: 0/0/orthomosaic/, 0/0/elevation/, 0/0/model/). These two asset
 # folders held 932.6 GB of the 939 GB psx the MRS_T1 test run saved.
@@ -423,6 +433,28 @@ def metashape_gpu_mask(buses: list, devices: list) -> int:
 def now_s() -> float:
     """Monotonic seconds for timings."""
     return time.monotonic()
+
+
+def _kill_flyover_group(proc) -> None:
+    """Kill every process in `proc`'s own process group, not only `proc`'s own pid.
+
+    `proc` (the flyover.py subprocess) is started with
+    start_new_session=True precisely so this reaches a still-running
+    ffmpeg grandchild that a bare proc.kill() would leave orphaned: ffmpeg
+    inherits flyover.py's group because flyover.py never gives it a group
+    of its own.
+
+    Raises:
+        Nothing: a group that is already gone (the process exited on its
+            own between the timeout and this call), a pid out of the
+            platform's own range, or a platform with no process groups
+            all fall back to `proc.kill()` on the one pid this function
+            already has.
+    """
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError, OverflowError):
+        proc.kill()
 
 
 class Exporter:
@@ -1169,6 +1201,16 @@ class Exporter:
         when it is enabled, so the flyover always shows the delivered
         colours), and writes flyover/<readable_id>_flyover.mp4.
 
+        flyover.py is launched with start_new_session=True, its own
+        process group; the ffmpeg it spawns inherits that same group
+        (src/flyover.py never gives ffmpeg a group of its own). Its own
+        --timeout-s, FLYOVER_INNER_TIMEOUT_MARGIN_S below this step's own
+        timeout, lets its self-cleaning ffmpeg kill fire first in every
+        ordinary hang; this step's own timeout, on the rarer case that
+        flyover.py itself does not come back in time, kills the whole
+        group (_kill_flyover_group), not only flyover.py's own pid, so a
+        hang never leaves ffmpeg running on its own (review defect 2).
+
         Returns:
             {"path", "frames", "fps", "width_px", "height_px", "seconds",
             "files"} on success; {"path": None, "files": {}, "note": "..."}
@@ -1186,19 +1228,28 @@ class Exporter:
                            f"is not installed; install the vicarius-tagfab conda environment or point "
                            f"flyover.interpreter at one that has rasterio, numpy and Pillow"}
         script = os.path.join(HERE, FLYOVER_SCRIPT_NAME)
+        outer_timeout = settings["timeout_s"]
+        inner_timeout = max(MIN_FLYOVER_INNER_TIMEOUT_S, outer_timeout - FLYOVER_INNER_TIMEOUT_MARGIN_S)
         command = [interpreter, script, "--ortho", ortho["path"], "--out", out_path,
                   "--readable-id", readable_id, "--result-json", result_json,
-                  "--manifest", os.path.join(self.out, "vigil_manifest.json")]
+                  "--manifest", os.path.join(self.out, "vigil_manifest.json"),
+                  "--timeout-s", str(inner_timeout)]
         started = now_s()
         try:
-            done = subprocess.run(command, capture_output=True, text=True, timeout=settings["timeout_s"])
-        except subprocess.TimeoutExpired:
-            return {"path": None, "files": {},
-                    "note": f"the flyover video of {readable_id} did not finish within "
-                           f"{settings['timeout_s']} seconds and was skipped"}
+            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    start_new_session=True)
         except OSError as exc:
             return {"path": None, "files": {},
                     "note": f"the flyover video of {readable_id} could not be started ({interpreter}): {exc}"}
+        try:
+            stdout, stderr = proc.communicate(timeout=outer_timeout)
+        except subprocess.TimeoutExpired:
+            _kill_flyover_group(proc)
+            proc.communicate()  # drains the pipes and reaps the process now that it has been killed
+            return {"path": None, "files": {},
+                    "note": f"the flyover video of {readable_id} did not finish within {outer_timeout} "
+                           f"seconds (its own inner limit was {inner_timeout} seconds) and was skipped"}
+        done = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
         record = self._read_flyover_result(result_json, readable_id, done)
         if record.get("error"):
             return {"path": None, "files": {},
@@ -1238,9 +1289,11 @@ class Exporter:
         The order: the DEM, then the colour products (the orthomosaic and
         the textured model), then the one colour correction every survey
         gets, then everything that reads the colour products (the
-        markers, the reports, the preview, and last the flyover video),
-        so the correction finishes before anything downstream sees the
-        files it rewrites.
+        markers, the reports, the preview, and last the flyover video when
+        flyover.enabled is true), so the correction finishes before
+        anything downstream sees the files it rewrites. The flyover step
+        is skipped entirely, not merely a no-op, when it is off: no
+        run_step call, no stage event, no note.
         """
         result = self.load_result(readable_id)
         if mode == "fresh":
@@ -1268,7 +1321,14 @@ class Exporter:
         if ortho:
             self.run_step(result, "preview", readable_id,
                           lambda: self.step_preview(readable_id, chunk, ortho, colour), mode)
-            self.run_step(result, "flyover", readable_id, lambda: self.step_flyover(readable_id, ortho), mode)
+            if self.params["flyover"]["enabled"]:
+                # Guarded here, not only inside step_flyover: run_step always announces a "stage"
+                # event before calling its function, so calling it at all while the setting is off
+                # would put a "flyover" stage (and, once step_flyover's own disabled check runs, a
+                # note) on every real survey's registry row forever, whether or not anyone wants the
+                # video. With the setting off a turn must be indistinguishable from one that never
+                # had this step (survey T20261104-171356, review defect 1).
+                self.run_step(result, "flyover", readable_id, lambda: self.step_flyover(readable_id, ortho), mode)
         self.save_working_copy()
         result["complete"] = ortho is not None
         self.save_result(result)

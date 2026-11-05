@@ -336,8 +336,16 @@ def _lerp_box(box_a: Box, box_b: Box, frac: float) -> Box:
 
     Interpolating the centre and the size, rather than the four edges
     directly, keeps the box's centre moving in a straight line even while
-    its size changes.
+    its size changes. frac 0 and 1 return `box_a` and `box_b` themselves,
+    not a recomputed copy: `a + (b - a) * 1.0` is not always bit-identical
+    to `b` once both have been through the centre-and-size round trip, and
+    camera_pose_at's own first and last frame must be exactly `whole`, not
+    merely close to it, for the loop point to be seamless.
     """
+    if frac <= 0.0:
+        return box_a
+    if frac >= 1.0:
+        return box_b
     ax, ay = box_a.center
     bx, by = box_b.center
     center = (ax + (bx - ax) * frac, ay + (by - ay) * frac)
@@ -352,16 +360,30 @@ def long_axis_of(box: Box) -> str:
 
 
 def close_zoom_size(whole: Box, axis: str) -> tuple:
-    """(width, height) of the close-zoom crop: `whole`'s `axis` divided by CLOSE_ZOOM_FACTOR.
+    """(width, height) of the close-zoom crop, always at exactly OUTPUT_ASPECT so it fills the
+    frame with no letterbox.
 
-    The other dimension follows from OUTPUT_ASPECT, so the close crop
-    already matches the 1920 by 1080 frame and needs no letterbox.
+    `axis` names whole's own long axis (where CLOSE_ZOOM_FACTOR applies);
+    whole's OTHER axis is its short one, and the crop's matching dimension
+    is capped at whole's own extent there. Without the cap, a long, thin
+    survey (a transect roughly ten times longer than it is wide) would ask
+    for more of the short axis than the survey actually has:
+    `_crop_and_fit` would then clamp the read back down to what is really
+    there, leaving the close zoom itself letterboxed, a margin of black
+    above and below the reef for the whole glide (review note C,
+    T20261104-171356). Capping here instead means the short axis always
+    fills the frame exactly, and the crop's long-axis dimension follows
+    from OUTPUT_ASPECT, which is zoomed in less than CLOSE_ZOOM_FACTOR
+    exactly when the survey's own short axis, not the zoom factor, is the
+    binding limit.
     """
     if axis == "width":
-        width = max(MIN_CROP_PX, whole.width / CLOSE_ZOOM_FACTOR)
-        return width, width / OUTPUT_ASPECT
-    height = max(MIN_CROP_PX, whole.height / CLOSE_ZOOM_FACTOR)
-    return height * OUTPUT_ASPECT, height
+        candidate_height = (whole.width / CLOSE_ZOOM_FACTOR) / OUTPUT_ASPECT
+        height = max(MIN_CROP_PX, min(candidate_height, whole.height))
+        return max(MIN_CROP_PX, height * OUTPUT_ASPECT), height
+    candidate_width = (whole.height / CLOSE_ZOOM_FACTOR) * OUTPUT_ASPECT
+    width = max(MIN_CROP_PX, min(candidate_width, whole.width))
+    return width, max(MIN_CROP_PX, width / OUTPUT_ASPECT)
 
 
 def glide_keyframes(whole: Box) -> tuple:

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -234,18 +235,20 @@ def test_the_interpreter_path_reaches_the_subprocess_command(tmp_path, monkeypat
     """The built command names the configured interpreter, this file's own flyover.py, and --ortho."""
     captured = {}
 
-    class FakeDone:
-        """A subprocess.run result that wrote nothing: step_flyover reads this as a soft failure."""
+    class FakeProc:
+        """A Popen stand-in whose communicate() reports nothing written: a soft failure, never a raise."""
 
+        pid = 424242
         returncode = 1
-        stdout = ""
-        stderr = ""
 
-    def fake_run(command, **_kwargs):
-        captured["command"] = command
-        return FakeDone()
+        def communicate(self, timeout=None):
+            return "", ""
 
-    monkeypatch.setattr(step2_export.subprocess, "run", fake_run)
+    def fake_popen(command, **kwargs):
+        captured["command"], captured["kwargs"] = command, kwargs
+        return FakeProc()
+
+    monkeypatch.setattr(step2_export.subprocess, "Popen", fake_popen)
     exporter = make_exporter(tmp_path, enabled=True, interpreter=sys.executable)
 
     record = exporter.step_flyover(READABLE_ID, ORTHO)
@@ -253,4 +256,127 @@ def test_the_interpreter_path_reaches_the_subprocess_command(tmp_path, monkeypat
     assert captured["command"][0] == sys.executable
     assert captured["command"][1].endswith("flyover.py")
     assert "--ortho" in captured["command"] and ORTHO["path"] in captured["command"]
-    assert record["path"] is None  # FakeDone wrote no result.json, so this is a soft-fail note
+    assert record["path"] is None  # FakeProc wrote no result.json, so this is a soft-fail note
+
+
+# -- D1: the setting off leaves no trace at all --------------------------------------------------
+
+def test_with_flyover_disabled_run_chunk_emits_no_flyover_event_at_all(tmp_path, monkeypatch):
+    """A turn with flyover.enabled false emits exactly the events a turn before this step existed
+    would: no "stage": "flyover" (run_step always announces one before calling its function, so the
+    guard belongs at the call site, not only inside step_flyover), no flyover note, and step_flyover
+    itself is never reached. Review defect 1 (T20261104-171356)."""
+    exporter = make_exporter(tmp_path, enabled=False)
+    seen = []
+    monkeypatch.setattr(step2_export.events, "emit", lambda kind, **kw: seen.append((kind, kw)))
+
+    def record_call(name, extra=None):
+        def step(*_args, **_kwargs):
+            return dict(extra or {}, files={})
+        return step
+
+    def must_not_be_called(*_a, **_k):
+        raise AssertionError("step_flyover must never run while flyover.enabled is false")
+
+    exporter.build_dem = lambda *a, **k: None
+    exporter.save_working_copy = lambda: None
+    exporter.step_dem = record_call("dem_export")
+    exporter.step_ortho = record_call("ortho", {"path": "ortho.tif", "resolution_m": 0.001, "width_px": 10,
+                                                "height_px": 10, "tfw": "x.tfw"})
+    exporter.step_model = record_call("model_export")
+    exporter.step_colour_correction = record_call("colour_correction")
+    exporter.step_markers = record_call("markers")
+    exporter.step_report = record_call("report")
+    exporter.step_manual_edit_report = record_call("manual_edit_report")
+    exporter.step_preview = record_call("preview")
+    exporter.step_flyover = must_not_be_called
+
+    exporter.run_chunk(READABLE_ID, chunk=None, scan={"photos_missing": 0}, mode="fresh")
+
+    stages = [kw["stage"] for kind, kw in seen if kind == "stage"]
+    assert stages == ["dem_export", "ortho", "model_export", "colour_correction", "markers",
+                      "report", "report", "preview"]  # manual_edit_report announces itself as "report" too
+    assert "flyover" not in stages
+    assert not any(kind == "note" for kind, _kw in seen)
+    assert "flyover" not in result_notes_text(seen)
+
+
+def result_notes_text(seen) -> str:
+    """Every "note" event's text, joined, for a substring check that a word never appears anywhere."""
+    return " ".join(kw.get("text", "") for kind, kw in seen if kind == "note")
+
+
+# -- D2: a hang never orphans ffmpeg ---------------------------------------------------------------
+
+FAKE_INNER_TIMEOUT_ARG = "--timeout-s"
+
+
+def test_the_inner_timeout_passed_to_flyover_is_strictly_below_the_outer_one(tmp_path, monkeypatch):
+    """flyover.py's own --timeout-s is below step_flyover's own outer timeout, with margin, so the
+    inner, self-cleaning ffmpeg kill (src/flyover.py's _run_ffmpeg_over_frames) always has time to
+    fire first in an ordinary hang. Review defect 2 (T20261104-171356)."""
+    captured = {}
+
+    class FakeProc:
+        pid = 4242424243
+
+        def communicate(self, timeout=None):
+            if timeout is not None:
+                raise step2_export.subprocess.TimeoutExpired(cmd="x", timeout=timeout)
+            return "", ""  # the drain call after the kill, no timeout given
+
+        def kill(self):
+            pass  # exercised only if os.getpgid(pid) itself fails on this fake, nonexistent pid
+
+    def fake_popen(command, **kwargs):
+        captured["command"], captured["kwargs"] = command, kwargs
+        return FakeProc()
+
+    monkeypatch.setattr(step2_export.subprocess, "Popen", fake_popen)
+    exporter = make_exporter(tmp_path, enabled=True, interpreter=sys.executable, timeout_s=600)
+
+    record = exporter.step_flyover(READABLE_ID, ORTHO)
+
+    command = captured["command"]
+    inner_timeout = float(command[command.index(FAKE_INNER_TIMEOUT_ARG) + 1])
+    assert 0 < inner_timeout < 600
+    assert captured["kwargs"].get("start_new_session") is True
+    assert record["path"] is None and "did not finish within" in record["note"]
+
+
+def test_a_hang_leaves_no_orphan_process_behind(tmp_path):
+    """Reproduces the reviewer's finding directly: a stand-in flyover.py spawns a real child process
+    (standing in for ffmpeg) and then hangs itself, forcing step_flyover's own outer timeout, not
+    flyover.py's own inner one, to be what fires. The fix (flyover.py runs in its own process group;
+    the outer timeout kills that whole group, not only flyover.py's own pid) must leave the spawned
+    child dead too; before the fix it was still running, unbounded, after step_flyover returned."""
+    interpreter = tmp_path / "hanging_interpreter.py"
+    interpreter.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, subprocess, sys, time\n"
+        "args = dict(zip(sys.argv[2::2], sys.argv[3::2]))\n"
+        "pid_path = os.path.join(os.path.dirname(args['--result-json']), 'child.pid')\n"
+        "os.makedirs(os.path.dirname(pid_path), exist_ok=True)\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "with open(pid_path, 'w', encoding='utf-8') as handle:\n"
+        "    handle.write(str(child.pid))\n"
+        "time.sleep(60)\n",  # flyover.py itself also hangs: the outer timeout, not the inner one, must act
+        encoding="utf-8")
+    interpreter.chmod(0o755)
+    exporter = make_exporter(tmp_path, enabled=True, interpreter=str(interpreter), timeout_s=2)
+
+    record = exporter.step_flyover(READABLE_ID, ORTHO)
+
+    assert record["path"] is None and "did not finish within" in record["note"]
+    pid_path = os.path.join(exporter.out, step2_export.FLYOVER_RESULTS_SUBDIR, "child.pid")
+    with open(pid_path, encoding="utf-8") as handle:
+        child_pid = int(handle.read().strip())
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError(f"child pid {child_pid} is still alive; the outer timeout did not kill its group")

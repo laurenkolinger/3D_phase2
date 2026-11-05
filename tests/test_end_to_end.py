@@ -198,13 +198,14 @@ def test_project_json_is_written_only_on_a_stage_or_chunk_change_not_on_a_percen
     test_progress_state.py) and none of them reaches project.json: its
     write count below is pinned to the exact number this run's "stage" and
     "scanned" events and the run's own start/tally/finish calls produce
-    (27, measured against this fixture: one "stage" event per run_step
-    call, including flyover, which this fixture's module defaults leave
-    switched off, so run_step still announces its stage before the
-    disabled check inside step_flyover returns a note), not a loose upper
-    bound, so a write wrongly added to the "progress" branch of on_event
-    (which would add 12 more) cannot hide behind a bound wide enough to
-    miss it.
+    (25, measured against this fixture), not a loose upper bound, so a
+    write wrongly added to the "progress" branch of on_event (which would
+    add 12 more) cannot hide behind a bound wide enough to miss it. This
+    fixture's module defaults leave flyover.enabled false, and the flyover
+    step is skipped at its own call site while off (src/step2_export.py's
+    run_chunk), never reaching run_step at all, so it adds nothing here
+    (review defect 1, T20261104-171356): the count is unchanged from
+    before that step existed.
     """
     project_json_calls = []
     progress_file_calls = []
@@ -222,7 +223,7 @@ def test_project_json_is_written_only_on_a_stage_or_chunk_change_not_on_a_percen
     monkeypatch.setattr(run_state, "update_project_json", spy_project_json)
     monkeypatch.setattr(progress_state.ProgressFile, "update", spy_progress_update)
     assert fake_project.run_cli(world) == 0
-    assert len(project_json_calls) == 27
+    assert len(project_json_calls) == 25
     assert all(set(kwargs.get("steps") or {}).issubset({1, 2, 3, "3"}) for kwargs in project_json_calls)
     assert len(progress_file_calls) == 12
     assert {call[3] for call in progress_file_calls} == {"elevation model", "orthomosaic", "model export"}

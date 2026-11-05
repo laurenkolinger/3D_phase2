@@ -55,6 +55,7 @@ import locations  # noqa: E402
 import manifest_out  # noqa: E402
 import metashape_procs  # noqa: E402
 import params as params_mod  # noqa: E402
+import progress_state  # noqa: E402
 import registry_client  # noqa: E402
 import run_state  # noqa: E402
 import space_check  # noqa: E402
@@ -518,6 +519,12 @@ class Run:
             raise Refusal(f"scale_utils.py of Voyager 1 is not at {self.scale_utils_dir}")
         self.gpu_mask = 0 if args.cpu_only else int(self.params["compute"]["gpu_mask"])
         self.run_id = args.run_id or self.run_dir.name
+        # A driver batch gives every turn the same --run-id (survey-4 round 2, D3), so the
+        # progress file is also keyed by this turn's own transect, the one thing that tells
+        # two turns of a batch apart.
+        progress_site, progress_transect = locations.site_transect(self.processing)
+        self.progress_state = progress_state.ProgressFile(
+            self.run_id, f"{progress_site.upper()}_{progress_transect.upper()}")
         # Read before this run takes the processing lock, which would make every row read as live.
         self.interrupted = {r["readable_id"] for r in self.rows
                             if (r.get("stage") or "") not in INACTIVE_STAGES
@@ -682,6 +689,13 @@ class Run:
             if not self.test:
                 for rid in ([event["id"]] if event.get("id") else self.ids):
                     registry_client.stage(rid, stage)
+        elif kind == "progress":
+            # A throttled in-between tick of one chunk's build or export, far more frequent than
+            # "stage": project.json (on the synced drive) is never touched here, only the local
+            # progress file (progress_state.py, off that drive) and the console/log line.
+            self.progress_state.update(event["id"], event["index"], event["count"], event["stage"], event["pct"],
+                                       force=event["pct"] >= 100)
+            self.say(f"{event['id']} ({event['index']} of {event['count']}): {event['stage']} {event['pct']} percent")
         elif kind == "chunk_done":
             self.done.add(event["id"])
             self.say(f"Step 2 checkpoint: {event['id']} complete")

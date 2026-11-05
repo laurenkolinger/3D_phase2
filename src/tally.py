@@ -194,6 +194,28 @@ def _extent_fact(step: dict):
     return json.dumps(extent, sort_keys=True) if extent else None
 
 
+COVERAGE_DECIMALS = 2  # centimetre precision: the atlas reads this as "max length and width", not a build input
+
+
+def _coverage_dimensions(scan_extent) -> tuple:
+    """(length, width) of a chunk's own-extent footprint: the larger and smaller horizontal span of scan_extent.
+
+    scan_extent is [min_x, min_y, min_z, max_x, max_y, max_z] in world
+    metres (step2_export.py's _region_extent); only x and y are
+    horizontal, so z (vertical) takes no part. Returns (None, None) when
+    there is no extent to measure, or it is not a 6-number list or tuple.
+    """
+    if not isinstance(scan_extent, (list, tuple)) or len(scan_extent) != 6:
+        return None, None
+    try:
+        min_x, min_y, _, max_x, max_y, _ = scan_extent
+        spans = sorted((round(max_x - min_x, COVERAGE_DECIMALS), round(max_y - min_y, COVERAGE_DECIMALS)),
+                      reverse=True)
+    except TypeError:
+        return None, None
+    return spans[0], spans[1]
+
+
 def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
     """(facts, links, units) of the `voyager2` section for one timepoint.
 
@@ -241,6 +263,16 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
         "tone_median": before.get("median") if before else None,
         "tone_high": before.get("high") if before else None,
     })
+    # Additive coverage facts (survey-4 T20261104-170423, data part): no new measurement, only a
+    # plainer name and a derived span the atlas can show without a reader having to parse
+    # scan_extent or know which of its six numbers is which.
+    facts["coverage_length_m"], facts["coverage_width_m"] = _coverage_dimensions(scan.get("scan_extent"))
+    facts["coverage_area_m2"] = facts.get("scan_area_m2")
+    # Round 2, D5: the manifest itself writes meters_per_pixel null for an unscaled timepoint
+    # (manifest_entry's own `scaled`, above); vigil_default_mm_per_pixel follows the identical
+    # rule, so it never claims a scale VIGIL's own ingest does not have for a no_bars row.
+    scaled = scan.get("scan_scale_class") != measures.SCALE_NO_BARS
+    facts["vigil_default_mm_per_pixel"] = facts.get("ortho_resolution_mm") if scaled else None
     links = {}
     for key, (step_name, field) in LINK_KEYS.items():
         facts[key] = _step(result, step_name).get(field)

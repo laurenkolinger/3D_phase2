@@ -23,12 +23,6 @@ Inputs: a fake psx JSON written by tests/fake_project.py (a chunk may carry
       FAKE_MS_WORLD_PIXEL=<label>     that chunk's native exports keep their size but their world files
                                       give a pixel size a part in a million off the built one
       FAKE_MS_REMOVE=raise|ignore     chunk.remove raises, or returns having removed nothing
-      A chunk spec's "orphan_orthomosaics"/"orphan_elevations" (lists of {footprint, resolution},
-      same shape as "orthomosaic"/"elevation") load as extra assets in the chunk's plural list
-      only, never the default single attribute: exactly what a build killed by a previous, separate
-      process leaves behind in a saved bundle Metashape never promoted. chunk.remove() removes one
-      like any other asset. Lets a test prove a fix discards a pre-existing orphan before building,
-      rather than letting it sit beside a fresh asset the next build makes.
       FAKE_MS_PROGRESS=<path>         append one "<call>:<label>:<pct>" line per progress() call a
                                       buildDem, buildOrthomosaic or exportModel callback receives
     A writable open writes <stem>.files/lock as Metashape does, a save to a
@@ -265,12 +259,6 @@ class Chunk:
         self.region = _Obj(center=Vector([0, 0, 0]), size=Vector([1, 1, 1]), rot=Matrix(1.0))
         self.elevation = _Raster(**spec["elevation"]) if spec.get("elevation") else None
         self.orthomosaic = _Raster(**spec["orthomosaic"]) if spec.get("orthomosaic") else None
-        # Extra assets a spec can carry beside the default one, in Metashape 2's plural list only,
-        # never the chunk's own default attribute: exactly what a build a previous, separate
-        # process (or an earlier test run) left running leaves behind, unpromoted, in a saved
-        # bundle. Empty ([]) for every spec that carries neither key, which is every other test.
-        self._orphan_orthomosaics = [_Raster(**r) for r in spec.get("orphan_orthomosaics", [])]
-        self._orphan_elevations = [_Raster(**r) for r in spec.get("orphan_elevations", [])]
 
     def _footprint(self, region):
         """The footprint a build covers: the region's box when one is given, else the chunk's own."""
@@ -366,16 +354,16 @@ class Chunk:
 
     @property
     def orthomosaics(self):
-        """Metashape 2's list of orthomosaic assets: any orphan the spec carried, then the default one."""
-        return list(self._orphan_orthomosaics) + ([self.orthomosaic] if self.orthomosaic is not None else [])
+        """Metashape 2's list of orthomosaic assets (the fake holds at most the default one)."""
+        return [self.orthomosaic] if self.orthomosaic is not None else []
 
     @property
     def elevations(self):
-        """Metashape 2's list of DEM assets: any orphan the spec carried, then the default one."""
-        return list(self._orphan_elevations) + ([self.elevation] if self.elevation is not None else [])
+        """Metashape 2's list of DEM assets (the fake holds at most the default one)."""
+        return [self.elevation] if self.elevation is not None else []
 
     def remove(self, items):
-        """Remove the orthomosaic and DEM assets passed (the default one or an orphan); anything else is refused."""
+        """Remove the orthomosaic and DEM assets passed; anything else passed is refused like an unknown item."""
         _record("remove", self.label)
         mode = os.environ.get("FAKE_MS_REMOVE", "")
         if mode == "raise":
@@ -389,10 +377,6 @@ class Chunk:
             elif item is not None and item is self.elevation:
                 self.elevation = None
                 self.spec.pop("elevation", None)
-            elif item in self._orphan_orthomosaics:
-                self._orphan_orthomosaics.remove(item)
-            elif item in self._orphan_elevations:
-                self._orphan_elevations.remove(item)
             else:
                 raise TypeError(f"the fake cannot remove {item!r}")
 

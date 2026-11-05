@@ -23,6 +23,7 @@ SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
+import measures  # noqa: E402
 import tally  # noqa: E402
 
 # The real MRS_T1_2023ann scan_extent, recorded 2026-11-04 13:44 AST (survey-4 T20261104-170423):
@@ -32,9 +33,12 @@ MRS_T1_2023ANN_SCAN_AREA_M2 = 22.055
 MRS_T1_2023ANN_ORTHO_RESOLUTION_M = 0.0001719188413
 
 
-def _row_facts(scan_extent=None, scan_area_m2=None, ortho_resolution_m=None, chunk_id="MRS_T1_2023ann"):
+def _row_facts(scan_extent=None, scan_area_m2=None, ortho_resolution_m=None, scan_scale_class=None,
+               chunk_id="MRS_T1_2023ann"):
     """row_facts() over a minimal result dict carrying only the keys this module's new facts read."""
-    result = {"id": chunk_id, "scan": {"scan_extent": scan_extent, "scan_area_m2": scan_area_m2}, "steps": {}}
+    result = {"id": chunk_id,
+              "scan": {"scan_extent": scan_extent, "scan_area_m2": scan_area_m2, "scan_scale_class": scan_scale_class},
+              "steps": {}}
     if ortho_resolution_m is not None:
         result["steps"]["ortho"] = {"resolution_m": ortho_resolution_m}
     facts, links, units = tally.row_facts(result, None, (None, None), {"facts": {}})
@@ -113,3 +117,21 @@ def test_row_facts_degrades_to_none_when_scan_extent_is_missing_never_crashes():
 def test_row_facts_vigil_default_is_none_when_no_orthomosaic_was_built():
     facts = _row_facts(scan_extent=MRS_T1_2023ANN_SCAN_EXTENT, scan_area_m2=MRS_T1_2023ANN_SCAN_AREA_M2)
     assert facts["vigil_default_mm_per_pixel"] is None
+
+
+# -- round 2, D5: a timepoint with no scale bars has no scale VIGIL would honour either ----------
+
+
+def test_a_no_bars_timepoint_never_reports_a_scale_vigil_does_not_have():
+    """Review probe E: an orthomosaic resolution exists, but with no scale bars the manifest's own
+    meters_per_pixel is null (manifest_entry's `scaled` rule), so vigil_default_mm_per_pixel must
+    match that null, never the raw millimetre number copied regardless of scale."""
+    facts = _row_facts(ortho_resolution_m=MRS_T1_2023ANN_ORTHO_RESOLUTION_M, scan_scale_class=measures.SCALE_NO_BARS)
+    assert facts["ortho_resolution_mm"] == 0.1719   # the raw build resolution is still recorded
+    assert facts["vigil_default_mm_per_pixel"] is None   # but never offered as a usable scale
+
+
+@pytest.mark.parametrize("scan_scale_class", [measures.SCALE_WITHIN, measures.SCALE_OVER, measures.SCALE_SINGLE_BAR])
+def test_every_scaled_class_still_reports_the_default_scale(scan_scale_class):
+    facts = _row_facts(ortho_resolution_m=MRS_T1_2023ANN_ORTHO_RESOLUTION_M, scan_scale_class=scan_scale_class)
+    assert facts["vigil_default_mm_per_pixel"] == 0.1719

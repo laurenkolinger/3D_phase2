@@ -519,7 +519,12 @@ class Run:
             raise Refusal(f"scale_utils.py of Voyager 1 is not at {self.scale_utils_dir}")
         self.gpu_mask = 0 if args.cpu_only else int(self.params["compute"]["gpu_mask"])
         self.run_id = args.run_id or self.run_dir.name
-        self.progress_state = progress_state.ProgressFile(self.run_id)
+        # A driver batch gives every turn the same --run-id (survey-4 round 2, D3), so the
+        # progress file is also keyed by this turn's own transect, the one thing that tells
+        # two turns of a batch apart.
+        progress_site, progress_transect = locations.site_transect(self.processing)
+        self.progress_state = progress_state.ProgressFile(
+            self.run_id, f"{progress_site.upper()}_{progress_transect.upper()}")
         # Read before this run takes the processing lock, which would make every row read as live.
         self.interrupted = {r["readable_id"] for r in self.rows
                             if (r.get("stage") or "") not in INACTIVE_STAGES

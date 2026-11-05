@@ -58,6 +58,10 @@ outputs:
   # deploy/descriptors/3D_phase2_texture_tone.yaml, status draft, schema 1.0.0; this entry is added here
   # at the same deploy turn that copies that descriptor into the live dictionary, not before, because
   # tests/test_module_yaml_argv.py refuses an output whose dataset has no live descriptor yet.
+  # 3D_phase2_flyover (flyover/{readable_id}_flyover.mp4) is drafted at
+  # deploy/descriptors/3D_phase2_flyover.yaml, status draft, schema 1.0.0, for the same reason: this
+  # entry is added once Lauren approves the trial look and the deploy turn copies that descriptor into
+  # the live dictionary. Until then flyover.enabled stays false and the step writes nothing to bind.
 
 # Hidden parameters: the driver (or the test-run tool) fills every one; the
 # form never shows them to a person. Each still carries a tooltip for the

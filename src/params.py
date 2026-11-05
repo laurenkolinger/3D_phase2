@@ -37,7 +37,7 @@ CHOICES = {
 NON_NEGATIVE = {("min_free_disk_gb",), ("compute", "min_available_gb"), ("dem", "resolution_mm"),
                 ("orthomosaic", "resolution_mm")}
 POSITIVE = {("output_estimate_gb_per_timepoint",), ("working_estimate_gb_per_timepoint",), ("psx", "upload_cap_gb"),
-           ("colour_correction", "timeout_s")}
+           ("colour_correction", "timeout_s"), ("flyover", "timeout_s")}
 GB = 1_000_000_000
 
 
@@ -115,6 +115,9 @@ def _validate(params: dict, path: Path) -> None:
                           f"{MIN_COLOUR_THREADS} to {MAX_COLOUR_THREADS}")
     if not isinstance(colour["interpreter"], str) or not colour["interpreter"].strip():
         raise ParamsError(f"{path}: colour_correction.interpreter must be the path of a python interpreter")
+    flyover = params["flyover"]
+    if not isinstance(flyover["interpreter"], str) or not flyover["interpreter"].strip():
+        raise ParamsError(f"{path}: flyover.interpreter must be the path of a python interpreter")
 
 
 def run_estimate_bytes(params: dict, timepoints: int) -> int:

@@ -200,7 +200,12 @@ def test_project_json_is_written_only_on_a_stage_or_chunk_change_not_on_a_percen
     "scanned" events and the run's own start/tally/finish calls produce
     (25, measured against this fixture), not a loose upper bound, so a
     write wrongly added to the "progress" branch of on_event (which would
-    add 12 more) cannot hide behind a bound wide enough to miss it.
+    add 12 more) cannot hide behind a bound wide enough to miss it. This
+    fixture's module defaults leave flyover.enabled false, and the flyover
+    step is skipped at its own call site while off (src/step2_export.py's
+    run_chunk), never reaching run_step at all, so it adds nothing here
+    (review defect 1, T20261104-171356): the count is unchanged from
+    before that step existed.
     """
     project_json_calls = []
     progress_file_calls = []

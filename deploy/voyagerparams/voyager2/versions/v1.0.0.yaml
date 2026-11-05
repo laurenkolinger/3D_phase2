@@ -36,6 +36,10 @@ voyager2:
     enabled: true
   preview:
     max_side_px: 2048
+  flyover:
+    enabled: false
+    interpreter: /home/bizon/anaconda3/envs/vicarius-tagfab/bin/python
+    timeout_s: 600
   psx:
     save: true
     keep_ortho_and_dem: false

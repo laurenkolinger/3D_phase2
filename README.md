@@ -15,7 +15,8 @@ Voyager 2 turns one manually edited TCRMP transect into its delivered products. 
 - the textured OBJ model;
 - the markers CSV VIGIL uses to place the Metashape alignment markers on each orthomosaic;
 - the Metashape report, plus a copy of the manual edit build report;
-- an 8-bit JPEG preview cropped to the model.
+- an 8-bit JPEG preview cropped to the model;
+- a looping flyover video of the orthomosaic, off by default until Lauren approves the trial look ([decision record 0005](docs/adr/0005-flyover-is-a-2d-pan-and-zoom-not-a-blender-render.md)).
 
 Per transect it also writes the Voyager 2 psx and `vigil_manifest.json`, the file VIGIL builds a study from. The orthomosaics are the product the last VIGIL step pulls down in bulk. Where the timepoints of a transect overlap is decided in VIGIL, which places each one from its own world file ([decision record 0004](docs/adr/0004-each-survey-on-its-own-extent.md)).
 
@@ -51,6 +52,9 @@ All live in `config/voyager2_defaults.yaml`; a version file may set any subset, 
 | `model_export.*` | TIFF texture, UVs, normals | Passed to `exportModel`. |
 | `report.enabled` | true | The Metashape report per timepoint. |
 | `preview.max_side_px` | 2048 | Longest side of the coarse export the preview is cut from; the preview is the part of it the model covers, so it can be smaller. |
+| `flyover.enabled` | false | True renders `flyover/{id}_flyover.mp4` after the preview step; false (the default, until Lauren approves the trial look, see Outputs below) skips it and leaves a note, never a failed timepoint. |
+| `flyover.interpreter` | the vicarius-tagfab conda environment | Has rasterio, numpy and Pillow, which Metashape's own Python does not carry; `src/flyover.py` runs as a subprocess under this interpreter, the same pattern `colour_correction.interpreter` uses. A run logs a note and skips the video if this is not installed. |
+| `flyover.timeout_s` | 600 | Longest the rendering subprocess may run for one survey before the survey's flyover is skipped with a note (10 minutes). |
 | `psx.save` | true | Save the Voyager 2 psx into `psx/` of the output folder. |
 | `psx.keep_ortho_and_dem` | false | False removes every orthomosaic and DEM asset from each chunk before the save, so the psx carries the edited model and markers (about 6.5 GB for MRS_T1); true keeps them (939 GB for MRS_T1). The rasters are delivered as the exported GeoTIFFs either way. The free space is read before the removal for the bundle without those assets, and again after it for the whole bundle when the removal failed. |
 | `psx.upload_cap_gb` | 50 | The test-run tool prints the saved psx size against this cap, and the driver's test deposit refuses a psx over it without `--allow-large-psx`. A real turn has its own fixed cap, `REAL_TURN_PSX_CAP_GB` (50 GB) in `src/run_phase2.py`, which no version file can raise: with `psx.keep_ortho_and_dem` false, a saved psx over it fails every timepoint of the run, so the driver's turn stops at its module stage and uploads nothing. |
@@ -75,9 +79,11 @@ MRS_T1_3doutput/
   reports/<id>_step2.pdf         3D_phase2_reports
   reports/<id>_manual_edit.pdf   copied when the processing folder has one
   previews/<id>_preview.jpg      3D_phase2_previews, with <id>_preview.jgw
+  flyover/<id>_flyover.mp4       3D_phase2_flyover (draft, see below), only when flyover.enabled is true
   psx/<stem>_voyager2.psx        3D_phase2_output_psx, with its .files bundle
   logs/step2_<stamp>.log         the console log
   logs/step2_results/<id>.json   the numbers each chunk produced, and _run_state.json for resume
+  logs/flyover_results/<id>.json src/flyover.py's own outcome for the chunk, read back by step_flyover; not a delivered dataset
 ```
 
 `module.yaml` binds eight outputs, each to a data-dictionary descriptor with `eml: true`:
@@ -94,6 +100,8 @@ MRS_T1_3doutput/
 | `3D_phase2_vigil_manifest` | `${output_folder}/vigil_manifest.json` | [3D_phase2_vigil_manifest](../../../_METADATA/dictionary/datasets/3D_phase2_vigil_manifest.yaml) | The manifest VIGIL builds a study from (schema 2.0.0): every timepoint with its own extent and pixel size. |
 
 `3D_phase2_lopoly_models` ([descriptor](../../../_METADATA/dictionary/datasets/3D_phase2_lopoly_models.yaml)) is deprecated: Voyager 2 no longer writes it, and its descriptor stays in the dictionary.
+
+`3D_phase2_flyover` is not one of the eight yet: its draft descriptor (schema 1.0.0) sits at `deploy/descriptors/3D_phase2_flyover.yaml` in this clone, and `module.yaml`'s own comment there says why the live `outputs:` entry waits (`tests/test_module_yaml_argv.py` refuses an output whose dataset has no live descriptor), the same pattern `3D_phase2_texture_tone` already follows. The step itself is built and tested (`flyover.enabled`, default false): a trial on four real surveys is under `/mnt/rip/chain_build/nov05/trials/flyover/` for Lauren's approval (docs/adr/0005). Once she approves the look, the same change that flips `flyover.enabled` on in a voyagerparams version also copies the descriptor into the live dictionary and adds the `module.yaml` entry.
 
 `analysis_params.yaml` is the file Voyager 1 wrote into the processing folder: the settings the model, its decimation and its texture were built with, before the manual edit. Voyager 2 reads nothing from it and changes nothing in it; it travels with the products so a reader of the output folder can see how the geometry and texture were made. The settings Voyager 2 itself used are `voyager2_settings.yaml` beside it. A real run's step 2 snapshot (`snapshots/<id>/step2/` in the registry) keeps a copy of both.
 

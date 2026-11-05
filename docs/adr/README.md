@@ -1,6 +1,6 @@
 # Decision records for 3D_phase2
 
-Last updated: 2026-10-31 (LO)
+Last updated: 2026-11-05 (LO)
 
 This folder holds the architecture decision records (ADRs) for the `3D_phase2` module: short notes that record that a decision was made and why, so a future reader does not undo it by accident. Format rules for every level are in `/mnt/rip/vicarius_drive/docs/agents/domain.md`; the rule that triggers a record is in the `Every change batch` section of `/mnt/rip/vicarius_drive/CLAUDE.md` under "Decision records".
 
@@ -12,6 +12,7 @@ This folder holds the architecture decision records (ADRs) for the `3D_phase2` m
 | [0002](0002-cpu-by-default-and-16-bit-orthomosaics.md) | Voyager 2 runs on the CPU by default and writes 16-bit orthomosaics | accepted |
 | [0003](0003-the-voyager2-psx-leaves-out-the-rasters.md) | The Voyager 2 psx leaves out the orthomosaic and DEM assets by default | accepted |
 | [0004](0004-each-survey-on-its-own-extent.md) | Each survey is exported on its own extent at its own resolution, with no shared frame | accepted |
+| [0005](0005-flyover-is-a-2d-pan-and-zoom-not-a-blender-render.md) | The flyover video is a 2D pan and zoom over the orthomosaic, not a Blender render of the mesh | accepted |
 
 ## Numbering
 

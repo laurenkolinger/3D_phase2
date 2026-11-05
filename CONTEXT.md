@@ -1,6 +1,6 @@
 # 3D_phase2 (VOYAGER 2): glossary
 
-Last updated: 2026-10-31 (LO)
+Last updated: 2026-11-05 (LO)
 
 The vocabulary of Voyager 2. Terms every module shares are in `/mnt/rip/vicarius_drive/CONTEXT.md`; the TCRMP 3D registry's own terms (readable id, processing folder, row facts, processing lock) are in `/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/CONTEXT.md`. Format rules: `/mnt/rip/vicarius_drive/docs/agents/domain.md`.
 
@@ -29,6 +29,10 @@ _Avoid_: full res (in prose), max resolution
 **Preview**:
 `previews/<id>_preview.jpg`: an 8-bit picture of a timepoint's orthomosaic at a coarser pixel size, cut to the bounding box of the pixels the model covers, with the `.jgw` world file of the cut.
 _Avoid_: thumbnail, quicklook
+
+**Flyover**:
+`flyover/<id>_flyover.mp4`: a looping 1920 by 1080 video of a timepoint's delivered orthomosaic, decimated and read with rasterio, that starts on the whole survey, glides along the transect's long axis at a closer zoom, and returns to the whole view at the start pose, with a label bar on every frame (site, transect, survey date, the TCRMP period in words, a scale bar). Switched off by default (`flyover.enabled`) until Lauren approves the trial look; a failure is a note, never a failed timepoint. `docs/adr/0005` records why this is a 2D pan and zoom, not a 3D render of the mesh.
+_Avoid_: preview video, render, animation
 
 **Voyager 2 settings**:
 `voyager2_settings.yaml` at the top of the output folder: the run, the parameter version it used (a voyagerparams `voyager2` version such as v1.0.0, or `module-defaults`), the file the parameters came from, the limits, the compute, and the whole `voyager2:` parameter set, which loads back as a version file. Voyager 1's `analysis_params.yaml` sits beside it unchanged.

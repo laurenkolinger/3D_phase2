@@ -268,7 +268,11 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
     # scan_extent or know which of its six numbers is which.
     facts["coverage_length_m"], facts["coverage_width_m"] = _coverage_dimensions(scan.get("scan_extent"))
     facts["coverage_area_m2"] = facts.get("scan_area_m2")
-    facts["vigil_default_mm_per_pixel"] = facts.get("ortho_resolution_mm")
+    # Round 2, D5: the manifest itself writes meters_per_pixel null for an unscaled timepoint
+    # (manifest_entry's own `scaled`, above); vigil_default_mm_per_pixel follows the identical
+    # rule, so it never claims a scale VIGIL's own ingest does not have for a no_bars row.
+    scaled = scan.get("scan_scale_class") != measures.SCALE_NO_BARS
+    facts["vigil_default_mm_per_pixel"] = facts.get("ortho_resolution_mm") if scaled else None
     links = {}
     for key, (step_name, field) in LINK_KEYS.items():
         facts[key] = _step(result, step_name).get(field)

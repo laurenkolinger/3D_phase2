@@ -1,8 +1,8 @@
 """
 Module: progress_state.py
-Purpose: The per-run progress file Voyager 2 keeps off the synced drive
+Purpose: The per-turn progress file Voyager 2 keeps off the synced drive
     while a chunk's long Metashape build or export runs: the latest stage
-    and percent for every chunk the run has touched so far, for the
+    and percent for every chunk the turn has touched so far, for the
     desktop's monitor and Vesper.llm's status digest to read. Kept under
     ~/.local/state/vicarius/voyager2 (ADR-0014: a file a timer or a percent
     tick changes belongs in a local state folder, never on the synced
@@ -12,10 +12,14 @@ Purpose: The per-run progress file Voyager 2 keeps off the synced drive
     hard rule).
 Inputs: progress events (chunk id, index, count, stage, pct) from
     run_phase2.py's on_event.
-Outputs: <state dir>/<run id>.progress.json, written atomically. A write
-    failure is printed once, to stderr, and never raised: this file is a
-    convenience for a live monitor, never a record a run's correctness
-    depends on.
+Outputs: <state dir>/<run id>__<transect>.progress.json, written
+    atomically. The run id alone is not enough to key this file: the
+    driver gives every turn of one batch the same --run-id (survey-4
+    round 2, D3), so the file also carries the "<SITE>_<T#>" of the one
+    transect the turn works on, which is unique per turn even when the
+    run id is not. A write failure is printed once, to stderr, and never
+    raised: this file is a convenience for a live monitor, never a record
+    a run's correctness depends on.
 """
 from __future__ import annotations
 
@@ -40,31 +44,43 @@ def state_dir(environ=os.environ) -> Path:
     return Path(override) if override else STATE_DIR_DEFAULT
 
 
-def path_for(run_id: str, environ=os.environ) -> Path:
-    """The progress file of one run: <state_dir>/<run id>.progress.json.
+def path_for(run_id: str, transect: str, environ=os.environ) -> Path:
+    """The progress file of one turn: <state_dir>/<run id>__<transect>.progress.json.
+
+    Keyed by run id AND transect, never run id alone: a driver batch
+    gives every turn the same --run-id, so the run id by itself cannot
+    tell two turns of one batch apart (survey-4 round 2, D3). `transect`
+    is expected as "<SITE>_<T#>", which is unique per turn even when
+    several turns share a run id.
 
     Raises:
-        ValueError: run_id is empty or holds a path separator (it names a
-            file directly under state_dir, never a nested or escaping path).
+        ValueError: run_id or transect is empty or holds a path separator
+            (each names part of a file directly under state_dir, never a
+            nested or escaping path).
     """
-    if not run_id or "/" in run_id or os.sep in run_id or (os.altsep and os.altsep in run_id):
-        raise ValueError(f"not a usable run id for a progress file: {run_id!r}")
-    return state_dir(environ) / f"{run_id}{FILE_SUFFIX}"
+    for value, label in ((run_id, "run id"), (transect, "transect")):
+        if not value or "/" in value or os.sep in value or (os.altsep and os.altsep in value):
+            raise ValueError(f"not a usable {label} for a progress file: {value!r}")
+    return state_dir(environ) / f"{run_id}__{transect}{FILE_SUFFIX}"
 
 
 class ProgressFile:
-    """One run's local progress file: the latest stage and percent per chunk.
+    """One turn's local progress file: the latest stage and percent per chunk.
 
     Written at most once every min_interval_s, except a chunk's guaranteed
     100 percent tick (force=True), which writes at once so the file never
     shows a stale in-progress percent after a chunk finishes.
     """
 
-    def __init__(self, run_id: str, min_interval_s: float = MIN_WRITE_INTERVAL_S, environ=os.environ):
-        """Parameters: run_id, this run's id; min_interval_s, the write throttle; environ, read for STATE_DIR_ENV."""
+    def __init__(self, run_id: str, transect: str, min_interval_s: float = MIN_WRITE_INTERVAL_S,
+                environ=os.environ):
+        """Parameters: run_id, this run's id; transect, "<SITE>_<T#>" of the turn's own transect
+        (the run id alone does not identify one turn of a driver batch); min_interval_s, the write
+        throttle; environ, read for STATE_DIR_ENV."""
         self.run_id = run_id
+        self.transect = transect
         self.min_interval_s = min_interval_s
-        self.path = path_for(run_id, environ)
+        self.path = path_for(run_id, transect, environ)
         self.chunks = self._load_existing()
         self._last_write = None
         self._warned = False
@@ -99,7 +115,7 @@ class ProgressFile:
 
     def _write(self, now: float) -> None:
         """Write the file; a failure is printed once and swallowed, never raised into the run it describes."""
-        body = {"run_id": self.run_id, "updated_at": ast_stamp(), "chunks": self.chunks}
+        body = {"run_id": self.run_id, "transect": self.transect, "updated_at": ast_stamp(), "chunks": self.chunks}
         try:
             atomic_write_text(str(self.path), json.dumps(body, indent=2, sort_keys=True) + "\n")
         except OSError as exc:

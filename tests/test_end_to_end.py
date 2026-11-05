@@ -226,14 +226,17 @@ def test_project_json_is_written_only_on_a_stage_or_chunk_change_not_on_a_percen
 
 
 def test_the_local_progress_file_carries_live_percents_off_the_synced_drive(world, tmp_path, monkeypatch):
-    """The file project.json's monitor would read instead for a live percentage during a run."""
+    """The file project.json's monitor would read instead for a live percentage during a turn."""
     state_dir = tmp_path / "progress_state"
     monkeypatch.setenv(progress_state.STATE_DIR_ENV, str(state_dir))
     assert fake_project.run_cli(world) == 0
     # project.json's own "id" is the run FOLDER's name; the progress file is named for the run's
-    # own --run-id (Run.run_id), which the manifest also carries under the same key.
+    # own --run-id (Run.run_id), which the manifest also carries under the same key, plus this
+    # turn's own transect (round 2, D3: the run id alone does not identify one turn of a batch).
     run_id = json.loads((world.output / "vigil_manifest.json").read_text())["run_id"]
-    body = json.loads(progress_state.path_for(run_id, environ={progress_state.STATE_DIR_ENV: str(state_dir)})
+    transect = f"{fake_project.SITE}_{fake_project.TRANSECT}"
+    body = json.loads(progress_state.path_for(run_id, transect,
+                                              environ={progress_state.STATE_DIR_ENV: str(state_dir)})
                       .read_text())
     assert set(body["chunks"]) == set(fake_project.IDS)
     for rid, entry in body["chunks"].items():

@@ -171,14 +171,16 @@ Exit codes: 0 done, 1 failed (one or more timepoints failed; the others are kept
 
 Every raster passes `src/tiff_check.py` before it is recorded: exactly one `.tif` in its folder and no block sibling, BigTIFF, the expected size within a pixel, tiled, four samples for the orthomosaic and one float sample for the DEM.
 
-The DEM rebuild, the orthomosaic build and the model export each carry a throttled progress callback (`src/step2_export.py`, `progress_callback`, ported from Voyager 1's `_progress_logger` in `3D_phase_1/github_repo/src/step1.py`): at most one tick every 30 seconds, plus a guaranteed final one at 100 percent. Each tick is a `progress` event naming the chunk, its 1-based position among the run's planned ids and how many there are, a plain-word stage (`elevation model`, `orthomosaic` or `model export`) and the percent, and a console line such as `MRS_T1_2024ann (3 of 4): orthomosaic 62 percent`. `run_phase2.py`'s `on_event` turns every tick into a write to the local progress file, never into `project.json`: `project.json` lives on the synced drive and is written only when a stage or a chunk changes, matching the platform's "nothing frequent on the synced drive" rule. `src/progress_state.py` keeps the per-run file at `~/.local/state/vicarius/voyager2/<run id>.progress.json` (`VOYAGER2_PROGRESS_STATE_DIR` moves the folder; the module's tests use this), atomically written at most once every 30 seconds (plus the guaranteed 100 percent tick), holding:
+The DEM rebuild, the orthomosaic build and the model export each carry a throttled progress callback (`src/step2_export.py`, `progress_callback`, ported from Voyager 1's `_progress_logger` in `3D_phase_1/github_repo/src/step1.py`): at most one tick every 30 seconds, plus a guaranteed final one at 100 percent. Each tick is a `progress` event naming the chunk, its 1-based position among the run's planned ids and how many there are, a plain-word stage (`elevation model`, `orthomosaic` or `model export`) and the percent, and a console line such as `MRS_T1_2024ann (3 of 4): orthomosaic 62 percent`. `run_phase2.py`'s `on_event` turns every tick into a write to the local progress file, never into `project.json`: `project.json` lives on the synced drive and is written only when a stage or a chunk changes, matching the platform's "nothing frequent on the synced drive" rule.
+
+`src/progress_state.py` keeps one file per turn at `~/.local/state/vicarius/voyager2/<run id>__<SITE>_<T#>.progress.json` (`VOYAGER2_PROGRESS_STATE_DIR` moves the folder; the module's tests use this). The run id alone does not name one turn: a driver batch gives every turn the same `--run-id` (its `z_sub` run label), so the file name also carries the transect the turn is working on, upper-cased, which is what tells two turns of one batch apart. To find the file for a turn you are watching: take the batch's run id (the driver's own record, or `vigil_manifest.json`'s `run_id` field once a turn finishes) and the transect that turn is processing (its processing folder's own name, `{SITE}_{T#}_3D`); the file is `<run id>__<SITE>_<T#>.progress.json`. The file is atomically written at most once every 30 seconds (plus the guaranteed 100 percent tick), holding:
 
 ```json
-{"run_id": "<run id>", "updated_at": "<AST timestamp>",
+{"run_id": "<run id>", "transect": "<SITE>_<T#>", "updated_at": "<AST timestamp>",
  "chunks": {"<readable id>": {"index": 3, "count": 4, "stage": "orthomosaic", "pct": 62}}}
 ```
 
-one entry per chunk the run has touched so far, kept across a resumed read of the same file. A write failure there (an unwritable folder, a full disk) is printed once to stderr and never fails the run: this file is a convenience for the desktop's monitor and Vesper.llm's status digest, never a record the run's own correctness depends on.
+one entry per chunk the turn has touched so far, kept across a resumed read of the same file. A write failure there (an unwritable folder, a full disk) is printed once to stderr and never fails the run: this file is a convenience for a future live monitor, never a record a run's correctness depends on.
 
 ## Gotchas and troubleshooting
 
@@ -189,7 +191,7 @@ one entry per chunk the run has touched so far, kept across a resumed read of th
 - A chunk with missing photos keeps its DEM, model, markers and report but gets no orthomosaic, and its row fails.
 - `.pause_requested` in the processing folder stops the run at the next chunk boundary (exit 42); relaunch to resume.
 - The orthomosaic and texture are 16-bit (the frames are 16-bit; Metashape 2.2.2 cannot write 8-bit). Use the preview JPEG for a quick look.
-- A live run's percent-by-chunk progress is `~/.local/state/vicarius/voyager2/<run id>.progress.json`, not `project.json`: `project.json`'s `current_step` only ever reads 1, 2 or 3, since it changes on a stage or chunk change, never a percent tick. The run id in the file name is the `--run-id` the run was launched with (`vigil_manifest.json`'s own `run_id` field after the run, or the driver's `batch_id`/turn naming before it), not the run folder's name under `inprocess/`.
+- A live turn's percent-by-chunk progress is `~/.local/state/vicarius/voyager2/<run id>__<SITE>_<T#>.progress.json`, not `project.json`: `project.json`'s `current_step` only ever reads 1, 2 or 3, since it changes on a stage or chunk change, never a percent tick. A driver batch gives every turn the same `--run-id`, so the file name also needs the turn's own transect (its processing folder's own name, `{SITE}_{T#}_3D`, upper-cased); the run id alone finds a batch, never one turn of it.
 
 ## Resume from cold
 

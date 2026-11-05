@@ -212,15 +212,71 @@ def bundle_bytes(bundle: str, skip_rasters: bool) -> int:
     return total
 
 
+def _assets_of_kind(chunk, plural: str, single: str) -> list:
+    """Every asset of one raster kind on `chunk`: Metashape 2's asset list, else the one default asset."""
+    items = getattr(chunk, plural, None)
+    if items is None:
+        items = [getattr(chunk, single, None)]
+    return [a for a in items if a is not None]
+
+
 def raster_assets(chunk) -> list:
     """Every orthomosaic and DEM asset of a chunk: Metashape 2's asset lists, else the single default assets."""
     assets = []
     for plural, single in RASTER_ATTRIBUTES:
-        items = getattr(chunk, plural, None)
-        if items is None:
-            items = [getattr(chunk, single, None)]
-        assets.extend(a for a in items if a is not None)
+        assets.extend(_assets_of_kind(chunk, plural, single))
     return assets
+
+
+def discard_stale_assets(chunk, plural: str, single: str, readable_id: str, what: str) -> int:
+    """Remove every existing asset of one raster kind from `chunk`, so the build that follows starts clean.
+
+    An interrupted build can leave an asset Metashape never promoted to the
+    chunk's own `single` attribute, so a later build's own replace_asset=True
+    finds nothing to replace and adds a new asset beside the stale one
+    instead of over it (survey-4 T20261104-154151: a 22 GB orthomosaic asset
+    from a killed CPU build survived beside the 351 GB orthomosaic.1 the
+    resumed run then built, on MRS_T1_2024ann's working copy). Clearing
+    every asset of this kind from this chunk before the build guarantees
+    the build that follows produces exactly one, whether or not Metashape's
+    own replace found something to replace.
+
+    Scoped to `chunk` alone by construction (every asset read and removed
+    here comes from this one chunk's own `plural`/`single` attributes):
+    never another chunk's asset, never the delivered psx (drop_rasters,
+    called only at save time on the document about to be written to the
+    output folder, is the only thing that touches that), and never the
+    Edit bench (locations.py's refusal runs long before any chunk is ever
+    opened here).
+
+    Parameters:
+        chunk: the one chunk about to be rebuilt.
+        plural, single: one pair from RASTER_ATTRIBUTES (the raster kind to clear).
+        readable_id: the chunk's id, for the note.
+        what: the plain-word kind, for the note ("orthomosaic" or "DEM").
+
+    Returns:
+        How many assets were removed (0 when the chunk held none, or the
+        removal did not take, same as drop_rasters' own after-the-fact check).
+    """
+    assets = _assets_of_kind(chunk, plural, single)
+    if not assets:
+        return 0
+    try:
+        chunk.remove(assets)
+    except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+        events.emit("note", id=readable_id, text=f"a stale {what} asset from an earlier build could not be "
+                                                  f"removed before this rebuild, so the chunk may end up keeping "
+                                                  f"two: {exc}")
+        return 0
+    if _assets_of_kind(chunk, plural, single):
+        events.emit("note", id=readable_id, text=f"a stale {what} asset from an earlier build was still there "
+                                                  f"after its removal, so the chunk may end up keeping two")
+        return 0
+    events.emit("note", id=readable_id,
+               text=f"removed {len(assets)} stale {what} asset(s) from an earlier interrupted build "
+                    f"before this rebuild")
+    return len(assets)
 
 
 def pci_bus_number(bus_id) -> int:
@@ -647,6 +703,7 @@ class Exporter:
         dem_params = self.params["dem"]
         started = now_s()
         if dem_params["source"] == "model":
+            discard_stale_assets(chunk, "elevations", "elevation", readable_id, "DEM")
             events.emit("stage", id=readable_id, stage="dem_build")
             chunk.buildDem(source_data=self.ms.DataSource.ModelData,
                            interpolation=self.ms.Interpolation.EnabledInterpolation,
@@ -682,6 +739,7 @@ class Exporter:
         ortho = self.params["orthomosaic"]
         estimate = int(self.params["working_estimate_gb_per_timepoint"] * GB)
         space_check.require_free(self.plan["psx"], estimate, self.floor, f"the orthomosaic of {readable_id}")
+        discard_stale_assets(chunk, "orthomosaics", "orthomosaic", readable_id, "orthomosaic")
         surface = self.ms.DataSource.ModelData if ortho["surface"] == "model" else self.ms.DataSource.ElevationData
         started = now_s()
         chunk.buildOrthomosaic(surface_data=surface, blending_mode=getattr(self.ms.BlendingMode, ortho["blending_mode"]),

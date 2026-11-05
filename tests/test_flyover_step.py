@@ -87,6 +87,8 @@ def make_exporter(tmp_path: Path, **flyover_overrides) -> step2_export.Exporter:
 
 
 ORTHO = {"path": "/x/ortho/MRS_T1_2024ann/MRS_T1_2024ann_ortho.tif"}
+MODEL = {"path": "/x/models/MRS_T1_2024ann/MRS_T1_2024ann.obj"}
+DEM = {"path": "/x/dems/MRS_T1_2024ann/MRS_T1_2024ann_dem.tif"}
 
 
 # -- run_chunk's ordering --------------------------------------------------------------------------
@@ -154,7 +156,7 @@ def test_disabled_flyover_returns_a_note_and_starts_no_subprocess(tmp_path, monk
         raise AssertionError("no subprocess should run when flyover.enabled is false")
 
     monkeypatch.setattr(step2_export.subprocess, "run", boom)
-    record = exporter.step_flyover(READABLE_ID, ORTHO)
+    record = exporter.step_flyover(READABLE_ID, MODEL, DEM, ORTHO)
     assert record["path"] is None and record["files"] == {}
     assert "switched off" in record["note"]
 
@@ -162,7 +164,7 @@ def test_disabled_flyover_returns_a_note_and_starts_no_subprocess(tmp_path, monk
 def test_a_missing_interpreter_is_a_note_never_a_raise(tmp_path):
     missing = str(tmp_path / "no_such_python")
     exporter = make_exporter(tmp_path, enabled=True, interpreter=missing)
-    record = exporter.step_flyover(READABLE_ID, ORTHO)
+    record = exporter.step_flyover(READABLE_ID, MODEL, DEM, ORTHO)
     assert record["path"] is None and record["files"] == {}
     assert "is not installed" in record["note"]
 
@@ -170,7 +172,7 @@ def test_a_missing_interpreter_is_a_note_never_a_raise(tmp_path):
 def test_a_subprocess_that_writes_no_result_json_is_a_note_never_a_raise(tmp_path):
     interpreter = fake_interpreter(tmp_path, record=None, stderr="boom from the fake interpreter", exit_code=9)
     exporter = make_exporter(tmp_path, enabled=True, interpreter=interpreter)
-    record = exporter.step_flyover(READABLE_ID, ORTHO)
+    record = exporter.step_flyover(READABLE_ID, MODEL, DEM, ORTHO)
     assert record["path"] is None and record["files"] == {}
     assert "boom from the fake interpreter" in record["note"]
 
@@ -178,7 +180,7 @@ def test_a_subprocess_that_writes_no_result_json_is_a_note_never_a_raise(tmp_pat
 def test_a_subprocess_that_reports_an_error_is_a_note_never_a_raise(tmp_path):
     interpreter = fake_interpreter(tmp_path, record={"error": "a fault was injected"}, exit_code=1)
     exporter = make_exporter(tmp_path, enabled=True, interpreter=interpreter)
-    record = exporter.step_flyover(READABLE_ID, ORTHO)
+    record = exporter.step_flyover(READABLE_ID, MODEL, DEM, ORTHO)
     assert record["path"] is None and record["files"] == {}
     assert "a fault was injected" in record["note"]
 
@@ -188,7 +190,7 @@ def test_a_subprocess_that_times_out_is_a_note_never_a_raise(tmp_path):
     slow.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n", encoding="utf-8")
     slow.chmod(0o755)
     exporter = make_exporter(tmp_path, enabled=True, interpreter=str(slow), timeout_s=1)
-    record = exporter.step_flyover(READABLE_ID, ORTHO)
+    record = exporter.step_flyover(READABLE_ID, MODEL, DEM, ORTHO)
     assert record["path"] is None and record["files"] == {}
     assert "did not finish within" in record["note"]
 
@@ -197,7 +199,7 @@ def test_a_subprocess_that_reports_success_but_wrote_no_file_is_a_note_never_a_r
     """record has no "error" and exits 0, but --out was never written (make_video=False)."""
     interpreter = fake_interpreter(tmp_path, record={"frames": 480, "fps": 24}, make_video=False)
     exporter = make_exporter(tmp_path, enabled=True, interpreter=interpreter)
-    record = exporter.step_flyover(READABLE_ID, ORTHO)
+    record = exporter.step_flyover(READABLE_ID, MODEL, DEM, ORTHO)
     assert record["path"] is None and record["files"] == {}
     assert "does not exist" in record["note"]
 
@@ -207,7 +209,7 @@ def test_a_successful_subprocess_builds_the_files_dict(tmp_path):
                                                       "height_px": 1080, "seconds": 9.1}, make_video=True)
     exporter = make_exporter(tmp_path, enabled=True, interpreter=interpreter)
 
-    record = exporter.step_flyover(READABLE_ID, ORTHO)
+    record = exporter.step_flyover(READABLE_ID, MODEL, DEM, ORTHO)
 
     expected_path = os.path.join(exporter.out, "flyover", READABLE_ID + "_flyover.mp4")
     assert record["path"] == expected_path
@@ -219,7 +221,7 @@ def test_a_successful_record_lets_a_later_resume_skip_rerendering(tmp_path):
     """product_ok sees the recorded file at its recorded size, so run_step reuses the record."""
     interpreter = fake_interpreter(tmp_path, record={"frames": 480, "fps": 24}, make_video=True)
     exporter = make_exporter(tmp_path, enabled=True, interpreter=interpreter)
-    first = exporter.step_flyover(READABLE_ID, ORTHO)
+    first = exporter.step_flyover(READABLE_ID, MODEL, DEM, ORTHO)
     first["ok"] = True
     assert exporter.product_ok(first) is True
 
@@ -232,7 +234,8 @@ def test_a_successful_record_lets_a_later_resume_skip_rerendering(tmp_path):
 
 
 def test_the_interpreter_path_reaches_the_subprocess_command(tmp_path, monkeypatch):
-    """The built command names the configured interpreter, this file's own flyover.py, and --ortho."""
+    """The built command names the configured interpreter, this file's own flyover.py, --blender,
+    and --model, --dem and --ortho (every one of the three Voyager 2 already has for this chunk)."""
     captured = {}
 
     class FakeProc:
@@ -251,12 +254,44 @@ def test_the_interpreter_path_reaches_the_subprocess_command(tmp_path, monkeypat
     monkeypatch.setattr(step2_export.subprocess, "Popen", fake_popen)
     exporter = make_exporter(tmp_path, enabled=True, interpreter=sys.executable)
 
-    record = exporter.step_flyover(READABLE_ID, ORTHO)
+    record = exporter.step_flyover(READABLE_ID, MODEL, DEM, ORTHO)
 
     assert captured["command"][0] == sys.executable
     assert captured["command"][1].endswith("flyover.py")
+    assert "--blender" in captured["command"]
+    assert "--model" in captured["command"] and MODEL["path"] in captured["command"]
+    assert "--dem" in captured["command"] and DEM["path"] in captured["command"]
     assert "--ortho" in captured["command"] and ORTHO["path"] in captured["command"]
     assert record["path"] is None  # FakeProc wrote no result.json, so this is a soft-fail note
+
+
+def test_a_missing_model_or_dem_omits_only_its_own_flag(tmp_path, monkeypatch):
+    """model_export's own step can fail and return no usable path (ChunkFailed catches that before
+    step_flyover is ever reached in a real run, but step_flyover itself must still degrade cleanly
+    if it is ever called with one part missing): --model (or --dem) is left off the command rather
+    than passed as the string "None", and the other two parts still reach it."""
+    captured = {}
+
+    class FakeProc:
+        pid = 424243
+        returncode = 1
+
+        def communicate(self, timeout=None):
+            return "", ""
+
+    def fake_popen(command, **kwargs):
+        captured["command"] = command
+        return FakeProc()
+
+    monkeypatch.setattr(step2_export.subprocess, "Popen", fake_popen)
+    exporter = make_exporter(tmp_path, enabled=True, interpreter=sys.executable)
+
+    exporter.step_flyover(READABLE_ID, None, DEM, ORTHO)
+
+    assert "--model" not in captured["command"]
+    assert "--dem" in captured["command"] and DEM["path"] in captured["command"]
+    assert "--ortho" in captured["command"] and ORTHO["path"] in captured["command"]
+    assert "None" not in captured["command"]
 
 
 # -- D1: the setting off leaves no trace at all --------------------------------------------------
@@ -335,7 +370,7 @@ def test_the_inner_timeout_passed_to_flyover_is_strictly_below_the_outer_one(tmp
     monkeypatch.setattr(step2_export.subprocess, "Popen", fake_popen)
     exporter = make_exporter(tmp_path, enabled=True, interpreter=sys.executable, timeout_s=600)
 
-    record = exporter.step_flyover(READABLE_ID, ORTHO)
+    record = exporter.step_flyover(READABLE_ID, MODEL, DEM, ORTHO)
 
     command = captured["command"]
     inner_timeout = float(command[command.index(FAKE_INNER_TIMEOUT_ARG) + 1])
@@ -365,7 +400,7 @@ def test_a_hang_leaves_no_orphan_process_behind(tmp_path):
     interpreter.chmod(0o755)
     exporter = make_exporter(tmp_path, enabled=True, interpreter=str(interpreter), timeout_s=2)
 
-    record = exporter.step_flyover(READABLE_ID, ORTHO)
+    record = exporter.step_flyover(READABLE_ID, MODEL, DEM, ORTHO)
 
     assert record["path"] is None and "did not finish within" in record["note"]
     pid_path = os.path.join(exporter.out, step2_export.FLYOVER_RESULTS_SUBDIR, "child.pid")

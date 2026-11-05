@@ -1,0 +1,206 @@
+"""
+Module: src/blender_flyover_render.py
+Purpose: Blender-side driver for the 3D flyover: import one survey's
+    delivered textured OBJ, decimate it to a triangle count that renders
+    fast, swap every material to an unlit emission of its own captured
+    texture (Task W4's "shown as captured, no added lighting"), then step
+    the camera from flyover3d_path.camera_pose_at across every frame and
+    write each one as a PNG into --frames-dir. This file is run only as a
+    subprocess argument to /snap/bin/blender (see step_flyover_3d in
+    step2_export.py); Metashape's own Python never imports it, so it is
+    free to use bpy, which only exists inside Blender's interpreter.
+Inputs (after Blender's own "--", so Blender's argument parser never sees
+    them): --obj (the delivered OBJ model), --frames-dir (an existing,
+    empty directory to fill with 000000.png upward), --width, --height
+    (the render resolution), --decimate-target-faces (optional override),
+    --samples (optional override).
+Outputs: --frames-dir filled with one PNG per frame, named by a
+    zero-padded frame index, plus a JSON line on stdout per frame
+    ("FRAME <index> <seconds>") so the calling process can show progress
+    and detect a stall; the process exits 0 on success. Any failure
+    (a missing or unreadable OBJ, zero imported geometry, a missing
+    font-free render path) raises, which Blender reports as a non-zero
+    exit and a Python traceback on stderr for the caller to read back.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import bpy
+import mathutils
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import flyover3d_path  # noqa: E402  (bpy scripts import after bpy on purpose; see module docstring)
+
+DECIMATE_TARGET_FACES_DEFAULT = 180_000  # fast on 64 CPU cores, still reads as a solid reef surface
+DECIMATE_MIN_RATIO = 0.01  # never decimate past 1% of the original faces, however dense the source
+CYCLES_SAMPLES_DEFAULT = 24  # enough to anti-alias an unlit emission surface; no light transport noise
+EMISSION_STRENGTH = 1.0
+
+
+def _bounding_box_world(objects) -> tuple:
+    """(min, max) (x, y, z) triples spanning every mesh object's world-space bounding box."""
+    mins = [math.inf, math.inf, math.inf]
+    maxs = [-math.inf, -math.inf, -math.inf]
+    for obj in objects:
+        for corner in obj.bound_box:
+            world = obj.matrix_world @ mathutils.Vector(corner)
+            for axis in range(3):
+                mins[axis] = min(mins[axis], world[axis])
+                maxs[axis] = max(maxs[axis], world[axis])
+    return tuple(mins), tuple(maxs)
+
+
+def import_and_prepare(obj_path: str, decimate_target_faces: int) -> tuple:
+    """Import `obj_path`, decimate it, and make every material an unlit emission of its own
+    texture.
+
+    Returns:
+        (bbox_min, bbox_max): the resulting mesh's world bounding box, which
+        flyover3d_path.camera_pose_at needs for every frame.
+
+    Raises:
+        RuntimeError: when the import produces no mesh object, or a mesh
+            with zero faces (an empty or corrupt OBJ).
+    """
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.wm.obj_import(filepath=obj_path, forward_axis="Y", up_axis="Z")
+    objects = [obj for obj in bpy.context.scene.objects if obj.type == "MESH"]
+    if not objects:
+        raise RuntimeError(f"importing {obj_path} produced no mesh object")
+    total_faces = sum(len(obj.data.polygons) for obj in objects)
+    if total_faces == 0:
+        raise RuntimeError(f"importing {obj_path} produced a mesh with zero faces")
+
+    ratio = max(DECIMATE_MIN_RATIO, min(1.0, decimate_target_faces / total_faces))
+    for obj in objects:
+        if ratio < 1.0:
+            bpy.context.view_layer.objects.active = obj
+            modifier = obj.modifiers.new(name="flyover_decimate", type="DECIMATE")
+            modifier.ratio = ratio
+            bpy.ops.object.modifier_apply(modifier=modifier.name)
+        _make_unlit_emission(obj)
+
+    return _bounding_box_world(objects)
+
+
+def _make_unlit_emission(obj) -> None:
+    """Rewire every material slot on `obj` so its surface is an unlit Emission of the image
+    texture Metashape's OBJ export already wired to Base Color (Task W4: "the texture shown as
+    captured, no added lighting"). A slot with no image texture node is left alone."""
+    for slot in obj.material_slots:
+        material = slot.material
+        if material is None or material.node_tree is None:
+            continue
+        nodes = material.node_tree.nodes
+        image_node = next((node for node in nodes if node.type == "TEX_IMAGE" and node.image), None)
+        output_node = next((node for node in nodes if node.type == "OUTPUT_MATERIAL"), None)
+        if image_node is None or output_node is None:
+            continue
+        emission = nodes.new("ShaderNodeEmission")
+        emission.inputs["Strength"].default_value = EMISSION_STRENGTH
+        material.node_tree.links.new(image_node.outputs["Color"], emission.inputs["Color"])
+        material.node_tree.links.new(emission.outputs["Emission"], output_node.inputs["Surface"])
+
+
+def _apply_pose(camera, pose: "flyover3d_path.CameraPose3D") -> None:
+    """Set `camera`'s transform and lens shift from one flyover3d_path.CameraPose3D.
+
+    Blender's un-rotated camera looks straight down its local -Z axis; with
+    the OBJ imported Z-up (see import_and_prepare), that is already a
+    straight-down (pitch_deg=90) view, so the pitch rotation below is
+    `90 - pitch_deg` about the camera's own X axis, applied before the
+    world-Z yaw (quaternion multiplication is right-to-left), matching
+    flyover3d_path.CameraPose3D's own documented convention.
+    """
+    camera.location = (pose.x, pose.y, pose.z)
+    pitch_quat = mathutils.Quaternion((1.0, 0.0, 0.0), math.radians(90.0 - pose.pitch_deg))
+    yaw_quat = mathutils.Quaternion((0.0, 0.0, 1.0), math.radians(pose.yaw_deg))
+    camera.rotation_mode = "QUATERNION"
+    camera.rotation_quaternion = yaw_quat @ pitch_quat
+    camera.data.shift_y = pose.shift_y
+    # A direct attribute assignment to .location/.rotation_quaternion does not retime
+    # camera.matrix_world on its own (verified empirically: the render used the previous frame's
+    # stale transform without this call, every time); the render call itself does not force this
+    # either, so every frame needs its own explicit evaluation before bpy.ops.render.render.
+    bpy.context.view_layer.update()
+
+
+def render_frames(bbox_min: tuple, bbox_max: tuple, frames_dir: Path, width: int, height: int,
+                  samples: int, frame_indices) -> None:
+    """Render `frame_indices` (each a flyover3d_path frame index) into `frames_dir`.
+
+    Every frame is a complete, independent Cycles CPU render; a camera and
+    a minimal scene are set up once and reused, so only the pose and the
+    render call change per frame.
+    """
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.use_denoising = False  # emission-only shading has no light-transport noise to clean
+    scene.cycles.samples = samples
+    scene.render.resolution_x = width
+    scene.render.resolution_y = height
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGB"
+    scene.world = bpy.data.worlds.new("flyover_black")
+    background = scene.world.node_tree.nodes["Background"]  # a new World defaults to use_nodes=True
+    background.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)  # a miss ray reads as black
+    background.inputs["Strength"].default_value = 0.0
+
+    camera_data = bpy.data.cameras.new("flyover_camera")
+    camera_data.lens_unit = "FOV"
+    camera_data.angle = math.radians(flyover3d_path.CAMERA_FOV_DEG)
+    camera = bpy.data.objects.new("flyover_camera", camera_data)
+    bpy.context.collection.objects.link(camera)
+    scene.camera = camera
+
+    for frame_index in frame_indices:
+        t_s = frame_index / flyover3d_path.FPS
+        pose = flyover3d_path.camera_pose_at(t_s, bbox_min, bbox_max)
+        _apply_pose(camera, pose)
+        scene.render.filepath = str(frames_dir / f"{frame_index:06d}.png")
+        started = time.monotonic()
+        bpy.ops.render.render(write_still=True)
+        print(f"FRAME {frame_index} {time.monotonic() - started:.3f}", flush=True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """This driver's own argument parser (argv is everything after Blender's own "--")."""
+    parser = argparse.ArgumentParser(description="Render one survey's 3D flyover frames.")
+    parser.add_argument("--obj", required=True)
+    parser.add_argument("--frames-dir", required=True)
+    parser.add_argument("--width", type=int, required=True)
+    parser.add_argument("--height", type=int, required=True)
+    parser.add_argument("--decimate-target-faces", type=int, default=DECIMATE_TARGET_FACES_DEFAULT)
+    parser.add_argument("--samples", type=int, default=CYCLES_SAMPLES_DEFAULT)
+    parser.add_argument("--frame-start", type=int, default=0)
+    parser.add_argument("--frame-end", type=int, default=flyover3d_path.TOTAL_FRAMES)
+    parser.add_argument("--frame-step", type=int, default=1, help="Render every Nth frame index "
+                        "(a quick low-frame-rate preview of the full path; 1 for every frame).")
+    return parser
+
+
+def main() -> None:
+    """Parse this script's own argv (after Blender's "--"), render, and print the result."""
+    argv = sys.argv[sys.argv.index("--") + 1:]
+    args = build_parser().parse_args(argv)
+    frames_dir = Path(args.frames_dir)
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    bbox_min, bbox_max = import_and_prepare(args.obj, args.decimate_target_faces)
+    frame_indices = list(range(args.frame_start, args.frame_end, args.frame_step))
+    render_frames(bbox_min, bbox_max, frames_dir, args.width, args.height, args.samples, frame_indices)
+    # One final, machine-readable line the caller parses instead of screen-scraping Blender's own
+    # log output (which freely mixes in its own banners and warnings on the same stream).
+    print("RESULT " + json.dumps({"bbox_min": list(bbox_min), "bbox_max": list(bbox_max),
+                                  "frames_rendered": len(frame_indices)}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

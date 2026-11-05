@@ -39,7 +39,8 @@ voyager2:
   flyover:
     enabled: false
     interpreter: /home/bizon/anaconda3/envs/vicarius-tagfab/bin/python
-    timeout_s: 600
+    blender: /snap/bin/blender
+    timeout_s: 3600
   psx:
     save: true
     keep_ortho_and_dem: false

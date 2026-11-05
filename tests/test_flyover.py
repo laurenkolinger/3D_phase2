@@ -1,13 +1,13 @@
 """
 Module: tests/test_flyover.py
 Purpose: src/flyover.py's pure-Python logic: readable id parsing, the
-    period and label wording, the site name lookup and its fallback, the
-    scale bar's nice-number choice, and the camera path's keyframes and
-    timeline math. None of this needs rasterio, numpy or Pillow (see the
-    module under test's own docstring), so every test here runs for real
-    under the default test interpreter; the heavier, array- and
-    subprocess-based behaviour (reading a real orthomosaic, drawing a
-    frame, calling ffmpeg) is tests/test_flyover_render.py instead.
+    period and label wording, the site name lookup and its fallback, and
+    the scale bar's nice-number choice. None of this needs rasterio,
+    numpy or Pillow (see the module under test's own docstring), so every
+    test here runs for real under the default test interpreter; the
+    camera path itself is tests/test_flyover3d_path.py, and the heavier,
+    subprocess-based behaviour (Blender, the DEM/ortho fallback, ffmpeg)
+    is tests/test_flyover_render.py and tests/test_flyover3d_fallback.py.
 Inputs: tiny CSV and JSON fixtures written under pytest's tmp_path.
 Outputs: none outside tmp_path.
 """
@@ -163,102 +163,6 @@ def test_nice_scale_cm_falls_back_to_the_largest_candidate_when_every_one_is_too
     assert px == (cm / flyover.CM_PER_M) / 1000.0
 
 
-# -- the camera path ------------------------------------------------------------------------------
-
-def test_ease_in_out_bounds_and_midpoint():
-    assert flyover.ease_in_out(0.0) == 0.0
-    assert flyover.ease_in_out(1.0) == 1.0
-    assert flyover.ease_in_out(0.5) == 0.5
-    assert flyover.ease_in_out(-5.0) == 0.0  # clamped
-    assert flyover.ease_in_out(5.0) == 1.0  # clamped
-
-
-def test_long_axis_of_picks_the_longer_side_and_ties_go_to_width():
-    assert flyover.long_axis_of(flyover.Box(0, 0, 100, 10)) == "width"
-    assert flyover.long_axis_of(flyover.Box(0, 0, 10, 100)) == "height"
-    assert flyover.long_axis_of(flyover.Box(0, 0, 50, 50)) == "width"
-
-
-def test_close_zoom_size_divides_the_long_axis_and_keeps_the_output_aspect():
-    """A box wide enough that the short axis is not the binding limit: the ordinary 1/3 zoom applies."""
-    width, height = flyover.close_zoom_size(flyover.Box(0, 0, 900, 300), "width")
-    assert round(width, 3) == 300.0
-    assert round(width / height, 3) == round(flyover.OUTPUT_ASPECT, 3)
-
-
-def test_close_zoom_size_hugs_a_thin_ribbon_s_own_short_axis():
-    """A long, thin survey (review note C, T20261104-171356): the close zoom must never ask for more
-    of the short axis than the survey actually has, so it fills the frame's height completely
-    instead of a letterboxed black margin above and below; the long axis follows, zoomed in less
-    than the ordinary CLOSE_ZOOM_FACTOR, because the short axis, not the zoom factor, is binding."""
-    whole = flyover.Box(0, 0, 900, 90)  # a 10:1 ribbon, close to MRS_T1_2024ann's and 2025_pbl's own shape
-    width, height = flyover.close_zoom_size(whole, "width")
-    assert height == whole.height
-    assert round(width / height, 3) == round(flyover.OUTPUT_ASPECT, 3)
-    assert width < whole.width / flyover.CLOSE_ZOOM_FACTOR
-
-
-def test_close_zoom_size_hugs_a_thin_ribbon_s_own_short_axis_on_the_height_branch():
-    """The same cap, for a survey whose long axis is height instead of width."""
-    whole = flyover.Box(0, 0, 90, 900)
-    width, height = flyover.close_zoom_size(whole, "height")
-    assert width == whole.width
-    assert round(width / height, 3) == round(flyover.OUTPUT_ASPECT, 3)
-    assert height < whole.height / flyover.CLOSE_ZOOM_FACTOR
-
-
-def test_glide_keyframes_sit_flush_with_each_end_of_the_long_axis():
-    whole = flyover.Box(left=0, top=0, right=900, bottom=100)
-    whole_out, start, end = flyover.glide_keyframes(whole)
-    assert whole_out == whole
-    assert start.left == whole.left  # flush with the left edge, never past it
-    assert end.right == whole.right  # flush with the right edge, never past it
-    # One zoom level throughout the glide: start and end are built from the same close_zoom_size
-    # call, so their width and height agree to float precision, not necessarily to the last bit
-    # (each box's own centre differs by hundreds of pixels, and centre +/- half a size does not
-    # always cancel identically at very different magnitudes).
-    assert start.width == pytest.approx(end.width) and start.height == pytest.approx(end.height)
-    assert start.center[1] == end.center[1] == whole.center[1]  # the short axis never moves
-
-
-def test_camera_pose_at_starts_and_ends_on_the_whole_view_for_a_seamless_loop():
-    whole = flyover.Box(left=0, top=0, right=900, bottom=100)
-    _whole, start, end = flyover.glide_keyframes(whole)
-    at_start = flyover.camera_pose_at(0.0, whole, start, end)
-    at_end = flyover.camera_pose_at(flyover.TOTAL_DURATION_S, whole, start, end)
-    assert at_start == whole
-    assert at_end == whole
-
-
-def test_camera_pose_at_reaches_the_close_keyframes_at_each_segment_boundary():
-    whole = flyover.Box(left=0, top=0, right=900, bottom=100)
-    _whole, start, end = flyover.glide_keyframes(whole)
-    at_zoom_in_end = flyover.camera_pose_at(flyover.DURATION_ZOOM_IN_S, whole, start, end)
-    at_glide_end = flyover.camera_pose_at(flyover.DURATION_ZOOM_IN_S + flyover.DURATION_GLIDE_S, whole, start, end)
-    assert at_zoom_in_end == start
-    assert at_glide_end == end
-
-
-def test_camera_pose_at_moves_strictly_between_keyframes_mid_segment():
-    """A pose halfway through the glide sits strictly between the two close keyframes, not on either."""
-    whole = flyover.Box(left=0, top=0, right=900, bottom=100)
-    _whole, start, end = flyover.glide_keyframes(whole)
-    mid_t = flyover.DURATION_ZOOM_IN_S + flyover.DURATION_GLIDE_S / 2.0
-    mid = flyover.camera_pose_at(mid_t, whole, start, end)
-    assert start.left < mid.left < end.left
-    assert mid.width == pytest.approx(start.width)  # the glide only moves the centre, never the zoom level
-
-
-def test_camera_pose_at_rejects_a_negative_time():
-    whole = flyover.Box(left=0, top=0, right=900, bottom=100)
-    _whole, start, end = flyover.glide_keyframes(whole)
-    try:
-        flyover.camera_pose_at(-1.0, whole, start, end)
-        raise AssertionError("a negative time must raise ValueError")
-    except ValueError:
-        pass
-
-
-def test_box_from_center_never_shrinks_below_min_crop_px():
-    box = flyover._box_from_center((10, 10), 0.0, 0.0)
-    assert box.width == flyover.MIN_CROP_PX and box.height == flyover.MIN_CROP_PX
+# The 3D camera path itself (ease_in_out, the beat schedule, always-above/never-behind/loop-closes)
+# is tests/test_flyover3d_path.py, against src/flyover3d_path.py, which this module's render_video
+# calls; the DEM/orthomosaic fallback mesh is tests/test_flyover3d_fallback.py.

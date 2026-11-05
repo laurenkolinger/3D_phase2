@@ -118,6 +118,8 @@ def _validate(params: dict, path: Path) -> None:
     flyover = params["flyover"]
     if not isinstance(flyover["interpreter"], str) or not flyover["interpreter"].strip():
         raise ParamsError(f"{path}: flyover.interpreter must be the path of a python interpreter")
+    if not isinstance(flyover["blender"], str) or not flyover["blender"].strip():
+        raise ParamsError(f"{path}: flyover.blender must be the path of a Blender executable")
 
 
 def run_estimate_bytes(params: dict, timepoints: int) -> int:

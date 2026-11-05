@@ -1,17 +1,23 @@
 """
 Module: tests/test_flyover_render.py
-Purpose: The real, end-to-end promises of src/flyover.py that
-    tests/test_flyover.py (pure path and label math) and
-    tests/test_flyover_step.py (step2_export.py's wiring, with a fake
-    interpreter) cannot prove: a real rasterio read of a real GeoTIFF, a
-    real Pillow-drawn frame, and a real ffmpeg encode produce a video
-    ffprobe agrees is correctly shaped, and every adversarial input named
-    in the build brief (a missing, unreadable, 1 by 1 pixel or extreme
-    aspect ratio orthomosaic, one with no world file, a site code the
-    table does not know, a missing or failing ffmpeg, a read-only output
-    folder) comes back as a plain error, never a crash.
-Inputs: tiny synthetic 4-band uint16 GeoTIFFs built with rasterio under
-    pytest's tmp_path; the real /usr/bin/ffmpeg and /usr/bin/ffprobe.
+Purpose: The real, end-to-end promises of src/flyover.py's render_video
+    that tests/test_flyover.py (pure label and scale-bar math) and
+    tests/test_flyover3d_path.py (the camera path) cannot prove: a real
+    Pillow-drawn label composited onto a rendered frame and a real ffmpeg
+    encode produce a video ffprobe agrees is correctly shaped, driven
+    through a fake "blender" executable so the suite never waits on a
+    real multi-minute Cycles render (that is the trial, run by hand, not
+    this suite). The fake blender honours src/blender_flyover_render.py's
+    own stdout contract (one final "RESULT {json}" line) exactly, so
+    render_video's own parsing of it is exercised for real. Also covers
+    every adversarial input the build brief named for this layer: a
+    missing model with no DEM/orthomosaic to fall back to, a model that
+    cannot be read falling back to a real DEM/orthomosaic mesh, Blender
+    exiting non-zero, timing out, or reporting the wrong frame count, and
+    a missing or failing ffmpeg.
+Inputs: a tiny synthetic OBJ (3 vertices, 1 face) and tiny synthetic DEM
+    and orthomosaic GeoTIFFs, all under pytest's tmp_path; the real
+    /usr/bin/ffmpeg and /usr/bin/ffprobe.
 Outputs: none outside tmp_path.
 Environment: needs rasterio, numpy and Pillow, and /usr/bin/ffmpeg and
     /usr/bin/ffprobe on the box; skips with a stated reason otherwise. Run
@@ -34,11 +40,11 @@ rasterio = pytest.importorskip("rasterio", reason=SKIP_REASON)
 pytest.importorskip("numpy", reason=SKIP_REASON)
 pytest.importorskip("PIL", reason=SKIP_REASON)
 import numpy as np  # noqa: E402
-from rasterio.transform import from_origin  # noqa: E402
 
 CLONE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CLONE / "src"))
 import flyover  # noqa: E402
+import flyover3d_path  # noqa: E402
 
 FFMPEG = "/usr/bin/ffmpeg"
 FFPROBE = "/usr/bin/ffprobe"
@@ -46,27 +52,67 @@ if not os.path.isfile(FFMPEG) or not os.path.isfile(FFPROBE):
     pytest.skip(f"{FFMPEG} and {FFPROBE} are both needed", allow_module_level=True)
 
 READABLE_ID = "MRS_T1_2024_pbl"
-FAST_FRAMES = 3  # enough to prove a video comes out, far faster than a full 480-frame render
+FAST_FRAMES = 4  # enough to prove a video comes out, far faster than a full 1920-frame render
+FAST_WIDTH, FAST_HEIGHT = 64, 36  # keeps the fake frames, the label draw and ffmpeg itself near-instant
 
 
-def make_ortho(path: Path, width: int = 400, height: int = 120, pixel_m: float = 0.001,
-               with_crs: bool = True, border_px: int = 4) -> None:
-    """A small 4-band uint16 GeoTIFF: a colour gradient with a valid-alpha region inset by `border_px`."""
-    transform = from_origin(0, height * pixel_m, pixel_m, pixel_m) if with_crs else rasterio.Affine.identity()
+def make_obj(path: Path) -> None:
+    """The smallest real OBJ _why_model_unreadable (and a real Blender) would accept: one triangle."""
+    path.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+
+
+def make_dem(path: Path, width: int = 20, height: int = 10) -> None:
+    from rasterio.transform import from_origin
+    transform = from_origin(0.0, height * 0.01, 0.01, 0.01)
+    elevation = np.zeros((height, width), dtype=np.float32)
+    with rasterio.open(path, "w", driver="GTiff", width=width, height=height, count=1, dtype="float32",
+                       crs="EPSG:32601", transform=transform, nodata=-32767.0) as dst:
+        dst.write(elevation, 1)
+
+
+def make_ortho(path: Path, width: int = 20, height: int = 10) -> None:
     data = np.zeros((4, height, width), dtype=np.uint16)
-    data[0] = np.linspace(0, 65535, width, dtype=np.uint16)[np.newaxis, :]
-    data[1] = np.linspace(0, 65535, height, dtype=np.uint16)[:, np.newaxis]
-    data[2] = 30000
+    data[:3] = 30000
     data[3] = 65535
-    if border_px > 0 and height > 2 * border_px and width > 2 * border_px:
-        data[3, :border_px, :] = 0
-        data[3, -border_px:, :] = 0
-        data[3, :, :border_px] = 0
-        data[3, :, -border_px:] = 0
-    kwargs = {"crs": "EPSG:32601", "transform": transform} if with_crs else {}
-    with rasterio.open(path, "w", driver="GTiff", width=width, height=height, count=4, dtype="uint16",
-                       **kwargs) as dst:
+    with rasterio.open(path, "w", driver="GTiff", width=width, height=height, count=4, dtype="uint16") as dst:
         dst.write(data)
+
+
+def fake_blender(tmp_path: Path, name: str = "fake_blender.py", frames_rendered: int = None,
+                 exit_code: int = 0, write_result: bool = True, sleep_s: float = 0.0,
+                 bbox_min=(0.0, 0.0, 0.0), bbox_max=(1.0, 1.0, 0.2)) -> str:
+    """A stand-in for /snap/bin/blender: parses --frames-dir/--width/--height out of its own argv
+    (everything blender_flyover_render.py would otherwise read after Blender's own "--"), writes
+    `frames_rendered` (default: flyover3d_path.TOTAL_FRAMES, patched down to FAST_FRAMES by the
+    fast_render fixture) tiny solid PNGs there, and prints the same "RESULT {json}" line the real
+    script's main() does.
+    """
+    from PIL import Image
+    path = tmp_path / name
+    expected = flyover3d_path.TOTAL_FRAMES if frames_rendered is None else frames_rendered
+    body = (
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "def opt(flag, default=None):\n"
+        "    return argv[argv.index(flag) + 1] if flag in argv else default\n"
+        f"time.sleep({sleep_s})\n"
+        f"frames_dir = Path(opt('--frames-dir'))\n"
+        "frames_dir.mkdir(parents=True, exist_ok=True)\n"
+        "width, height = int(opt('--width')), int(opt('--height'))\n"
+        "from PIL import Image\n"
+        f"for i in range({expected}):\n"
+        "    Image.new('RGB', (width, height), (10, 120, 90)).save(frames_dir / f'{i:06d}.png')\n"
+    )
+    if write_result:
+        body += (f"print('RESULT ' + json.dumps({{'bbox_min': {list(bbox_min)!r}, "
+                f"'bbox_max': {list(bbox_max)!r}, 'frames_rendered': {expected}}}))\n")
+    else:
+        body += "print('blender crashed before writing a RESULT line', file=sys.stderr)\n"
+    body += f"sys.exit({exit_code})\n"
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
 
 
 def ffprobe_stream(path) -> dict:
@@ -79,204 +125,197 @@ def ffprobe_stream(path) -> dict:
 
 @pytest.fixture
 def fast_render(monkeypatch):
-    """Renders FAST_FRAMES frames instead of a full TOTAL_FRAMES, for a test that only needs to know
-    a video comes out, not exactly how long it is (that is test_a_full_length_render_is_the_right_shape's
-    own job): every adversarial case below still renders in a fraction of a second rather than several."""
-    monkeypatch.setattr(flyover, "TOTAL_FRAMES", FAST_FRAMES)
+    """TOTAL_FRAMES down to FAST_FRAMES and the output video down to FAST_WIDTH by FAST_HEIGHT, so
+    every case below renders, labels and encodes in a fraction of a second rather than several
+    minutes; flyover.py reads both through the flyover3d_path module and its own OUTPUT_* constants
+    at call time, so patching them here reaches every layer render_video touches."""
+    monkeypatch.setattr(flyover3d_path, "TOTAL_FRAMES", FAST_FRAMES)
+    monkeypatch.setattr(flyover, "OUTPUT_WIDTH_PX", FAST_WIDTH)
+    monkeypatch.setattr(flyover, "OUTPUT_HEIGHT_PX", FAST_HEIGHT)
 
 
-# -- the one full-length, exactly-shaped render ----------------------------------------------------
+# -- the happy path, through a real label draw and a real ffmpeg encode -------------------------
 
-def test_a_full_length_render_is_the_right_shape(tmp_path):
-    ortho = tmp_path / "ortho.tif"
-    make_ortho(ortho)
-    out = tmp_path / "flyover.mp4"
+def test_render_video_with_a_real_model_produces_a_real_mp4(tmp_path, fast_render):
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    blender = fake_blender(tmp_path)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
 
-    result = flyover.build_flyover(str(ortho), str(out), READABLE_ID, str(flyover.DEFAULT_SITE_TABLE),
-                                   None, FFMPEG, 120.0)
+    result = flyover.render_video(str(model_path), None, None, out_path, "Meri Shoal (MRS)", blender,
+                                  FFMPEG, timeout_s=30)
 
-    assert "error" not in result, result
-    assert result["frames"] == round(flyover.TOTAL_DURATION_S * flyover.FPS) == 480
-    stream = ffprobe_stream(out)
+    assert out_path.exists() and out_path.stat().st_size > 0
+    assert result["source"] == "model" and "note" not in result
+    assert result["frames"] == FAST_FRAMES
+    stream = ffprobe_stream(out_path)
     assert stream["codec_name"] == "h264"
-    assert int(stream["width"]) == flyover.OUTPUT_WIDTH_PX
-    assert int(stream["height"]) == flyover.OUTPUT_HEIGHT_PX
-    assert int(stream["nb_frames"]) == 480
-    assert abs(float(stream["duration"]) - flyover.TOTAL_DURATION_S) < 0.5
+    assert int(stream["width"]) == FAST_WIDTH and int(stream["height"]) == FAST_HEIGHT
+    assert int(stream["nb_frames"]) == FAST_FRAMES
 
 
-def test_build_flyover_never_raises_and_writes_an_mp4(tmp_path, fast_render):
-    ortho = tmp_path / "ortho.tif"
-    make_ortho(ortho)
-    out = tmp_path / "flyover.mp4"
+def test_render_video_cleans_up_its_working_directory(tmp_path, fast_render, monkeypatch):
+    """The frames directory (several MB to GB at full resolution) never survives a render."""
+    import tempfile
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    blender = fake_blender(tmp_path)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    created = []
+    real_mkdtemp = tempfile.mkdtemp
 
-    result = flyover.build_flyover(str(ortho), str(out), READABLE_ID, str(flyover.DEFAULT_SITE_TABLE),
-                                   None, FFMPEG, 60.0)
+    def tracking_mkdtemp(*a, **k):
+        work_dir = real_mkdtemp(*a, **k)
+        created.append(work_dir)
+        return work_dir
 
-    assert "error" not in result, result
-    assert out.is_file() and out.stat().st_size > 0
-    assert not out.with_name(out.stem + flyover.PARTIAL_SUFFIX + out.suffix).exists()  # no leftover partial
-
-
-def test_the_cli_always_writes_result_json_and_a_zero_exit_on_success(tmp_path, fast_render):
-    ortho = tmp_path / "ortho.tif"
-    make_ortho(ortho)
-    out = tmp_path / "flyover.mp4"
-    result_json = tmp_path / "result.json"
-
-    code = flyover.main(["--ortho", str(ortho), "--out", str(out), "--readable-id", READABLE_ID,
-                        "--result-json", str(result_json), "--ffmpeg", FFMPEG])
-
-    assert code == 0
-    record = json.loads(result_json.read_text(encoding="utf-8"))
-    assert record["path"] == str(out)
-    assert out.is_file()
+    monkeypatch.setattr(flyover.tempfile, "mkdtemp", tracking_mkdtemp)
+    flyover.render_video(str(model_path), None, None, out_path, "x", blender, FFMPEG, timeout_s=30)
+    assert created and not os.path.exists(created[0])
 
 
-# -- adversarial: the orthomosaic --------------------------------------------------------------
+# -- the DEM/orthomosaic fallback: the model cannot be read -------------------------------------
 
-def test_a_missing_orthomosaic_is_an_error_not_a_crash(tmp_path):
-    result = flyover.build_flyover(str(tmp_path / "no_such_file.tif"), str(tmp_path / "out.mp4"), READABLE_ID,
-                                   str(flyover.DEFAULT_SITE_TABLE), None, FFMPEG, 30.0)
-    assert "error" in result and "does not exist" in result["error"]
+def test_an_unreadable_model_falls_back_to_the_dem_and_orthomosaic(tmp_path, fast_render):
+    dem_path, ortho_path = tmp_path / "dem.tif", tmp_path / "ortho.tif"
+    make_dem(dem_path)
+    make_ortho(ortho_path)
+    blender = fake_blender(tmp_path)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+
+    result = flyover.render_video(str(tmp_path / "no_such_model.obj"), str(dem_path), str(ortho_path),
+                                  out_path, "x", blender, FFMPEG, timeout_s=30)
+
+    assert out_path.exists()
+    assert result["source"] == "fallback_dem_ortho"
+    assert "could not be read" in result["note"]
 
 
-def test_an_unreadable_orthomosaic_is_an_error_not_a_crash(tmp_path):
-    hostile = tmp_path / "garbage.tif"
-    hostile.write_bytes(b"this is not a GeoTIFF, just some bytes" * 100)
-    result = flyover.build_flyover(str(hostile), str(tmp_path / "out.mp4"), READABLE_ID,
-                                   str(flyover.DEFAULT_SITE_TABLE), None, FFMPEG, 30.0)
+def test_no_model_and_no_dem_or_ortho_raises_flyover_error(tmp_path, fast_render):
+    blender = fake_blender(tmp_path)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    with pytest.raises(flyover.FlyoverError, match="no DEM or orthomosaic"):
+        flyover.render_video(None, None, None, out_path, "x", blender, FFMPEG, timeout_s=30)
+
+
+def test_build_flyover_turns_a_render_error_into_an_error_dict_never_a_raise(tmp_path, fast_render):
+    """build_flyover (what the CLI and step2_export.py's subprocess both actually call) never lets
+    render_video's exception reach the caller; it always comes back as {"error": ...}."""
+    blender = fake_blender(tmp_path)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    result = flyover.build_flyover(None, None, None, str(out_path), READABLE_ID, str(flyover.DEFAULT_SITE_TABLE),
+                                   None, blender, FFMPEG, timeout_s=30)
     assert "error" in result
+    assert not out_path.exists()
 
 
-def test_a_one_by_one_pixel_orthomosaic_still_renders(tmp_path, fast_render):
-    ortho = tmp_path / "tiny.tif"
-    make_ortho(ortho, width=1, height=1, border_px=0)
-    out = tmp_path / "out.mp4"
-    result = flyover.build_flyover(str(ortho), str(out), READABLE_ID, str(flyover.DEFAULT_SITE_TABLE),
-                                   None, FFMPEG, 60.0)
-    assert "error" not in result, result
-    assert out.is_file() and out.stat().st_size > 0
+# -- Blender-side adversarial cases ---------------------------------------------------------------
+
+def test_blender_exiting_non_zero_raises_flyover_error(tmp_path, fast_render):
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    blender = fake_blender(tmp_path, exit_code=3)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    with pytest.raises(flyover.FlyoverError, match="exited 3"):
+        flyover.render_video(str(model_path), None, None, out_path, "x", blender, FFMPEG, timeout_s=30)
 
 
-def test_an_extreme_aspect_ratio_orthomosaic_still_renders(tmp_path, fast_render):
-    ortho = tmp_path / "ribbon.tif"
-    make_ortho(ortho, width=6000, height=6, border_px=1)
-    out = tmp_path / "out.mp4"
-    result = flyover.build_flyover(str(ortho), str(out), READABLE_ID, str(flyover.DEFAULT_SITE_TABLE),
-                                   None, FFMPEG, 60.0)
-    assert "error" not in result, result
-    assert out.is_file() and out.stat().st_size > 0
+def test_blender_never_printing_a_result_line_raises_flyover_error(tmp_path, fast_render):
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    blender = fake_blender(tmp_path, write_result=False)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    with pytest.raises(flyover.FlyoverError, match="RESULT"):
+        flyover.render_video(str(model_path), None, None, out_path, "x", blender, FFMPEG, timeout_s=30)
 
 
-def test_an_orthomosaic_with_no_world_file_still_renders_without_a_scale_bar(tmp_path, fast_render):
-    ortho = tmp_path / "no_crs.tif"
-    make_ortho(ortho, with_crs=False)
-    rgb, alpha, pixel_size_m = flyover.read_decimated(str(ortho))
-    assert pixel_size_m is None
-    out = tmp_path / "out.mp4"
-    result = flyover.build_flyover(str(ortho), str(out), READABLE_ID, str(flyover.DEFAULT_SITE_TABLE),
-                                   None, FFMPEG, 60.0)
-    assert "error" not in result, result
-    assert out.is_file() and out.stat().st_size > 0
+def test_blender_reporting_the_wrong_frame_count_raises_flyover_error(tmp_path, fast_render):
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    blender = fake_blender(tmp_path, frames_rendered=FAST_FRAMES - 1)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    with pytest.raises(flyover.FlyoverError, match="frame"):
+        flyover.render_video(str(model_path), None, None, out_path, "x", blender, FFMPEG, timeout_s=30)
 
 
-def test_a_fully_transparent_orthomosaic_is_an_error_not_a_crash(tmp_path):
-    """valid_bbox finds nothing: a clear FlyoverError, named, never a stack trace."""
-    ortho = tmp_path / "blank.tif"
-    with rasterio.open(ortho, "w", driver="GTiff", width=20, height=20, count=4, dtype="uint16") as dst:
-        dst.write(np.zeros((4, 20, 20), dtype=np.uint16))  # every alpha sample zero: nothing is valid
-    result = flyover.build_flyover(str(ortho), str(tmp_path / "out.mp4"), READABLE_ID,
-                                   str(flyover.DEFAULT_SITE_TABLE), None, FFMPEG, 30.0)
-    assert "error" in result and "no valid pixel" in result["error"]
+def test_blender_timing_out_raises_flyover_error_and_leaves_no_video(tmp_path, fast_render, monkeypatch):
+    # MIN_PHASE_TIMEOUT_S (a floor meant for a sensibly-sized real timeout_s, 3600s by default) would
+    # otherwise hand Blender's phase 15 real seconds no matter how small timeout_s is, defeating a
+    # fast test of this path; lowered here only, so the real production floor is untouched elsewhere.
+    monkeypatch.setattr(flyover, "MIN_PHASE_TIMEOUT_S", 0.1)
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    blender = fake_blender(tmp_path, sleep_s=3.0)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    with pytest.raises(flyover.FlyoverError, match="blender did not finish"):
+        flyover.render_video(str(model_path), None, None, out_path, "x", blender, FFMPEG, timeout_s=1)
+    assert not out_path.exists()
 
 
-def test_too_few_bands_is_an_error_not_a_crash(tmp_path):
-    ortho = tmp_path / "rgb_only.tif"
-    with rasterio.open(ortho, "w", driver="GTiff", width=10, height=10, count=3, dtype="uint8") as dst:
-        dst.write(np.full((3, 10, 10), 200, dtype=np.uint8))
-    result = flyover.build_flyover(str(ortho), str(tmp_path / "out.mp4"), READABLE_ID,
-                                   str(flyover.DEFAULT_SITE_TABLE), None, FFMPEG, 30.0)
-    assert "error" in result and "band" in result["error"]
+def test_a_missing_blender_executable_raises_flyover_error(tmp_path, fast_render):
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    with pytest.raises(flyover.FlyoverError, match="could not be started"):
+        flyover.render_video(str(model_path), None, None, out_path, "x", str(tmp_path / "no_such_blender"),
+                             FFMPEG, timeout_s=30)
 
 
-# -- adversarial: labels -------------------------------------------------------------------------
+# -- ffmpeg-side adversarial cases (the unchanged pipeline, still reachable through render_video) --
 
-def test_a_site_code_with_no_name_still_renders(tmp_path, fast_render):
-    ortho = tmp_path / "ortho.tif"
-    make_ortho(ortho)
-    empty_table = tmp_path / "empty_site_codes.csv"
-    empty_table.write_text("site,site_code\n", encoding="utf-8")
-    out = tmp_path / "out.mp4"
-
-    result = flyover.build_flyover(str(ortho), str(out), "ZZZ_T9_2024ann", str(empty_table), None, FFMPEG, 60.0)
-
-    assert "error" not in result, result
-    assert out.is_file() and out.stat().st_size > 0
+def test_a_missing_ffmpeg_raises_flyover_error(tmp_path, fast_render):
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    blender = fake_blender(tmp_path)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    with pytest.raises(flyover.FlyoverError, match="could not be started"):
+        flyover.render_video(str(model_path), None, None, out_path, "x", blender,
+                             str(tmp_path / "no_such_ffmpeg"), timeout_s=30)
 
 
-# -- adversarial: ffmpeg -------------------------------------------------------------------------
-
-def test_a_missing_ffmpeg_is_an_error_not_a_crash(tmp_path):
-    ortho = tmp_path / "ortho.tif"
-    make_ortho(ortho)
-    result = flyover.build_flyover(str(ortho), str(tmp_path / "out.mp4"), READABLE_ID,
-                                   str(flyover.DEFAULT_SITE_TABLE), None, str(tmp_path / "no_such_ffmpeg"), 30.0)
-    assert "error" in result and "could not be started" in result["error"]
-
-
-def test_a_failing_ffmpeg_is_an_error_not_a_crash(tmp_path):
-    fake_ffmpeg = tmp_path / "fake_ffmpeg.py"
-    fake_ffmpeg.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('synthetic failure')\n"
-                           "sys.exit(17)\n", encoding="utf-8")
-    fake_ffmpeg.chmod(0o755)
-    ortho = tmp_path / "ortho.tif"
-    make_ortho(ortho)
-
-    result = flyover.build_flyover(str(ortho), str(tmp_path / "out.mp4"), READABLE_ID,
-                                   str(flyover.DEFAULT_SITE_TABLE), None, str(fake_ffmpeg), 30.0)
-
-    assert "error" in result and "17" in result["error"] and "synthetic failure" in result["error"]
-    assert not (tmp_path / "out.mp4").exists()  # a failed encode never leaves a file at the delivered path
+def test_a_failing_ffmpeg_raises_flyover_error(tmp_path, fast_render):
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    blender = fake_blender(tmp_path)
+    bad_ffmpeg = tmp_path / "bad_ffmpeg.py"
+    bad_ffmpeg.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(7)\n", encoding="utf-8")
+    bad_ffmpeg.chmod(0o755)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    with pytest.raises(flyover.FlyoverError, match="ffmpeg exited"):
+        flyover.render_video(str(model_path), None, None, out_path, "x", blender, str(bad_ffmpeg), timeout_s=30)
 
 
-def test_an_ffmpeg_timeout_is_an_error_not_a_crash(tmp_path, fast_render):
-    """Drains stdin first (so the frame-writing thread finishes normally, not blocked on a full pipe),
-    then hangs well past the timeout without exiting: proc.wait(timeout=...) is what must catch this,
-    proving the timeout bounds the whole encode, not only the time after the last frame was written."""
-    slow_ffmpeg = tmp_path / "slow_ffmpeg.py"
-    slow_ffmpeg.write_text("#!/usr/bin/env python3\nimport sys, time\nsys.stdin.buffer.read()\ntime.sleep(30)\n",
-                           encoding="utf-8")
-    slow_ffmpeg.chmod(0o755)
-    ortho = tmp_path / "ortho.tif"
-    make_ortho(ortho)
-
-    result = flyover.build_flyover(str(ortho), str(tmp_path / "out.mp4"), READABLE_ID,
-                                   str(flyover.DEFAULT_SITE_TABLE), None, str(slow_ffmpeg), 1.0)
-
-    assert "error" in result and "did not finish within" in result["error"]
-
-
-# -- adversarial: a read-only output folder -------------------------------------------------------
-
-def test_a_read_only_output_folder_is_an_error_not_a_crash(tmp_path, fast_render):
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        pytest.skip("root bypasses permission bits, so a read-only folder would not actually block the write")
-    ortho = tmp_path / "ortho.tif"
-    make_ortho(ortho)
-    readonly_root = tmp_path / "readonly_output"
-    readonly_root.mkdir()
-    out = readonly_root / "flyover" / "out.mp4"
-    result_json = readonly_root / "result.json"
-    readonly_root.chmod(0o555)
+def test_a_read_only_output_folder_raises_flyover_error(tmp_path, fast_render):
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    blender = fake_blender(tmp_path)
+    read_only = tmp_path / "ro"
+    read_only.mkdir(mode=0o555)
+    out_path = read_only / "nested" / f"{READABLE_ID}_flyover.mp4"
     try:
-        result = flyover.build_flyover(str(ortho), str(out), READABLE_ID, str(flyover.DEFAULT_SITE_TABLE),
-                                       None, FFMPEG, 30.0)
-        assert "error" in result
-
-        code = flyover.main(["--ortho", str(ortho), "--out", str(out), "--readable-id", READABLE_ID,
-                            "--result-json", str(result_json), "--ffmpeg", FFMPEG])
-        assert code == 1
-        assert not result_json.exists()  # main() could not write it either; it must still not crash
+        with pytest.raises(flyover.FlyoverError):
+            flyover.render_video(str(model_path), None, None, out_path, "x", blender, FFMPEG, timeout_s=30)
     finally:
-        readonly_root.chmod(0o755)
+        read_only.chmod(0o755)  # tmp_path's own cleanup needs write access back
+
+
+# -- the label bar and scale bar actually land on the frame --------------------------------------
+
+def test_the_label_bar_pixels_are_present_in_the_rendered_video(tmp_path, fast_render):
+    """A crude but real check: the label bar's own background colour appears in the bottom rows of
+    the first decoded frame, proving _draw_label really ran against the fake-blender frame, not
+    just that ffmpeg produced *a* video."""
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    blender = fake_blender(tmp_path)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    flyover.render_video(str(model_path), None, None, out_path, "Meri Shoal (MRS)", blender, FFMPEG, timeout_s=30)
+
+    frame_png = tmp_path / "frame0.png"
+    subprocess.run([FFMPEG, "-y", "-i", str(out_path), "-frames:v", "1", str(frame_png)],
+                   capture_output=True, timeout=30, check=True)
+    from PIL import Image
+    pixels = np.array(Image.open(frame_png).convert("RGB"))
+    bottom_row = pixels[-1]
+    label_bar_rgb = np.array(flyover.LABEL_BAR_RGB)
+    assert np.any(np.all(np.abs(bottom_row.astype(int) - label_bar_rgb) <= 2, axis=-1))

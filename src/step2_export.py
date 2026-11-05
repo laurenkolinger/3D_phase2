@@ -114,10 +114,10 @@ COLOUR_PREVIEW_DTYPE_NAMES = {"U8": "uint8", "U16": "uint16"}
 # How much of a failed subprocess's stderr to carry into a ChunkFailed
 # message; enough to show the real reason without flooding the console.
 COLOUR_STDERR_TAIL_CHARS = 4000
-# The flyover step: src/flyover.py (sibling of this file) reads the delivered
-# orthomosaic with rasterio and renders it, under the interpreter
-# flyover.interpreter names (never this one, which lacks rasterio and
-# Pillow); this file only shells out to it and reads back its result.json.
+# The flyover step: src/flyover.py (sibling of this file) renders the delivered textured model
+# through a Blender subprocess it drives itself (never this one, Metashape's own Python 3.9, which
+# has no bpy), draws the label bar with Pillow and encodes with ffmpeg, under the interpreter
+# flyover.interpreter names; this file only shells out to it and reads back its result.json.
 # Unlike colour correction, a flyover failure is never a ChunkFailed: the
 # ruling (T20261104-171356) is a nice-to-have preview video, never a reason
 # to fail a survey a person is waiting on.
@@ -1127,8 +1127,8 @@ class Exporter:
         except (OSError, ValueError) as exc:
             return {"error": f"wrote {result_json}, which cannot be read: {exc}"}
 
-    def step_flyover(self, readable_id: str, ortho) -> dict:
-        """Render a looping flyover video of the delivered orthomosaic, as a subprocess.
+    def step_flyover(self, readable_id: str, model, dem, ortho) -> dict:
+        """Render a looping 3D flyover video of the delivered textured model, as a subprocess.
 
         A nice-to-have preview video (Lauren's ruling of 2026-10-31,
         T20261104-171356), switched off by default
@@ -1137,26 +1137,34 @@ class Exporter:
         whose interpreter is missing, whose subprocess fails, times out,
         or writes nothing usable, only ever costs the survey a note, never
         the turn. src/flyover.py runs under flyover.interpreter (the
-        vicarius-tagfab conda environment by default), reads the
-        orthomosaic `ortho` step already delivered (the colour correction
-        step, run earlier in run_chunk, has already rewritten it in place
-        when it is enabled, so the flyover always shows the delivered
-        colours), and writes flyover/<readable_id>_flyover.mp4.
+        vicarius-tagfab conda environment by default), reads the textured
+        model `model` step already delivered (the colour correction step,
+        run earlier in run_chunk, has already rewritten its texture pages
+        in place when it is enabled, so the flyover always shows the
+        delivered colours) through its own Blender subprocess
+        (flyover.blender), and writes flyover/<readable_id>_flyover.mp4.
+        `dem` and `ortho` are passed through too, read only when the model
+        cannot be (flyover.py's own DEM/orthomosaic fallback, ADR 0006);
+        either may be None (ortho when the survey's photos are incomplete,
+        dem when its own export failed), which only narrows what the
+        fallback itself can do, never raises here.
 
         flyover.py is launched with start_new_session=True, its own
-        process group; the ffmpeg it spawns inherits that same group
-        (src/flyover.py never gives ffmpeg a group of its own). Its own
-        --timeout-s, FLYOVER_INNER_TIMEOUT_MARGIN_S below this step's own
-        timeout, lets its self-cleaning ffmpeg kill fire first in every
-        ordinary hang; this step's own timeout, on the rarer case that
-        flyover.py itself does not come back in time, kills the whole
-        group (_kill_flyover_group), not only flyover.py's own pid, so a
-        hang never leaves ffmpeg running on its own (review defect 2).
+        process group; both the Blender subprocess and the ffmpeg it each
+        spawn inherit that same group (src/flyover.py never gives either a
+        group of its own). Its own --timeout-s, FLYOVER_INNER_TIMEOUT_MARGIN_S
+        below this step's own timeout, lets its self-cleaning kills (first
+        Blender's own, then ffmpeg's) fire first in every ordinary hang;
+        this step's own timeout, on the rarer case that flyover.py itself
+        does not come back in time, kills the whole group
+        (_kill_flyover_group), not only flyover.py's own pid, so a hang
+        never leaves Blender or ffmpeg running on their own (review defect 2).
 
         Returns:
             {"path", "frames", "fps", "width_px", "height_px", "seconds",
-            "files"} on success; {"path": None, "files": {}, "note": "..."}
-            when switched off or when the render could not be finished.
+            "source", "files"} on success; {"path": None, "files": {},
+            "note": "..."} when switched off or when the render could not
+            be finished.
         """
         settings = self.params["flyover"]
         if not settings["enabled"]:
@@ -1172,10 +1180,15 @@ class Exporter:
         script = os.path.join(HERE, FLYOVER_SCRIPT_NAME)
         outer_timeout = settings["timeout_s"]
         inner_timeout = max(MIN_FLYOVER_INNER_TIMEOUT_S, outer_timeout - FLYOVER_INNER_TIMEOUT_MARGIN_S)
-        command = [interpreter, script, "--ortho", ortho["path"], "--out", out_path,
-                  "--readable-id", readable_id, "--result-json", result_json,
-                  "--manifest", os.path.join(self.out, "vigil_manifest.json"),
-                  "--timeout-s", str(inner_timeout)]
+        command = [interpreter, script, "--out", out_path, "--readable-id", readable_id,
+                  "--result-json", result_json, "--manifest", os.path.join(self.out, "vigil_manifest.json"),
+                  "--blender", settings["blender"], "--timeout-s", str(inner_timeout)]
+        if model and model.get("path"):
+            command += ["--model", model["path"]]
+        if dem and dem.get("path"):
+            command += ["--dem", dem["path"]]
+        if ortho and ortho.get("path"):
+            command += ["--ortho", ortho["path"]]
         started = now_s()
         try:
             proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -1201,9 +1214,11 @@ class Exporter:
             return {"path": None, "files": {},
                     "note": f"the flyover video of {readable_id} was skipped: flyover.py reported success "
                            f"but {out_path} does not exist"}
+        note = (f"the flyover video of {readable_id} " + record["note"]) if record.get("note") else None
         return {"path": out_path, "frames": record.get("frames"), "fps": record.get("fps"),
                 "width_px": record.get("width_px"), "height_px": record.get("height_px"),
-                "seconds": round(now_s() - started, 1), "files": files}
+                "source": record.get("source"), "seconds": round(now_s() - started, 1), "files": files,
+                **({"note": note} if note else {})}
 
     # -- one chunk ------------------------------------------------------------------
 
@@ -1244,7 +1259,7 @@ class Exporter:
         result["complete"] = False
         self.save_result(result)
         self.build_dem(readable_id, chunk, mode)
-        self.run_step(result, "dem_export", readable_id, lambda: self.step_dem(readable_id, chunk), mode)
+        dem = self.run_step(result, "dem_export", readable_id, lambda: self.step_dem(readable_id, chunk), mode)
         ortho = None
         missing = None
         if scan["photos_missing"]:  # the note reaches the atlas once, as this chunk's failure reason
@@ -1253,7 +1268,7 @@ class Exporter:
             result["notes"].append(missing)
         else:
             ortho = self.run_step(result, "ortho", readable_id, lambda: self.step_ortho(readable_id, chunk, mode), mode)
-        self.run_step(result, "model_export", readable_id, lambda: self.step_model(readable_id, chunk), mode)
+        model = self.run_step(result, "model_export", readable_id, lambda: self.step_model(readable_id, chunk), mode)
         colour = self.run_step(result, "colour_correction", readable_id,
                                lambda: self.step_colour_correction(readable_id, ortho, result), mode)
         self.run_step(result, "markers", readable_id, lambda: self.step_markers(readable_id, chunk, ortho), mode)
@@ -1270,7 +1285,8 @@ class Exporter:
                 # note) on every real survey's registry row forever, whether or not anyone wants the
                 # video. With the setting off a turn must be indistinguishable from one that never
                 # had this step (survey T20261104-171356, review defect 1).
-                self.run_step(result, "flyover", readable_id, lambda: self.step_flyover(readable_id, ortho), mode)
+                self.run_step(result, "flyover", readable_id,
+                              lambda: self.step_flyover(readable_id, model, dem, ortho), mode)
         self.save_working_copy()
         result["complete"] = ortho is not None
         self.save_result(result)

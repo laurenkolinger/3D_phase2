@@ -33,6 +33,31 @@ def test_the_default_interpreter_is_the_conda_environment_with_rasterio():
     assert values["flyover"]["interpreter"].endswith("vicarius-tagfab/bin/python")
 
 
+def test_the_default_blender_is_the_snap_executable():
+    values = params.load()[0]
+    assert values["flyover"]["blender"] == "/snap/bin/blender"
+
+
+def test_a_bad_blender_value_is_refused(tmp_path):
+    bad = tmp_path / "v9.9.9.yaml"
+    bad.write_text("voyager2:\n  flyover:\n    blender: 7\n", encoding="utf-8")
+    try:
+        params.load(bad)
+        raise AssertionError("a non-string blender path must be refused")
+    except params.ParamsError as exc:
+        assert "flyover.blender" in str(exc)
+
+
+def test_a_blank_blender_value_is_refused(tmp_path):
+    bad = tmp_path / "v9.9.9.yaml"
+    bad.write_text('voyager2:\n  flyover:\n    blender: "   "\n', encoding="utf-8")
+    try:
+        params.load(bad)
+        raise AssertionError("a blank blender path must be refused")
+    except params.ParamsError as exc:
+        assert "flyover.blender" in str(exc)
+
+
 def test_a_bad_interpreter_value_is_refused(tmp_path):
     bad = tmp_path / "v9.9.9.yaml"
     bad.write_text("voyager2:\n  flyover:\n    interpreter: 7\n", encoding="utf-8")

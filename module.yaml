@@ -59,7 +59,7 @@ outputs:
   # at the same deploy turn that copies that descriptor into the live dictionary, not before, because
   # tests/test_module_yaml_argv.py refuses an output whose dataset has no live descriptor yet.
   # 3D_phase2_flyover (flyover/{readable_id}_flyover.mp4) is drafted at
-  # deploy/descriptors/3D_phase2_flyover.yaml, status draft, schema 1.0.0, for the same reason: this
+  # deploy/descriptors/3D_phase2_flyover.yaml, status draft, schema 2.0.0, for the same reason: this
   # entry is added once Lauren approves the trial look and the deploy turn copies that descriptor into
   # the live dictionary. Until then flyover.enabled stays false and the step writes nothing to bind.
 

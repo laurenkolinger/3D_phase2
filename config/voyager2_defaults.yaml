@@ -58,7 +58,8 @@ voyager2:
   flyover:
     enabled: false                     # true renders flyover/<readable_id>_flyover.mp4 after the preview step; false (default) skips it with a note, never failing the chunk
     interpreter: /home/bizon/anaconda3/envs/vicarius-tagfab/bin/python  # has rasterio, numpy and Pillow; a run logs a note and skips rendering if this is not installed
-    timeout_s: 600                     # longest the rendering subprocess may run for one survey before the survey's flyover is skipped with a note (10 minutes; never fails the chunk)
+    blender: /snap/bin/blender         # renders the 3D frames on the processors (Cycles, device CPU); a run logs a note and skips rendering if this is not installed
+    timeout_s: 3600                    # longest Blender and ffmpeg together may run for one survey before the survey's flyover is skipped with a note (1 hour; never fails the chunk)
   psx:
     save: true                       # write the Voyager 2 psx into psx/ of the output folder
     keep_ortho_and_dem: false        # true keeps every orthomosaic and DEM asset in the saved psx (939 GB for MRS_T1)

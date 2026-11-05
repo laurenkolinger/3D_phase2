@@ -1,24 +1,31 @@
 name: 3D_phase2_flyover
-schema_version: "1.0.0"
+schema_version: "2.0.0"
 last_updated: "2026-11-05"
 title: Flyover video (Voyager 2)
 description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Metashape by src/run_phase2.py,
-  calling src/flyover.py as a subprocess under flyover.interpreter) into the transect''s output folder
-  {SITE}_{T#}_3doutput, which sits beside the processing folder {SITE}_{T#}_3D on the Voyager 2 stage and,
-  after the driver''s deposit, on the Shelf.
+  calling src/flyover.py as a subprocess under flyover.interpreter, which renders the 3D frames through its
+  own Blender subprocess, flyover.blender) into the transect''s output folder {SITE}_{T#}_3doutput, which
+  sits beside the processing folder {SITE}_{T#}_3D on the Voyager 2 stage and, after the driver''s deposit,
+  on the Shelf.
 
 
-  Path: flyover/{readable_id}_flyover.mp4. A looping 1920 by 1080 H.264 MP4 of about 20 seconds, read
-  decimated from the survey''s delivered orthomosaic (dataset 3D_phase2_orthomosaics, already colour
-  corrected when colour_correction.enabled is true, since the flyover step runs after it): starts on the
-  whole survey, glides along the transect''s long axis at a closer zoom, and returns to the whole view at
-  the start pose, so the file loops cleanly. Every frame carries a label bar: the site''s full name with
-  its code, the transect number, the survey date when a VIGIL manifest for this transect already names one,
-  the TCRMP period in words ("2024 Annual", "2025 Post bleaching"), and a scale bar in centimetres from the
-  orthomosaic''s own pixel size, omitted when the orthomosaic carries no usable world file. Switched off by
-  default (flyover.enabled false) until Lauren approves the trial look (docs/adr/0005 in this module);
-  a survey whose render fails for any reason (a missing interpreter, a subprocess failure or timeout, ffmpeg
-  missing or failing) carries no flyover file and a note on the survey, never a failed timepoint.'
+  Path: flyover/{readable_id}_flyover.mp4. A looping 1920 by 1080 H.264 MP4 of about 80 seconds (Lauren''s
+  ruling, T20261104-171356), rendered from the survey''s delivered textured model (dataset
+  3D_phase2_hipoly_models, already colour corrected when colour_correction.enabled is true, since the
+  flyover step runs after it), decimated for a fast render, never the native mesh: an oblique diver''s dive
+  onto one end of the transect, a slow glide along it low and close with a few immersive passes, a rise into
+  a slow top-down pass favouring the top of the frame, and an eased return to the start pose so the file
+  loops. The camera is always above the reef; the model''s underside and back are never seen. When the
+  model cannot be read, the DEM (3D_phase2_dem_rasters) draped with the orthomosaic (3D_phase2_orthomosaics)
+  stands in instead (ADR 0005), and the survey still gets a flyover with the same camera motion, never only
+  a still frame; "source" on the schema records which happened. Every frame carries a label bar: the site''s
+  full name with its code, the transect number, the survey date when a VIGIL manifest for this transect
+  already names one, and the TCRMP period in words ("2024 Annual", "2025 Post bleaching"); a scale bar in
+  centimetres appears only while the camera is top-down, where ground distance is not distorted by
+  perspective. Switched off by default (flyover.enabled false) until Lauren approves the trial look
+  (docs/adr/0005 in this module); a survey whose render fails for any reason (a missing interpreter or
+  Blender executable, a subprocess failure or timeout, ffmpeg missing or failing) carries no flyover file
+  and a note on the survey, never a failed timepoint.'
 module: 3D_phase2
 dataType: binary
 format: mp4
@@ -27,9 +34,12 @@ license: TBD
 keywords:
 - flyover
 - video
-- orthomosaic
+- 3d
+- model
 - preview
 sources:
+- 3D_phase2_hipoly_models
+- 3D_phase2_dem_rasters
 - 3D_phase2_orthomosaics
 spatialCoverage: null
 temporalCoverage:
@@ -60,7 +70,8 @@ schema:
     unit: null
   - name: frames
     type: integer
-    description: Total frames in the file, always 480 (TOTAL_FRAMES, FPS times TOTAL_DURATION_S, 20 seconds).
+    description: Total frames in the file, always 1920 (flyover3d_path.TOTAL_FRAMES, FPS times
+      TOTAL_DURATION_S, 80 seconds).
     constraints: {}
     unit: null
   - name: codec
@@ -68,4 +79,13 @@ schema:
     description: Always "h264", encoded with libx264, yuv420p pixel format, and the faststart flag so a
       player can begin playback before the whole file has downloaded.
     constraints: {}
+    unit: null
+  - name: source
+    type: string
+    description: Either "model" (the usual case, rendered from the delivered textured model) or
+      "fallback_dem_ortho" (the model could not be read; rendered from the DEM draped with the
+      orthomosaic instead, ADR 0005). A "fallback_dem_ortho" render also carries a note on the survey
+      saying why the model could not be read.
+    constraints:
+      enum: ["model", "fallback_dem_ortho"]
     unit: null

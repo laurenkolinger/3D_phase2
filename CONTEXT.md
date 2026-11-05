@@ -31,7 +31,7 @@ _Avoid_: full res (in prose), max resolution
 _Avoid_: thumbnail, quicklook
 
 **Flyover**:
-`flyover/<id>_flyover.mp4`: a looping 1920 by 1080 video of a timepoint's delivered orthomosaic, decimated and read with rasterio, that starts on the whole survey, glides along the transect's long axis at a closer zoom, and returns to the whole view at the start pose, with a label bar on every frame (site, transect, survey date, the TCRMP period in words, a scale bar). Switched off by default (`flyover.enabled`) until Lauren approves the trial look; a failure is a note, never a failed timepoint. `docs/adr/0005` records why this is a 2D pan and zoom, not a 3D render of the mesh.
+`flyover/<id>_flyover.mp4`: a looping 1920 by 1080, about 80 second video of a timepoint's delivered textured model, rendered through a Blender subprocess (Cycles, CPU only, the model's own texture shown unlit): an oblique diver's dive onto one end of the transect, a slow close glide along it with a few immersive passes, a rise into a slow top-down pass favouring the top of the frame, and an eased return to the start pose so the file loops; the model's underside and back are never seen. A label bar on every frame (site, transect, survey date, the TCRMP period in words), a scale bar only while the camera is top-down. When the delivered model cannot be read, a heightfield built from the DEM and draped with the orthomosaic stands in instead, with the same camera path (`docs/adr/0006`). Switched off by default (`flyover.enabled`) until Lauren approves the trial look; a failure is a note, never a failed timepoint. `docs/adr/0005` records the 2D pan and zoom this replaced.
 _Avoid_: preview video, render, animation
 
 **Voyager 2 settings**:

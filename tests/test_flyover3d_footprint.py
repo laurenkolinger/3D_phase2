@@ -129,3 +129,100 @@ class TestViewCoverage:
         fine = fp.view_coverage(pose, heightfield, 960, 540, 62.0, grid_n=17)
         assert coarse == 0.0
         assert fine == 0.0
+
+
+class TestCloseOccupancy:
+    """close_occupancy (T20261104-171356, round 9): dilate then erode fills a small hole or gap
+    without growing the grid's own true outer edge."""
+
+    def test_a_single_cell_hole_is_filled(self):
+        grid = [[True] * 5 for _ in range(5)]
+        grid[2][2] = False
+        closed = fp.close_occupancy(grid, radius_cells=1)
+        assert all(all(row) for row in closed)
+
+    def test_a_hole_wider_than_the_radius_is_not_fully_filled(self):
+        grid = [[True] * 9 for _ in range(9)]
+        for r in range(9):
+            for c in range(3, 6):  # a 9 x 3 gap, wider than a radius-1 closing can bridge
+                grid[r][c] = False
+        closed = fp.close_occupancy(grid, radius_cells=1)
+        assert not all(closed[4][c] for c in range(3, 6))
+
+    def test_the_true_outer_edge_does_not_grow_outward(self):
+        """Closing fills gaps; it never adds area along a real, solid outer boundary."""
+        grid = [[c < 5 for c in range(10)] for _ in range(10)]  # solid left half, open right half
+        closed = fp.close_occupancy(grid, radius_cells=2)
+        for r in range(10):
+            assert closed[r][9] is False  # the open right edge stays open, not grown back in
+
+    def test_zero_radius_is_a_no_op(self):
+        grid = [[True, False], [False, True]]
+        assert fp.close_occupancy(grid, radius_cells=0) == grid
+
+    def test_rejects_a_negative_radius(self):
+        with pytest.raises(ValueError):
+            fp.close_occupancy([[True]], radius_cells=-1)
+
+    def test_rejects_uneven_rows(self):
+        with pytest.raises(ValueError):
+            fp.close_occupancy([[True, True], [True]], radius_cells=1)
+
+    def test_an_empty_grid_returns_empty(self):
+        assert fp.close_occupancy([], radius_cells=1) == []
+
+
+class TestLargestOccupiedRectangle:
+    """largest_occupied_rectangle (T20261104-171356, round 9): the true two-dimensional maximal
+    rectangle, not merely "every row fully solid" (solid_long_axis_band's own, stricter test)."""
+
+    def test_a_fully_occupied_grid_is_the_whole_grid(self):
+        grid = [[True] * 6 for _ in range(4)]
+        assert fp.largest_occupied_rectangle(grid) == (0, 4, 0, 6)
+
+    def test_an_empty_grid_returns_a_zero_area_rectangle(self):
+        grid = [[False] * 5 for _ in range(5)]
+        row_start, row_end, col_start, col_end = fp.largest_occupied_rectangle(grid)
+        assert (row_end - row_start) * (col_end - col_start) == 0
+
+    def test_the_hand_verified_worked_example(self):
+        """heights per column, bottom row first: this exact grid's own largest rectangle is the
+        3-wide, 1-tall strip across every column (area 3), not either 2-tall, 1-wide column
+        (area 2): hand-verified via _largest_rectangle_in_histogram's own worked trace."""
+        grid = [[True, True, True], [True, False, True]]  # row 0 (top): all True; row 1: T,F,T
+        row_start, row_end, col_start, col_end = fp.largest_occupied_rectangle(grid)
+        assert (row_end - row_start) * (col_end - col_start) == 3
+
+    def test_a_rectangle_strictly_smaller_than_the_grid_is_found(self):
+        n_rows, n_cols = 10, 20
+        grid = [[4 <= c < 16 and 2 <= r < 8 for c in range(n_cols)] for r in range(n_rows)]
+        assert fp.largest_occupied_rectangle(grid) == (2, 8, 4, 16)
+
+    def test_two_separate_blocks_the_larger_one_wins(self):
+        n_rows, n_cols = 10, 10
+        grid = [[False] * n_cols for _ in range(n_rows)]
+        for r in range(0, 2):       # a small 2 x 2 block (area 4)
+            for c in range(0, 2):
+                grid[r][c] = True
+        for r in range(4, 9):       # a larger 5 x 4 block (area 20)
+            for c in range(4, 8):
+                grid[r][c] = True
+        assert fp.largest_occupied_rectangle(grid) == (4, 9, 4, 8)
+
+    def test_rejects_an_empty_grid_and_uneven_rows(self):
+        with pytest.raises(ValueError):
+            fp.largest_occupied_rectangle([])
+        with pytest.raises(ValueError):
+            fp.largest_occupied_rectangle([[True, True], [True]])
+
+    def test_an_l_shaped_region_finds_the_larger_arm_not_the_corner(self):
+        """An L shape has no rectangle covering the whole thing; the largest axis-aligned
+        all-True rectangle is whichever arm is bigger, here the 3-tall left arm (area 9)."""
+        grid = [
+            [True,  True,  True,  False, False],
+            [True,  True,  True,  False, False],
+            [True,  True,  True,  True,  True],
+        ]
+        row_start, row_end, col_start, col_end = fp.largest_occupied_rectangle(grid)
+        assert (row_end - row_start) * (col_end - col_start) == 9
+        assert (row_start, row_end, col_start, col_end) == (0, 3, 0, 3)

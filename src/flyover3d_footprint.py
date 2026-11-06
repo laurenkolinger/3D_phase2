@@ -145,3 +145,108 @@ def view_coverage(pose, heightfield: Callable[[float, float], Optional[float]],
             if hit_xy is None:
                 misses += 1
     return misses / (grid_n * grid_n)
+
+
+# -- the band, found by construction (Lauren, T20261104-171356, round 9) -------------------------
+# solid_long_axis_band above (one column counts only when every row in it is solid) proved too
+# strict for a real, ragged reef (round 7) and was loosened by a narrower row span; round 9
+# replaces the whole approach: a true two-dimensional largest fully occupied rectangle, aligned
+# with the survey's own long and short axes, closed against small holes first so one missing cell
+# does not fragment an otherwise-solid stretch.
+
+def close_occupancy(occupancy_grid: Sequence[Sequence[bool]], radius_cells: int) -> List[List[bool]]:
+    """Morphological closing (dilate, then erode, each with a square `radius_cells`-cell
+    structuring element) of `occupancy_grid`: fills a hole or gap no wider than about
+    `2 * radius_cells` cells, without growing the grid's own true outer boundary outward (dilating
+    then eroding by the same amount only ever fills IN a gap strictly smaller than the structuring
+    element; a real gap at least that wide, such as the survey's own actual edge, is untouched).
+
+    Raises:
+        ValueError: `radius_cells` is negative, or the rows are not all the same width.
+    """
+    if radius_cells < 0:
+        raise ValueError(f"radius_cells must be 0 or more, got {radius_cells!r}")
+    n_rows = len(occupancy_grid)
+    if n_rows == 0:
+        return []
+    n_cols = len(occupancy_grid[0])
+    if any(len(row) != n_cols for row in occupancy_grid):
+        raise ValueError("every row of an occupancy grid must have the same width")
+    if radius_cells == 0:
+        return [list(row) for row in occupancy_grid]
+
+    def _dilate_or_erode(grid: Sequence[Sequence[bool]], want_any: bool) -> List[List[bool]]:
+        """`want_any=True` is a dilation (a cell becomes True if anything nearby already is);
+        `want_any=False` is an erosion (a cell stays True only if everything nearby already is)."""
+        result = [[False] * n_cols for _ in range(n_rows)]
+        for r in range(n_rows):
+            r_lo, r_hi = max(0, r - radius_cells), min(n_rows - 1, r + radius_cells)
+            for c in range(n_cols):
+                c_lo, c_hi = max(0, c - radius_cells), min(n_cols - 1, c + radius_cells)
+                neighbourhood = (grid[rr][cc] for rr in range(r_lo, r_hi + 1) for cc in range(c_lo, c_hi + 1))
+                result[r][c] = any(neighbourhood) if want_any else all(neighbourhood)
+        return result
+
+    dilated = _dilate_or_erode(occupancy_grid, want_any=True)
+    return _dilate_or_erode(dilated, want_any=False)
+
+
+def _largest_rectangle_in_histogram(heights: Sequence[int]) -> Tuple[int, Tuple[int, int, int]]:
+    """(area, (col_start, col_end, height)): the largest rectangle (col_end exclusive) that fits
+    under the bar chart `heights` (one bar per column), found with a monotonic stack in O(len
+    (heights)): each bar is pushed once and popped once, and a pop finalises the largest rectangle
+    that bar's own height could ever be the shortest (limiting) bar of, extended as far left and
+    right as neighbouring bars stay at least that tall. A trailing zero-height sentinel bar
+    (implicit, never in `heights` itself) flushes every bar still on the stack once the real data
+    ends, so nothing is left uncounted."""
+    stack: List[Tuple[int, int]] = []  # (the run's own left edge, height), strictly increasing
+    best_area, best = 0, (0, 0, 0)
+    n = len(heights)
+    for c in range(n + 1):
+        h = heights[c] if c < n else 0
+        start = c
+        while stack and stack[-1][1] >= h:
+            start, height = stack.pop()
+            area = height * (c - start)
+            if area > best_area:
+                best_area, best = area, (start, c, height)
+        stack.append((start, h))
+    return best_area, best
+
+
+def largest_occupied_rectangle(occupancy_grid: Sequence[Sequence[bool]]) -> Tuple[int, int, int, int]:
+    """(row_start, row_end, col_start, col_end), each end exclusive: the largest axis-aligned
+    rectangle of entirely-True cells in `occupancy_grid`, found by applying the classic "largest
+    rectangle in a histogram" technique (_largest_rectangle_in_histogram) one row at a time: at
+    row r, column c's own "height" is how many consecutive True cells end there (0 if row r's own
+    cell is False), so the largest rectangle in that row's own histogram is the largest ALL-TRUE
+    rectangle whose own BOTTOM edge is row r; taking the best such candidate over every row finds
+    the true overall maximum in O(rows * cols).
+
+    Returns (0, 0, 0, 0) (an empty rectangle) when no cell at all is occupied; a caller that needs
+    a usable band treats that, or any rectangle it considers too small, as its own error case
+    (this function has no opinion on how large is "usable").
+
+    Raises:
+        ValueError: an empty grid, or rows of inconsistent width.
+    """
+    n_rows = len(occupancy_grid)
+    if n_rows == 0:
+        raise ValueError("an empty occupancy grid has no rectangle")
+    n_cols = len(occupancy_grid[0])
+    if n_cols == 0:
+        raise ValueError("an occupancy grid with zero-width rows has no rectangle")
+    if any(len(row) != n_cols for row in occupancy_grid):
+        raise ValueError("every row of an occupancy grid must have the same width")
+
+    heights = [0] * n_cols
+    best_area = 0
+    best = (0, 0, 0, 0)
+    for r in range(n_rows):
+        for c in range(n_cols):
+            heights[c] = heights[c] + 1 if occupancy_grid[r][c] else 0
+        row_area, (col_start, col_end, height) = _largest_rectangle_in_histogram(heights)
+        if row_area > best_area:
+            best_area = row_area
+            best = (r + 1 - height, r + 1, col_start, col_end)
+    return best

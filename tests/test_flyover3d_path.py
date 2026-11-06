@@ -212,7 +212,7 @@ class TestLoopCloses:
         pose = fp.camera_pose_at(0.0, bbox_min, bbox_max)
         assert pose.pitch_deg == pytest.approx(fp.TOPDOWN_PITCH_DEG)
         assert (pose.x, pose.y) == pytest.approx(geo.center_world)
-        assert pose.height_above_top_m == pytest.approx(geo.height_above_short(fp.TOPDOWN_HEIGHT_SHORT_FRACTION))
+        assert pose.height_above_top_m == pytest.approx(geo.topdown_height_m())
 
 
 class TestAlwaysAboveTheReef:
@@ -475,7 +475,7 @@ class TestOrbitAndZoomOutKeepTheModelCentred:
         beat 6, and beat 6's own ease-in reuses that exact pose for continuity; on a long, narrow
         survey centre_world can be many short_extents from that handoff point, which beat 5's own
         framing was never about showing. What actually matters there, zero black, is beat 5's own
-        separately-verified property (REEF_EYE and TOPDOWN_HEIGHT_SHORT_FRACTION, both tuned so a
+        separately-verified property (REEF_EYE and topdown_height_m, both chosen so a
         locally-framed nadir shot has no background anywhere along the transect); this test's own
         "centre in view" proxy only has to hold once beat 6's own look-at behaviour takes over."""
         bbox_min, bbox_max = bbox

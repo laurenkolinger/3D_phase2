@@ -139,15 +139,24 @@ MIN_PITCH_DEG = REEF_EYE_PITCH_DEG  # the shallowest the camera is ever allowed 
 # as two real transects are likely to be) before being checked again, per-frame, against this
 # module's own tests and a real transparent-film render.
 
-TOPDOWN_HEIGHT_SHORT_FRACTION = 1.30  # every nadir moment (the opening and closing hold, the
-                                      # second top-down pass): height, as a multiple of
-                                      # short_extent, that puts the transect's own width exactly
-                                      # inside the frame's vertical field of view with a margin;
-                                      # the critical (zero-margin) figure is 1/(2*tan(half_v_fov))
-                                      # = 1.48 at this module's own CAMERA_FOV_DEG and 16:9, so
-                                      # 1.30 keeps about 12 percent in hand against a real
-                                      # footprint's own raggedness (verified: zero background on
-                                      # both real surveys' own rectangular stand-ins)
+TOPDOWN_HEIGHT_MARGIN_FRACTION = 0.08  # every nadir moment (the opening and closing hold, the
+                                      # second top-down pass): how far inside the exact fit
+                                      # _Geometry.topdown_height_m keeps both axes, against a real
+                                      # footprint's own raggedness. A single fixed multiple of
+                                      # short_extent cannot be safe for every survey, or even for
+                                      # one survey both trimmed and untrimmed: it bounds the
+                                      # vertical fit only, and whether that height also fits the
+                                      # long axis inside frame depends on the long-to-short ratio
+                                      # in effect at the time, which footprint_band trimming
+                                      # changes. Found as a real, measured defect (T20261104-
+                                      # 171356, round 7): 1.30 of short_extent, picked from a hand
+                                      # calculation never actually checked at that value (only
+                                      # smaller, always-safe fractions were checked), left up to
+                                      # 68 percent background once a real survey's own trimmed
+                                      # long axis (3.998m, down from 5.711m untrimmed) no longer
+                                      # comfortably exceeded that height's own horizontal reach
+                                      # (4.497m). topdown_height_m now takes the smaller of what
+                                      # each axis needs, so it is correct for any ratio.
 REEF_EYE_HEIGHT_FRACTION = 0.10       # reef eye level: low and close, immersive; now a fraction
                                       # of short_extent (was long_extent), verified zero
                                       # background on both real surveys up to a height_frac of
@@ -173,6 +182,54 @@ ORBIT_AROUND_HEIGHT_SHORT_FRACTION = 0.40  # the whole-model orbit's height abov
 # into open water (T20261104-171356, round 2: "reef only in one corner of the frame"); unaffected
 # by the short_extent-based height change above, since insets move along the long axis only.
 TRAVERSE_INSET_FRACTION = 0.25
+
+# Beats 2 and 4 (the spiral descent and the climb back up) hold position fixed at one end of the
+# traverse while height and pitch move between their own two endpoint states; both endpoints are
+# independently safe (reef eye level inherits the traverse's own TRAVERSE_INSET_FRACTION margin;
+# nadir inherits topdown_height_m's own dual-axis safety), but nothing previously stopped the
+# forward gaze from reaching past the solid band's own edge at an INTERMEDIATE pitch, where height
+# has already grown (climbing) or not yet shrunk (descending) as much as the steepening pitch
+# alone would suggest is needed. Found as a real, measured defect (T20261104-171356, round 7,
+# confirmed numerically against this module's own numbers before any render): the climb's own
+# shallow-edge ray reached nearly half a metre past the solid band's own far edge at an
+# intermediate pitch, on a real survey. CLIMB_DESCENT_PITCH_CAP_CEILING_DEG is where capping
+# stops: beyond it the nadir endpoint's own established safety takes over directly, blended in
+# smoothly over the final CLIMB_DESCENT_CAP_BLEND_FRACTION of the beat so the capped and uncapped
+# schedules meet exactly, not with a jump, at the beat's own close.
+CLIMB_DESCENT_PITCH_CAP_CEILING_DEG = 85.0
+CLIMB_DESCENT_CAP_BLEND_FRACTION = 0.15
+
+
+def _climb_descent_height_cap_m(pitch_deg: float, inset_margin_m: float) -> float:
+    """The height, at `pitch_deg` (degrees below horizon), whose own shallowest visible ray (the
+    top of frame, pitch_deg minus the vertical half field of view) reaches no further than
+    `inset_margin_m` ahead: the same reach-from-height relationship TRAVERSE_INSET_FRACTION's own
+    docstring already uses for the traverse's own fixed reef-eye pitch, generalized to any pitch
+    so beats 2 and 4 can apply it across their own full pitch range, not just at one fixed angle.
+    Returns a very large (effectively uncapped) value once the shallow ray's own angle above
+    horizontal is near zero or negative, where "how far it reaches" stops being a useful bound."""
+    shallow_ray_deg = pitch_deg - math.degrees(math.atan(_HALF_V_FOV_TAN))
+    if shallow_ray_deg <= 1.0:
+        return math.inf
+    return inset_margin_m * math.tan(math.radians(shallow_ray_deg))
+
+
+def _capped_climb_descent_height(raw_height: float, pitch_deg: float, s: float, geo: "_Geometry"
+                                 ) -> float:
+    """`raw_height`, capped by _climb_descent_height_cap_m while `pitch_deg` is below
+    CLIMB_DESCENT_PITCH_CAP_CEILING_DEG, blended smoothly back to the uncapped `raw_height` over
+    the beat's own final CLIMB_DESCENT_CAP_BLEND_FRACTION of `s` (0 to 1), so the capped and
+    uncapped schedules meet exactly at s=1, never a jump where capping stops. Never below
+    MIN_HEIGHT_ABOVE_TOP_M: on a very short transect the reach-based cap can ask for less than
+    what is physically sensible regardless of scale, the same floor height_above_top and
+    height_above_short already enforce for every other beat."""
+    inset_margin_m = TRAVERSE_INSET_FRACTION * geo.long_extent
+    capped = max(MIN_HEIGHT_ABOVE_TOP_M,
+                min(raw_height, _climb_descent_height_cap_m(pitch_deg, inset_margin_m)))
+    blend_start = 1.0 - CLIMB_DESCENT_CAP_BLEND_FRACTION
+    if s <= blend_start:
+        return capped
+    return _lerp(capped, raw_height, (s - blend_start) / CLIMB_DESCENT_CAP_BLEND_FRACTION)
 
 # The spiral descent's own bulge, perpendicular to the direction of travel, as a fraction of
 # long_extent; zero at both ends of the beat (ease_in_out-weighted by a half sine), so the camera
@@ -211,6 +268,17 @@ ORBIT_ENTRY_YAW_BLEND_FRACTION = 0.12
 # exactly as v reaches 1). The same mid-beat framing defect as ORBIT_ENTRY_YAW_BLEND_FRACTION's
 # own docstring describes, confirmed the same way, for v from about 0.35 to 0.68.
 ZOOM_RETURN_YAW_BLEND_FRACTION = 0.12
+
+# Beat 4's own climb holds position fixed at traverse_end, so the correct forward-facing yaw
+# (_yaw_facing(*geo.direction), the same heading the traverse itself just used) is one constant
+# value for almost the whole beat; only a short trailing fraction blends toward nadir_yaw_deg, for
+# continuity with beat 5's own opening pose (pitch 90 there, where a forward-facing yaw no longer
+# means a look direction at all). Blending across the whole beat, as an earlier version of this
+# module did, dragged the camera's own gaze point sideways by over half a metre at mid-climb on a
+# real survey (T20261104-171356, round 7, confirmed directly against this module's own numbers
+# before any render), the same class of defect ORBIT_ENTRY_YAW_BLEND_FRACTION's own docstring
+# describes for a different beat.
+FLY_UP_YAW_BLEND_FRACTION = 0.12
 
 # Even with yaw exactly correct throughout (ORBIT_ENTRY_YAW_BLEND_FRACTION above), centre_world
 # still fell just outside the camera's own vertical field of view early in beat 6's ease-in
@@ -413,12 +481,29 @@ class _Geometry:
 
     def height_above_short(self, fraction: float) -> float:
         """`fraction` of short_extent, floored at MIN_HEIGHT_ABOVE_TOP_M: the "never accept
-        black" framing constants (TOPDOWN_HEIGHT_SHORT_FRACTION, REEF_EYE_HEIGHT_FRACTION,
-        ORBIT_AROUND_RADIUS_SHORT_FRACTION, ORBIT_AROUND_HEIGHT_SHORT_FRACTION) all scale from
-        the transect's own true, narrow cross-track width, not its length, so the frame fills
-        with reef at every beat rather than showing black above and below a long, thin transect."""
+        black" framing constants (REEF_EYE_HEIGHT_FRACTION, ORBIT_AROUND_RADIUS_SHORT_FRACTION,
+        ORBIT_AROUND_HEIGHT_SHORT_FRACTION) all scale from the transect's own true, narrow
+        cross-track width, not its length, so the frame fills with reef at every beat rather than
+        showing black above and below a long, thin transect."""
         short = self.short_extent if self.short_extent > 0 else self.long_extent
         return max(MIN_HEIGHT_ABOVE_TOP_M, fraction * short)
+
+    def topdown_height_m(self, margin_fraction: float = TOPDOWN_HEIGHT_MARGIN_FRACTION) -> float:
+        """The nadir height that keeps BOTH axes inside frame with `margin_fraction` in hand:
+        short_extent fills the narrower (vertical) field of view, long_extent fills the wider
+        (horizontal) one, at whatever long-to-short ratio this _Geometry actually has (which
+        footprint_band trimming can change from the raw bounding box's own ratio). The smaller of
+        what each axis independently allows governs, so this is correct for any survey's own
+        proportions, not tuned against one case and assumed safe for every other (see
+        TOPDOWN_HEIGHT_MARGIN_FRACTION's own docstring for the regression this replaced)."""
+        # height * 2*tan(half_v_fov) <= short_extent * (1 - margin): short_extent still exceeds
+        # the frame's own vertical coverage, so it overflows top and bottom with margin.
+        height_for_short = (self.short_extent * (1.0 - margin_fraction)) / (2.0 * _HALF_V_FOV_TAN)
+        # height * 2*tan(half_h_fov) <= long_extent * (1 - margin): the frame's own horizontal
+        # coverage still fits inside long_extent, so it never reaches past the left or right edge.
+        half_h_fov_tan = math.tan(math.radians(CAMERA_FOV_DEG) / 2.0)
+        height_for_long = (self.long_extent * (1.0 - margin_fraction)) / (2.0 * half_h_fov_tan)
+        return max(MIN_HEIGHT_ABOVE_TOP_M, min(height_for_short, height_for_long))
 
     def along_world(self, world_near: tuple, world_far: tuple, frac: float) -> tuple:
         """The (x, y) point `frac` of the way from `world_near` to `world_far` (0 to 1, or beyond)."""
@@ -507,7 +592,7 @@ def _pose_in_beats(t_s: float, geo: _Geometry,
     clearance above the reef's real local surface instead of the bounding box's single highest
     point; every other beat is unaffected (each already references the model's own global top_z,
     which is what "always above the reef" means for a beat that is not skimming the surface)."""
-    overview_height = geo.height_above_short(TOPDOWN_HEIGHT_SHORT_FRACTION)
+    overview_height = geo.topdown_height_m()
     reef_eye_clearance = geo.height_above_short(REEF_EYE_HEIGHT_FRACTION)
     orbit_height = geo.height_above_short(ORBIT_AROUND_HEIGHT_SHORT_FRACTION)
     orbit_radius = ORBIT_AROUND_RADIUS_SHORT_FRACTION * geo.short_extent
@@ -548,8 +633,12 @@ def _pose_in_beats(t_s: float, geo: _Geometry,
         perp = (-geo.direction[1], geo.direction[0])  # perpendicular to the travel direction
         bulge = ORBIT_DOWN_BULGE_FRACTION * geo.long_extent * math.sin(s * math.pi)
         position = (straight[0] + perp[0] * bulge, straight[1] + perp[1] * bulge)
-        height = _lerp(overview_height, reef_eye_height_at(0.0), s)
         pitch = _lerp(TOPDOWN_PITCH_DEG, REEF_EYE_PITCH_DEG, s)
+        raw_height = _lerp(overview_height, reef_eye_height_at(0.0), s)
+        # this beat runs nadir (s=0, already safe) toward reef eye (s=1, already safe via
+        # TRAVERSE_INSET_FRACTION): capping and its own blend-back run in the opposite direction
+        # from beat 4's, so 1 - s plays the role _capped_climb_descent_height's own s plays there.
+        height = _capped_climb_descent_height(raw_height, pitch, 1.0 - s, geo)
         if s < ORBIT_DOWN_YAW_BLEND_FRACTION:
             yaw = _lerp_angle_deg(start_pose[3], _yaw_look_at(position, geo.center_world),
                        s / ORBIT_DOWN_YAW_BLEND_FRACTION)
@@ -568,14 +657,23 @@ def _pose_in_beats(t_s: float, geo: _Geometry,
         yaw = _yaw_facing(*geo.direction)
         return position, reef_eye_height_at(s), REEF_EYE_PITCH_DEG, yaw
 
-    # (4) fly back up, position held at the traverse's own far end. Yaw eases from the traverse's
-    # own oblique facing direction to nadir_yaw_deg, the top-down pass's own orientation (beat 5),
-    # over the same span as the height and pitch it arrives alongside, so nothing jumps at _T4.
+    # (4) fly back up, position held at the traverse's own far end. Yaw holds the traverse's own
+    # forward-facing direction (position is fixed, so that heading does not change) for nearly the
+    # whole beat, blending to nadir_yaw_deg only in a short trailing fraction, for continuity with
+    # beat 5's own opening pose (see FLY_UP_YAW_BLEND_FRACTION).
     if t_s <= _T4:
         s = ease_in_out((t_s - _T3) / FLY_UP_S)
-        height = _lerp(reef_eye_height_at(1.0), topdown_pass_height, s)
         pitch = _lerp(REEF_EYE_PITCH_DEG, TOPDOWN_PITCH_DEG, s)
-        yaw = _lerp_angle_deg(_yaw_facing(*geo.direction), geo.nadir_yaw_deg, s)
+        raw_height = _lerp(reef_eye_height_at(1.0), topdown_pass_height, s)
+        # this beat runs reef eye (s=0, already safe) toward nadir (s=1, already safe): s itself
+        # plays the role _capped_climb_descent_height expects directly.
+        height = _capped_climb_descent_height(raw_height, pitch, s, geo)
+        facing_yaw = _yaw_facing(*geo.direction)
+        blend_start = 1.0 - FLY_UP_YAW_BLEND_FRACTION
+        if s < blend_start:
+            yaw = facing_yaw
+        else:
+            yaw = _lerp_angle_deg(facing_yaw, geo.nadir_yaw_deg, (s - blend_start) / FLY_UP_YAW_BLEND_FRACTION)
         return traverse_end, height, pitch, yaw
 
     # (5) a second top-down pass, back along the length: nadir_yaw_deg throughout, so the transect

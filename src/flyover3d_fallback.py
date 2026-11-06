@@ -143,8 +143,6 @@ def build_heightfield_obj(dem_path: str, ortho_path: str, out_dir, name: str = "
             all.
     """
     np = _numpy()
-    grid_w, grid_h = _grid_shape_for_budget(FALLBACK_TEXTURE_LONG_PX, FALLBACK_TEXTURE_LONG_PX,
-                                            FALLBACK_TARGET_TRIANGLES)
     rasterio, _resampling = _rasterio()
     try:
         with rasterio.open(dem_path) as dataset:

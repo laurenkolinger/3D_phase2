@@ -80,7 +80,8 @@ def make_ortho(path: Path, width: int = 20, height: int = 10) -> None:
 
 def fake_blender(tmp_path: Path, name: str = "fake_blender.py", frames_rendered: int = None,
                  exit_code: int = 0, write_result: bool = True, sleep_s: float = 0.0,
-                 bbox_min=(0.0, 0.0, 0.0), bbox_max=(1.0, 1.0, 0.2), frame_step: int = 1) -> str:
+                 bbox_min=(0.0, 0.0, 0.0), bbox_max=(1.0, 1.0, 0.2), frame_step: int = 1,
+                 capture_env_path: Path = None) -> str:
     """A stand-in for /snap/bin/blender: parses --frames-dir/--width/--height/--frame-step out of
     its own argv (everything blender_flyover_render.py would otherwise read after Blender's own
     "--"), writes `frames_rendered` (default: however many indices a full-length, `frame_step`-
@@ -88,18 +89,29 @@ def fake_blender(tmp_path: Path, name: str = "fake_blender.py", frames_rendered:
     solid PNGs there, each named by its real flyover3d_path frame index (0, frame_step,
     2*frame_step, ...), the same convention the real blender_flyover_render.py uses, and prints
     the same "RESULT {json}" line the real script's main() does.
+
+    `capture_env_path`, when given, makes the fake process also write its own real `os.nice(0)`
+    (the niceness `nice -n <N>`, if `_run_blender_render` prepended it, actually left the process
+    at) and whatever `--threads` value it was launched with to that path, as JSON: the one way a
+    test can check what _run_blender_render actually started the process with, not just what its
+    own command-building logic intended to pass.
     """
     from PIL import Image
     path = tmp_path / name
     expected = (len(range(0, flyover3d_path.TOTAL_FRAMES, frame_step)) if frames_rendered is None
                else frames_rendered)
     body = (
-        "import json, sys, time\n"
+        "import json, os, sys, time\n"
         "from pathlib import Path\n"
         "argv = sys.argv[1:]\n"
         "def opt(flag, default=None):\n"
         "    return argv[argv.index(flag) + 1] if flag in argv else default\n"
         f"time.sleep({sleep_s})\n"
+    )
+    if capture_env_path is not None:
+        body += (f"Path({str(capture_env_path)!r}).write_text(json.dumps("
+                f"{{'nice': os.nice(0), 'threads': opt('--threads')}}))\n")
+    body += (
         f"frames_dir = Path(opt('--frames-dir'))\n"
         "frames_dir.mkdir(parents=True, exist_ok=True)\n"
         "width, height = int(opt('--width')), int(opt('--height'))\n"
@@ -292,12 +304,28 @@ def test_blender_timing_out_raises_flyover_error_and_leaves_no_video(tmp_path, f
 
 
 def test_a_missing_blender_executable_raises_flyover_error(tmp_path, fast_render):
+    """With the default nice wrapper (BLENDER_NICE_DEFAULT), /usr/bin/nice itself starts fine (it
+    exists) and it is `nice`, not subprocess.Popen, that reports the missing target: a non-zero
+    exit, not an OSError, so the error surfaces through the "blender exited" path instead of
+    "could not be started". Either way the render still raises a clear FlyoverError."""
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    with pytest.raises(flyover.FlyoverError, match="no_such_blender"):
+        flyover.render_video(str(model_path), None, None, out_path, "x", str(tmp_path / "no_such_blender"),
+                             FFMPEG, timeout_s=30)
+
+
+def test_a_missing_blender_executable_with_nice_disabled_raises_flyover_error(tmp_path, fast_render):
+    """The pre-round-7 path, still real and reachable with nice=None: subprocess.Popen itself
+    fails to start the missing executable directly, an OSError this module turns into
+    "could not be started"."""
     model_path = tmp_path / "model.obj"
     make_obj(model_path)
     out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
     with pytest.raises(flyover.FlyoverError, match="could not be started"):
         flyover.render_video(str(model_path), None, None, out_path, "x", str(tmp_path / "no_such_blender"),
-                             FFMPEG, timeout_s=30)
+                             FFMPEG, timeout_s=30, nice=None)
 
 
 # -- ffmpeg-side adversarial cases (the unchanged pipeline, still reachable through render_video) --
@@ -358,3 +386,42 @@ def test_the_label_bar_pixels_are_present_in_the_rendered_video(tmp_path, fast_r
     bottom_row = pixels[-1]
     label_bar_rgb = np.array(flyover.LABEL_BAR_RGB)
     assert np.any(np.all(np.abs(bottom_row.astype(int) - label_bar_rgb) <= 2, axis=-1))
+
+
+# -- every Blender render shares this box politely (T20261104-171356, round 7) -------------------
+
+def test_a_render_with_no_nice_or_threads_override_starts_niced_and_capped(tmp_path, fast_render):
+    """The coordinator's own report: a check render ran at nice 0 on every core because
+    _run_blender_render's own defaults did not nice or cap it. Pins both defaults directly, by
+    having the fake blender report its own real os.nice(0) and the --threads value it received,
+    not just by inspecting the command _run_blender_render builds."""
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    capture_path = tmp_path / "captured_env.json"
+    blender = fake_blender(tmp_path, capture_env_path=capture_path)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+
+    flyover.render_video(str(model_path), None, None, out_path, "Meri Shoal (MRS)", blender, FFMPEG,
+                         timeout_s=30)
+
+    captured = json.loads(capture_path.read_text())
+    assert captured["nice"] == flyover.BLENDER_NICE_DEFAULT
+    assert int(captured["threads"]) == flyover._default_blender_threads()
+    assert flyover._default_blender_threads() == max(1, (os.cpu_count() or 2) // 2)
+
+
+def test_explicit_nice_and_threads_override_the_default(tmp_path, fast_render):
+    """A caller that genuinely needs a different niceness or the whole box still gets it: the
+    default above is only what applies when neither is given."""
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    capture_path = tmp_path / "captured_env.json"
+    blender = fake_blender(tmp_path, capture_env_path=capture_path)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+
+    flyover.render_video(str(model_path), None, None, out_path, "Meri Shoal (MRS)", blender, FFMPEG,
+                         timeout_s=30, threads=5, nice=7)
+
+    captured = json.loads(capture_path.read_text())
+    assert captured["nice"] == 7
+    assert captured["threads"] == "5"

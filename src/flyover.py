@@ -672,7 +672,8 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
                  work_root: Optional[str] = None, width: Optional[int] = None,
                  height: Optional[int] = None, decimate_target_faces: Optional[int] = None,
                  samples: Optional[int] = None, frame_step: int = 1,
-                 threads: Optional[int] = None) -> dict:
+                 threads: Optional[int] = None, nice: Optional[int] = BLENDER_NICE_DEFAULT,
+                 nice_bin: str = NICE_BIN_DEFAULT) -> dict:
     """Render `label_text`'s looping 3D flyover of `model_path` (or its DEM/ortho fallback) to `out_path`.
 
     Two phases share `timeout_s` from one deadline clock: Blender's
@@ -741,7 +742,7 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
         blender_timeout = max(MIN_PHASE_TIMEOUT_S, deadline - time.monotonic())
         bbox_min, bbox_max = _run_blender_render(blender, source_obj, frames_dir, width, height,
                                                  blender_timeout, decimate_target_faces, samples,
-                                                 frame_step, threads)
+                                                 frame_step, threads, nice, nice_bin)
 
         out_path = Path(out_path)
         try:
@@ -777,10 +778,12 @@ def build_flyover(model: Optional[str], dem: Optional[str], ortho: Optional[str]
                   work_root: Optional[str] = None, width: Optional[int] = None,
                   height: Optional[int] = None, decimate_target_faces: Optional[int] = None,
                   samples: Optional[int] = None, frame_step: int = 1,
-                  threads: Optional[int] = None) -> dict:
+                  threads: Optional[int] = None, nice: Optional[int] = BLENDER_NICE_DEFAULT,
+                  nice_bin: str = NICE_BIN_DEFAULT) -> dict:
     """Render one survey's flyover; never raises, so its caller is always a subprocess this script
     controls to the end. `work_root`, `width`, `height`, `decimate_target_faces`, `samples`,
-    `frame_step` and `threads` are passed straight through to render_video (see its own docstring).
+    `frame_step`, `threads`, `nice` and `nice_bin` are passed straight through to render_video
+    (see its own docstring).
 
     Returns:
         {"path", "frames", "fps", "width_px", "height_px", "seconds",
@@ -793,7 +796,7 @@ def build_flyover(model: Optional[str], dem: Optional[str], ortho: Optional[str]
         manifest_path = Path(manifest) if manifest else None
         text = label_line(readable_id, site_names, manifest_path)
         stats = render_video(model, dem, ortho, out, text, blender, ffmpeg, timeout_s, work_root, width,
-                             height, decimate_target_faces, samples, frame_step, threads)
+                             height, decimate_target_faces, samples, frame_step, threads, nice, nice_bin)
         return {"path": str(out), **stats}
     except FlyoverError as exc:
         return {"error": str(exc)}
@@ -837,8 +840,11 @@ def build_parser() -> argparse.ArgumentParser:
                                                                 "video's own frame rate drops by the same factor, so it still plays back over "
                                                                 "the real 80 seconds, just less smoothly.")
     parser.add_argument("--threads", type=int, default=None, help="Caps Blender's own CPU thread count "
-                                                                "(unset, the default, lets Blender use every core); render politely beside "
-                                                                "other work on this box by capping it.")
+                                                                "(unset, the default, caps it to half this machine's own cores; a render "
+                                                                "never takes the whole box by default, since other work shares it).")
+    parser.add_argument("--nice", type=int, default=BLENDER_NICE_DEFAULT, help=f"Runs Blender under "
+                                                                            f"`nice -n <value>` ({BLENDER_NICE_DEFAULT}, the default); pass 0 for no niceness change, "
+                                                                            "or a negative value only with the privilege to raise priority.")
     return parser
 
 
@@ -848,7 +854,7 @@ def main(argv=None) -> int:
     result = build_flyover(args.model, args.dem, args.ortho, args.out, args.readable_id, args.site_table,
                            args.manifest, args.blender, args.ffmpeg, args.timeout_s, args.work_root,
                            args.width, args.height, args.decimate_target_faces, args.samples,
-                           args.frame_step, args.threads)
+                           args.frame_step, args.threads, args.nice)
     result_path = Path(args.result_json)
     try:
         result_path.parent.mkdir(parents=True, exist_ok=True)

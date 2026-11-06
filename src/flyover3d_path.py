@@ -273,6 +273,26 @@ class _Geometry:
         return math.degrees(math.atan2(self.near_world[1] - self.center_world[1],
                                        self.near_world[0] - self.center_world[0]))
 
+    @property
+    def nadir_yaw_deg(self) -> float:
+        """The yaw every straight-down (pitch 90) moment uses: the transect's long axis runs
+        horizontally across the frame, and the top-down pass (which travels far_world toward
+        near_world, the opposite of the traverse) reads left to right (Lauren, T20261104-171356,
+        21:30 AST, round 4: "the top down pass should be from left to right.... not vertically").
+
+        At pitch 90 (straight down) there is no pitch rotation at all (see
+        blender_flyover_render._apply_pose: rotation about local X is 90 - pitch_deg, zero here),
+        so yaw alone decides screen orientation: the camera's own local +X (screen right) rotated
+        by yaw about world Z lands at world (cos(yaw), sin(yaw)) (the standard Z-rotation of
+        (1, 0, 0)). Solving that for the desired screen-right direction (the top-down pass's own
+        travel direction, near_world minus far_world) gives yaw = atan2(ry, rx) directly; this is
+        a different formula from _yaw_facing on purpose, which instead places a direction on the
+        oblique beats' own forward (optical) axis, meaningless once that axis points straight down.
+        """
+        right_x = self.near_world[0] - self.far_world[0]
+        right_y = self.near_world[1] - self.far_world[1]
+        return math.degrees(math.atan2(right_y, right_x))
+
 
 def _traverse_ends(geo: _Geometry) -> tuple:
     """(start, end): the traverse beat's own two (x, y) endpoints, inset from near_world and
@@ -291,7 +311,9 @@ def _pose_in_beats(t_s: float, geo: _Geometry) -> tuple:
     orbit_height = geo.height_above_top(ORBIT_AROUND_HEIGHT_FRACTION)
     orbit_radius = ORBIT_AROUND_RADIUS_FRACTION * geo.long_extent
     traverse_start, traverse_end = _traverse_ends(geo)
-    start_pose = (geo.center_world, overview_height, TOPDOWN_PITCH_DEG, 0.0)  # beat 1 and the loop point
+    # beat 1 and the loop point: nadir_yaw_deg, not an arbitrary 0.0, so the opening and closing
+    # whole-model frame already has the transect horizontal, matching the top-down pass (beat 5).
+    start_pose = (geo.center_world, overview_height, TOPDOWN_PITCH_DEG, geo.nadir_yaw_deg)
 
     # (1) hold on the whole model, top-down.
     if t_s <= _T1:
@@ -330,21 +352,34 @@ def _pose_in_beats(t_s: float, geo: _Geometry) -> tuple:
         yaw = _yaw_facing(*geo.direction)
         return position, reef_eye_height, REEF_EYE_PITCH_DEG, yaw
 
-    # (4) fly back up, position held at the traverse's own far end.
+    # (4) fly back up, position held at the traverse's own far end. Yaw eases from the traverse's
+    # own oblique facing direction to nadir_yaw_deg, the top-down pass's own orientation (beat 5),
+    # over the same span as the height and pitch it arrives alongside, so nothing jumps at _T4.
     if t_s <= _T4:
         s = ease_in_out((t_s - _T3) / FLY_UP_S)
         height = _lerp(reef_eye_height, topdown_pass_height, s)
         pitch = _lerp(REEF_EYE_PITCH_DEG, TOPDOWN_PITCH_DEG, s)
-        return traverse_end, height, pitch, _yaw_facing(*geo.direction)
+        yaw = _lerp(_yaw_facing(*geo.direction), geo.nadir_yaw_deg, s)
+        return traverse_end, height, pitch, yaw
 
-    # (5) a second top-down pass, back along the length.
+    # (5) a second top-down pass, back along the length: nadir_yaw_deg throughout, so the transect
+    # runs horizontally and the camera's own travel (traverse_end toward traverse_start, the
+    # direction nadir_yaw_deg is built from) reads left to right, not vertically (Lauren,
+    # T20261104-171356, 21:30 AST, round 4).
     if t_s <= _T5:
         s = ease_in_out((t_s - _T4) / TOPDOWN_PASS_S)
         position = _lerp_point(traverse_end, traverse_start, s)
-        return position, topdown_pass_height, TOPDOWN_PITCH_DEG, _yaw_facing(*geo.direction)
+        return position, topdown_pass_height, TOPDOWN_PITCH_DEG, geo.nadir_yaw_deg
 
     # (6) one orbit around the whole model, oblique, looking down: a short ease into the orbit's
-    # own fixed radius, height and pitch, then a full 360-degree sweep back to the same angle.
+    # own fixed radius, height and pitch, then a full 360-degree sweep back to the same angle. The
+    # ease-in's own yaw is interpolated directly from nadir_yaw_deg (beat 5's own ending
+    # orientation) to the sweep phase's own starting look-at value, the same reasoning as beats 2
+    # and 7: this connector briefly passes through pitch 90 (TOPDOWN_PITCH_DEG), where yaw means
+    # screen orientation, not a look-at direction, so a look-at vector here does not describe the
+    # same thing nadir_yaw_deg does and the two do not agree on their own. The sweep phase itself
+    # (u at or past ORBIT_AROUND_EASE_FRACTION), the part of this beat Lauren approved unchanged,
+    # keeps its own look-at-centre yaw exactly as before.
     if t_s <= _T6:
         u = (t_s - _T5) / ORBIT_AROUND_S
         orbit_entry = geo.orbit_point(geo.angle_to_near_deg, orbit_radius)
@@ -353,12 +388,14 @@ def _pose_in_beats(t_s: float, geo: _Geometry) -> tuple:
             position = _lerp_point(traverse_start, orbit_entry, s)
             height = _lerp(topdown_pass_height, orbit_height, s)
             pitch = _lerp(TOPDOWN_PITCH_DEG, ORBIT_PITCH_DEG, s)
+            yaw = _lerp(geo.nadir_yaw_deg, _yaw_look_at(orbit_entry, geo.center_world), s)
         else:
             sweep = (u - ORBIT_AROUND_EASE_FRACTION) / (1.0 - ORBIT_AROUND_EASE_FRACTION)
             angle = geo.angle_to_near_deg + 360.0 * sweep
             position = geo.orbit_point(angle, orbit_radius)
             height, pitch = orbit_height, ORBIT_PITCH_DEG
-        return position, height, pitch, _yaw_look_at(position, geo.center_world)
+            yaw = _yaw_look_at(position, geo.center_world)
+        return position, height, pitch, yaw
 
     # (7) zoom out and ease back to the exact start pose, so the loop closes. Yaw, for the same
     # reason as beat 2, is interpolated directly rather than looked at: position approaches

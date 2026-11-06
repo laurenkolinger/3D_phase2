@@ -28,11 +28,13 @@ Outputs: --frames-dir filled with one PNG per frame, named by a
     traceback on stderr for the caller to read back.
 
 Every frame's own raw pose (flyover3d_path.camera_pose_at) is corrected before use (see
-_corrected_pose_at): dollied in toward a point its own forward ray actually hits on the real
-mesh, by however much a bisection against that same mesh finds necessary, smoothed across
-nearby frames so the correction eases rather than snaps (T20261104-171356, round 7, "guaranteed
-by construction instead of tuned by hand"). --no-footprint skips this along with the
-footprint-band and terrain-profile sampling it depends on.
+_corrected_pose_at): tilted toward straight down first, then dollied in toward a point its own
+forward ray actually hits on the real mesh, by however much a bisection against that same mesh
+finds necessary, never closer than MIN_HIT_DISTANCE_M to what it sees nor lower than
+MIN_LOCAL_CLEARANCE_M above the terrain beneath it, smoothed across nearby frames so the
+correction eases rather than snaps (T20261104-171356, round 7, "guaranteed by construction
+instead of tuned by hand"). --no-footprint skips this along with the footprint-band and
+terrain-profile sampling it depends on.
 """
 from __future__ import annotations
 
@@ -42,6 +44,7 @@ import math
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import bpy
@@ -83,10 +86,12 @@ TERRAIN_SMOOTH_WINDOW_SAMPLES = 7  # roughly an eighth of TERRAIN_PROFILE_SAMPLE
 # tuned by hand (Lauren, T20261104-171356, round 7: "make full frames guaranteed by construction
 # instead of tuned by hand: the last sweep's worst frame (672) was 56 percent black"). A BVHTree
 # of the real, decimated mesh answers "does this ray hit the model" in well under a millisecond;
-# every frame's own camera_pose_at pose is dollied toward a point its forward ray actually hits
-# (flyover3d_path.dolly_toward_look_at), by however much a bisection against the same BVH finds
-# necessary (find_dolly_factor), and the resulting per-frame factors are smoothed
-# (flyover3d_path.smooth_safety_bound) so the correction eases in and out instead of snapping.
+# every frame's own camera_pose_at pose is corrected, tilt first and dolly only after
+# (find_pitch_and_dolly_correction), toward whatever a bisection against the same BVH finds
+# necessary (find_dolly_factor), never closer than MIN_HIT_DISTANCE_M to what it sees nor lower
+# than MIN_LOCAL_CLEARANCE_M above the terrain beneath it, and the resulting per-frame pitches and
+# factors are each smoothed (flyover3d_path.smooth_safety_bound) so the correction eases in and
+# out instead of snapping.
 RAY_GRID_INTERIOR_SIZE = 9  # the coordinator's own 9 x 9 grid spanning the full frame
 RAY_GRID_EDGE_SAMPLES = 17  # the coordinator's own 17 points along each of the frame's 4 edges
 DOLLY_FACTOR_FLOOR = 0.05  # the closest a frame is ever dollied toward its own look-at point: if
@@ -99,6 +104,37 @@ DOLLY_SMOOTH_WINDOW_FRAMES = 31  # about a second at flyover3d_path.FPS (30): lo
                                  # correction eases in and out rather than snapping frame to
                                  # frame, short enough that one bad frame's own correction does
                                  # not visibly reach a moment a full second away from it
+
+# -- a floor under the correction itself (Lauren, T20261104-171356, round 7, frame 522) ----------
+# A dolly factor alone has no floor on how close it may pull the camera toward its own look-at
+# point: on a real survey, a traverse-end frame whose raw view reached past the model's real edge
+# (fixed separately in flyover3d_path._traverse_ends) needed so much dolly-in to cover its own
+# frame that the correction pulled the camera 0.55 m below the model's own top, into the relief
+# itself; every one of its own sample rays still hit at 0.09 m, just inside Blender's default
+# 0.1 m near clip plane, so the real render discarded that surface and showed background there
+# while a plain geometric raycast (no concept of a clip plane) still called the frame full. Fixed
+# two ways together: the correction now refuses any position closer than MIN_HIT_DISTANCE_M to
+# what it sees or MIN_LOCAL_CLEARANCE_M above the terrain directly beneath it, and tilts the
+# camera toward straight down first (which shortens the shallowest ray's own reach without moving
+# the camera at all) before ever dollying in, so dolly only has to finish what tilting could not.
+MIN_HIT_DISTANCE_M = 0.4  # no sample ray's own hit may be closer than this; comfortably clear of
+                          # CAMERA_CLIP_START_M below, so a frame this package accepts as safe is
+                          # never also clipped away by the renderer
+MIN_LOCAL_CLEARANCE_M = 0.3  # the camera's own height above the real mesh directly beneath it
+CAMERA_CLIP_START_M = 0.02  # every camera this module creates uses this near clip plane, well
+                            # under MIN_HIT_DISTANCE_M, so nothing this package has already
+                            # accepted as safe is ever clipped away by the renderer itself
+PITCH_BISECTION_TOLERANCE_DEG = 0.5  # how finely find_pitch_and_dolly_correction narrows its own
+                                     # pitch search before accepting its answer: finer than any
+                                     # visible difference in framing
+PITCH_SMOOTH_WINDOW_FRAMES = 31  # matches DOLLY_SMOOTH_WINDOW_FRAMES: about a second at
+                                 # flyover3d_path.FPS (30)
+PINNED_REGRESSION_FRAME = 522  # the frame a dolly-only correction pulled 0.55 m below the
+                               # model's own top on MRS_T1_2023ann (T20261104-171356 round 7):
+                               # --raycast-check always reports this one frame's own hit fraction
+                               # and clearance by name, on top of the aggregate worst-case
+                               # numbers, so a future change that regresses it specifically is
+                               # visible directly rather than only as one more count in a list
 
 
 def _bounding_box_world(objects) -> tuple:
@@ -243,17 +279,22 @@ def build_bvh_trees(objects) -> list:
 
 
 def _multi_bvh_ray_cast(bvh_trees: list, origin: "mathutils.Vector",
-                        direction: "mathutils.Vector") -> "mathutils.Vector | None":
-    """The nearest hit location, across every tree in `bvh_trees`, of a ray from `origin` toward
-    `direction` (both world-space; `direction` need not be normalised), or None if every tree
-    misses. More than one tree only ever arises from more than one mesh object in the delivered
-    OBJ; the nearest hit across all of them is the one a render would actually show."""
+                        direction: "mathutils.Vector") -> tuple:
+    """(location, distance): the nearest hit, across every tree in `bvh_trees`, of a ray from
+    `origin` toward `direction` (both world-space; `direction` need not be normalised), or
+    (None, None) if every tree misses. More than one tree only ever arises from more than one
+    mesh object in the delivered OBJ; the nearest hit across all of them is the one a render
+    would actually show. `distance` matters as much as `location`: a hit closer than
+    MIN_HIT_DISTANCE_M is one Blender's own near clip plane (CAMERA_CLIP_START_M) would discard,
+    rendering as background even though this raw geometric test still calls it a hit
+    (T20261104-171356 round 7, frame 522: every sample ray hit at 0.09 m, just inside the
+    renderer's own 0.1 m default clip, which a distance-blind check could never see)."""
     best_location, best_distance = None, math.inf
     for bvh in bvh_trees:
         location, _normal, _index, distance = bvh.ray_cast(origin, direction)
         if location is not None and distance < best_distance:
             best_location, best_distance = location, distance
-    return best_location
+    return (best_location, best_distance) if best_location is not None else (None, None)
 
 
 def _camera_basis(yaw_deg: float, pitch_deg: float) -> tuple:
@@ -304,16 +345,42 @@ def _frame_ray_directions(pose: "flyover3d_path.CameraPose3D") -> list:
     return [direction_at(u, v) for u, v in coords]
 
 
-def frame_coverage(bvh_trees: list, pose: "flyover3d_path.CameraPose3D") -> tuple:
+def frame_coverage(bvh_trees: list, pose: "flyover3d_path.CameraPose3D",
+                   min_hit_distance_m: float = MIN_HIT_DISTANCE_M) -> tuple:
     """(all_hit, hit_fraction): whether every ray _frame_ray_directions casts for `pose` lands on
-    the real mesh, and what fraction did (for diagnostics when it is not every one): direct,
-    per-ray evidence of "no black anywhere" at `pose`, never an inference from the camera path's
-    own geometry."""
+    the real mesh at or beyond `min_hit_distance_m`, and what fraction did (for diagnostics when
+    it is not every one): direct, per-ray evidence of "no black anywhere" at `pose`, never an
+    inference from the camera path's own geometry. A hit closer than `min_hit_distance_m` counts
+    as a miss, matching what the renderer itself would show (see _multi_bvh_ray_cast's own
+    docstring for why distance matters as much as hit-or-miss)."""
     origin = mathutils.Vector((pose.x, pose.y, pose.z))
     directions = _frame_ray_directions(pose)
-    hits = sum(1 for direction in directions
-              if _multi_bvh_ray_cast(bvh_trees, origin, direction) is not None)
+    hits = 0
+    for direction in directions:
+        _location, distance = _multi_bvh_ray_cast(bvh_trees, origin, direction)
+        if distance is not None and distance >= min_hit_distance_m:
+            hits += 1
     return hits == len(directions), hits / len(directions)
+
+
+def local_clearance_m(bvh_trees: list, pose: "flyover3d_path.CameraPose3D") -> "float | None":
+    """`pose`'s own height above the real mesh directly beneath it (a straight-down ray from its
+    position), or None if that ray misses entirely. Dollying toward a look-at point moves the
+    camera along its own view ray, not straight down, so dolly-in can reduce this even though it
+    never changes where the camera looks (T20261104-171356 round 7, frame 522: a dolly-only
+    correction pulled the camera 0.55 m below the model's own top, into the relief)."""
+    origin = mathutils.Vector((pose.x, pose.y, pose.z))
+    _location, distance = _multi_bvh_ray_cast(bvh_trees, origin, mathutils.Vector((0.0, 0.0, -1.0)))
+    return distance
+
+
+def frame_is_safe_and_full(bvh_trees: list, pose: "flyover3d_path.CameraPose3D") -> bool:
+    """True exactly when frame_coverage's own all_hit holds for `pose` AND local_clearance_m
+    clears MIN_LOCAL_CLEARANCE_M: the one combined acceptance test every correction step below
+    uses, so neither criterion can be satisfied by silently breaking the other."""
+    all_hit, _fraction = frame_coverage(bvh_trees, pose)
+    clearance = local_clearance_m(bvh_trees, pose)
+    return all_hit and clearance is not None and clearance >= MIN_LOCAL_CLEARANCE_M
 
 
 def find_look_at_point(bvh_trees: list, pose: "flyover3d_path.CameraPose3D") -> "tuple | None":
@@ -322,156 +389,216 @@ def find_look_at_point(bvh_trees: list, pose: "flyover3d_path.CameraPose3D") -> 
     edge): the point find_dolly_factor dollies the camera toward."""
     origin = mathutils.Vector((pose.x, pose.y, pose.z))
     forward, _right, _up = _camera_basis(pose.yaw_deg, pose.pitch_deg)
-    hit = _multi_bvh_ray_cast(bvh_trees, origin, forward)
+    hit, _distance = _multi_bvh_ray_cast(bvh_trees, origin, forward)
     return (hit.x, hit.y, hit.z) if hit is not None else None
 
 
 def find_dolly_factor(bvh_trees: list, pose: "flyover3d_path.CameraPose3D",
                       look_at_world: tuple, upper_bound: float = 1.0) -> float:
     """The largest dolly factor in [DOLLY_FACTOR_FLOOR, `upper_bound`] at which `pose`, dollied
-    toward `look_at_world` (flyover3d_path.dolly_toward_look_at), has every ray in its own frame
-    hit the real mesh (frame_coverage), found by bisection: dollying in only ever shrinks the
-    frame's own footprint on the ground around the same look-at point, so a dolly factor already
-    found full stays full at every smaller one tried after it (every value this bisection accepts
-    as `lo` is one frame_coverage itself called full, never an untested midpoint).
+    toward `look_at_world` (flyover3d_path.dolly_toward_look_at), is full and safe
+    (frame_is_safe_and_full: every ray hits at or beyond MIN_HIT_DISTANCE_M, and the camera
+    clears MIN_LOCAL_CLEARANCE_M above the terrain beneath it), found by bisection: dollying in
+    only ever shrinks the frame's own footprint on the ground around the same look-at point, so a
+    dolly factor already found safe and full stays that way at every smaller one tried after it
+    (every value this bisection accepts as `lo` is one frame_is_safe_and_full itself called true,
+    never an untested midpoint).
 
     `upper_bound` (1.0, the default) lets a caller re-tighten a factor a later step already
     lowered once, rather than re-opening the search above a bound already accepted: see
-    compute_dolly_correction's own second pass, which exists because dollying in is not, in fact,
-    a perfect guarantee of monotonic coverage on every real, ragged mesh shape (confirmed
+    compute_pitch_and_dolly_correction's own second pass, which exists because dollying in is not,
+    in fact, a perfect guarantee of monotonic coverage on every real, ragged mesh shape (confirmed
     directly, not merely a theoretical worry: T20261104-171356 round 7's own first raycast-check
     on a real survey found 27 of 2182 frames one or two rays short of full at the smoothed factor
     their own neighbours' numbers alone would suggest was safe).
 
-    Returns `upper_bound` immediately when `pose` dollied to it is already full (the common case
-    away from a ragged edge), and DOLLY_FACTOR_FLOOR when even the closest dolly this package
-    ever applies is not enough (a sign the raw pose's own look-at point is not well placed, which
-    more dollying cannot fix on its own)."""
+    Returns `upper_bound` immediately when `pose` dollied to it is already safe and full (the
+    common case away from a ragged edge), and DOLLY_FACTOR_FLOOR when even the closest dolly this
+    package ever applies is not enough (a sign the raw pose's own look-at point is not well
+    placed, which more dollying cannot fix on its own; find_pitch_and_dolly_correction tilts the
+    camera toward straight down before ever reaching this point, which is usually enough on its
+    own)."""
     pose_at_upper = pose if upper_bound >= 1.0 else flyover3d_path.dolly_toward_look_at(
         pose, look_at_world, upper_bound)
-    full_at_upper, _ = frame_coverage(bvh_trees, pose_at_upper)
-    if full_at_upper:
+    if frame_is_safe_and_full(bvh_trees, pose_at_upper):
         return upper_bound
     lo, hi = DOLLY_FACTOR_FLOOR, upper_bound
     floor_pose = flyover3d_path.dolly_toward_look_at(pose, look_at_world, lo)
-    full_at_floor, _ = frame_coverage(bvh_trees, floor_pose)
-    if not full_at_floor:
+    if not frame_is_safe_and_full(bvh_trees, floor_pose):
         return DOLLY_FACTOR_FLOOR
     while hi - lo > DOLLY_BISECTION_TOLERANCE:
         mid = (lo + hi) / 2.0
         candidate = flyover3d_path.dolly_toward_look_at(pose, look_at_world, mid)
-        full, _ = frame_coverage(bvh_trees, candidate)
-        if full:
+        if frame_is_safe_and_full(bvh_trees, candidate):
             lo = mid
         else:
             hi = mid
     return lo
 
 
-def compute_dolly_correction(bvh_trees: list, bbox_min: tuple, bbox_max: tuple, footprint_band,
-                             terrain_profile) -> dict:
-    """Every one of flyover3d_path.TOTAL_FRAMES frames' own raw dolly factor and look-at point
-    (find_dolly_factor, find_look_at_point), the raw factors then smoothed
-    (flyover3d_path.smooth_safety_bound, take_min=True) so the correction eases in and out
-    instead of snapping frame to frame, without ever asking for less dolly-in than any individual
-    frame's own real requirement (smoothed[i] <= raw[i] always, by that function's own proof).
+def find_pitch_and_dolly_correction(bvh_trees: list, pose: "flyover3d_path.CameraPose3D") -> tuple:
+    """(pitch_deg, dolly_factor, look_at_world): one frame's own correction, pitch first and
+    dolly only after (Lauren, T20261104-171356, round 7, frame 522: a dolly-only correction pulled
+    the camera 0.55 m below the model's own top, into the relief, because dolly alone has no floor
+    on how close it may approach; tilting the view down toward straight-down first shortens the
+    shallowest ray's own reach without moving the camera at all, which usually restores full, safe
+    coverage with no dolly-in needed; dolly only finishes what tilting at pitch 90 alone could
+    not).
 
-    A second pass then re-measures every frame's actual coverage at its own smoothed factor,
-    directly against the real mesh, and tightens (never loosens) any frame found short: smoothing
-    only guarantees smoothed[i] <= raw[i], and raw[i] was only ever verified full AT raw[i]
-    itself, not at every smaller value smoothing might ask for, which assumes dollying in is a
-    perfect, universal guarantee of improving coverage; T20261104-171356 round 7's own first
-    raycast-check on a real survey found that assumption false for a small minority of frames
-    (27 of 2182, each missing one or two of 149 rays, never a large area), always right beside a
-    real, ragged edge in the footprint, not spread generally across the whole path.
+    Returns `(pose.pitch_deg, 1.0, None)` unchanged when the raw pose is already full and safe
+    (frame_is_safe_and_full): the common case. Otherwise bisects the smallest pitch increase
+    toward 90 (straight down) that becomes full and safe, position held fixed; if even pitch 90 at
+    the original position is not enough, dollies in (find_dolly_factor) at pitch 90 instead, using
+    a look-at point measured at that final pitch (changing pitch changes the forward ray, so an
+    earlier look-at point no longer applies). The returned look_at_world is None exactly when no
+    dolly was needed (dolly_factor is 1.0) or the final pitch's own forward ray missed the mesh
+    entirely.
+    """
+    if frame_is_safe_and_full(bvh_trees, pose):
+        return pose.pitch_deg, 1.0, None
+    nadir_pose = replace(pose, pitch_deg=90.0)
+    if not frame_is_safe_and_full(bvh_trees, nadir_pose):
+        nadir_look_at = find_look_at_point(bvh_trees, nadir_pose)
+        if nadir_look_at is None:
+            return 90.0, DOLLY_FACTOR_FLOOR, None
+        return 90.0, find_dolly_factor(bvh_trees, nadir_pose, nadir_look_at), nadir_look_at
+    lo_s, hi_s = 0.0, 1.0  # lo_s: known not safe and full (the raw pitch); hi_s: known safe (nadir)
+    tolerance_s = PITCH_BISECTION_TOLERANCE_DEG / max(1.0, 90.0 - pose.pitch_deg)
+    while hi_s - lo_s > tolerance_s:
+        mid_s = (lo_s + hi_s) / 2.0
+        candidate_pitch = pose.pitch_deg + (90.0 - pose.pitch_deg) * mid_s
+        if frame_is_safe_and_full(bvh_trees, replace(pose, pitch_deg=candidate_pitch)):
+            hi_s = mid_s
+        else:
+            lo_s = mid_s
+    final_pitch = pose.pitch_deg + (90.0 - pose.pitch_deg) * hi_s
+    return final_pitch, 1.0, None
+
+
+def compute_pitch_and_dolly_correction(bvh_trees: list, bbox_min: tuple, bbox_max: tuple,
+                                       footprint_band, terrain_profile) -> dict:
+    """Every one of flyover3d_path.TOTAL_FRAMES frames' own raw pitch and dolly correction
+    (find_pitch_and_dolly_correction), each smoothed independently
+    (flyover3d_path.smooth_safety_bound: pitch with take_min=False, since a steeper, more nadir
+    pitch is always at least as safe as a shallower one, the same reasoning terrain height uses;
+    dolly with take_min=True, as before) so neither correction snaps frame to frame, without ever
+    asking for less correction than any individual frame's own real requirement.
+
+    A second pass then re-measures every frame's own coverage at its final, smoothed pitch (a
+    fresh look-at point, since changing pitch changes the forward ray) and tightens (never
+    loosens) the dolly factor alone if that is not yet enough: smoothing only guarantees
+    smoothed[i] is at least as safe as raw[i], and raw[i] was only ever verified safe AT raw[i]
+    itself, not at every value smoothing might land on, which assumes the correction is a perfect,
+    universal guarantee of improving coverage; T20261104-171356 round 7's own first raycast-check
+    on a real survey found that assumption false for a small minority of frames. Pitch itself
+    needs no second-pass tightening: smoothed_pitches[i] >= raw_pitches[i] already, by
+    smooth_safety_bound's own proof, so no frame ever needs to tilt down further than smoothing
+    already gives it.
 
     Returns:
-        {"smoothed_factors": [float] * TOTAL_FRAMES, "look_at_points": [tuple or None] *
-        TOTAL_FRAMES, "frames_without_a_look_at_point": [int], "frames_tightened_in_second_pass":
-        [int]}: the second-to-last key lists any frame whose own forward ray missed the mesh
-        entirely (find_look_at_point), which no amount of dollying can fix; raycast_coverage_check
-        and this module's own main() surface it directly rather than silently leaving that frame
-        uncorrected. The last key lists every frame the second pass above actually had to tighten.
+        {"smoothed_pitches": [float] * TOTAL_FRAMES, "smoothed_factors": [float] * TOTAL_FRAMES,
+        "look_at_points": [tuple or None] * TOTAL_FRAMES, "frames_without_a_look_at_point": [int],
+        "frames_tightened_in_second_pass": [int]}: "look_at_points" holds each frame's own
+        look-at point AT ITS FINAL SMOOTHED PITCH (re-measured in the second pass), ready for
+        _corrected_pose_at to dolly toward directly. "frames_without_a_look_at_point" lists any
+        frame whose own forward ray missed the mesh entirely even at its final pitch, which no
+        amount of dollying can fix; raycast_coverage_check and this module's own main() surface it
+        directly rather than silently leaving that frame uncorrected. The last key lists every
+        frame the second pass above actually had to tighten.
     """
-    raw_factors, look_at_points, frames_without_look_at = [], [], []
+    raw_pitches, raw_factors = [], []
     for frame_index in range(flyover3d_path.TOTAL_FRAMES):
         t_s = frame_index / flyover3d_path.FPS
         pose = flyover3d_path.camera_pose_at(t_s, bbox_min, bbox_max, footprint_band=footprint_band,
                                              terrain_profile=terrain_profile)
-        look_at = find_look_at_point(bvh_trees, pose)
+        pitch, factor, _look_at = find_pitch_and_dolly_correction(bvh_trees, pose)
+        raw_pitches.append(pitch)
+        raw_factors.append(factor)
+    smoothed_pitches = flyover3d_path.smooth_safety_bound(
+        raw_pitches, PITCH_SMOOTH_WINDOW_FRAMES, PITCH_SMOOTH_WINDOW_FRAMES, take_min=False)
+    smoothed_factors = flyover3d_path.smooth_safety_bound(
+        raw_factors, DOLLY_SMOOTH_WINDOW_FRAMES, DOLLY_SMOOTH_WINDOW_FRAMES, take_min=True)
+
+    look_at_points, frames_without_look_at, frames_tightened = [], [], []
+    for frame_index in range(flyover3d_path.TOTAL_FRAMES):
+        t_s = frame_index / flyover3d_path.FPS
+        pose = flyover3d_path.camera_pose_at(t_s, bbox_min, bbox_max, footprint_band=footprint_band,
+                                             terrain_profile=terrain_profile)
+        pitched_pose = replace(pose, pitch_deg=smoothed_pitches[frame_index])
+        factor = smoothed_factors[frame_index]
+        if factor >= 1.0:
+            look_at_points.append(None)  # no dolly needed: pitch alone (or nothing) sufficed
+            continue
+        look_at = find_look_at_point(bvh_trees, pitched_pose)
         if look_at is None:
-            raw_factors.append(1.0)
             look_at_points.append(None)
             frames_without_look_at.append(frame_index)
             continue
         look_at_points.append(look_at)
-        raw_factors.append(find_dolly_factor(bvh_trees, pose, look_at))
-    smoothed_factors = flyover3d_path.smooth_safety_bound(
-        raw_factors, DOLLY_SMOOTH_WINDOW_FRAMES, DOLLY_SMOOTH_WINDOW_FRAMES, take_min=True)
-
-    frames_tightened = []
-    for frame_index, look_at in enumerate(look_at_points):
-        if look_at is None:
-            continue
-        t_s = frame_index / flyover3d_path.FPS
-        pose = flyover3d_path.camera_pose_at(t_s, bbox_min, bbox_max, footprint_band=footprint_band,
-                                             terrain_profile=terrain_profile)
-        candidate = flyover3d_path.dolly_toward_look_at(pose, look_at, smoothed_factors[frame_index])
-        full, _ = frame_coverage(bvh_trees, candidate)
-        if not full:
+        candidate = flyover3d_path.dolly_toward_look_at(pitched_pose, look_at, factor)
+        if not frame_is_safe_and_full(bvh_trees, candidate):
             smoothed_factors[frame_index] = find_dolly_factor(
-                bvh_trees, pose, look_at, upper_bound=smoothed_factors[frame_index])
+                bvh_trees, pitched_pose, look_at, upper_bound=factor)
             frames_tightened.append(frame_index)
 
-    return {"smoothed_factors": smoothed_factors, "look_at_points": look_at_points,
+    return {"smoothed_pitches": smoothed_pitches, "smoothed_factors": smoothed_factors,
+           "look_at_points": look_at_points,
            "frames_without_a_look_at_point": frames_without_look_at,
            "frames_tightened_in_second_pass": frames_tightened}
 
 
 def _corrected_pose_at(frame_index: int, bbox_min: tuple, bbox_max: tuple, footprint_band,
-                       terrain_profile, dolly_correction: "dict | None"
+                       terrain_profile, correction: "dict | None"
                        ) -> "flyover3d_path.CameraPose3D":
-    """camera_pose_at at `frame_index`'s own t_s, dollied in by `dolly_correction`'s own smoothed
-    factor for that frame (flyover3d_path.dolly_toward_look_at) when one is available; the raw
-    pose unchanged when `dolly_correction` is None (--no-footprint) or that frame has no look-at
-    point (see compute_dolly_correction). Every render and every coverage check this module runs
-    looks a frame's pose up through this one function, so none of them can drift out of sync
-    with what the others show."""
+    """camera_pose_at at `frame_index`'s own t_s, tilted to `correction`'s own smoothed pitch and
+    dollied in by its own smoothed factor for that frame (flyover3d_path.dolly_toward_look_at)
+    when one is available; the raw pose unchanged when `correction` is None (--no-footprint).
+    Every render and every coverage check this module runs looks a frame's pose up through this
+    one function, so none of them can drift out of sync with what the others show."""
     t_s = frame_index / flyover3d_path.FPS
     pose = flyover3d_path.camera_pose_at(t_s, bbox_min, bbox_max, footprint_band=footprint_band,
                                          terrain_profile=terrain_profile)
-    if dolly_correction is None:
+    if correction is None:
         return pose
-    look_at = dolly_correction["look_at_points"][frame_index]
-    if look_at is None:
-        return pose
-    return flyover3d_path.dolly_toward_look_at(pose, look_at,
-                                               dolly_correction["smoothed_factors"][frame_index])
+    pitched_pose = replace(pose, pitch_deg=correction["smoothed_pitches"][frame_index])
+    look_at = correction["look_at_points"][frame_index]
+    factor = correction["smoothed_factors"][frame_index]
+    if look_at is None or factor >= 1.0:
+        return pitched_pose
+    return flyover3d_path.dolly_toward_look_at(pitched_pose, look_at, factor)
 
 
 def raycast_coverage_check(bvh_trees: list, bbox_min: tuple, bbox_max: tuple, footprint_band,
-                           terrain_profile, dolly_correction: "dict | None") -> dict:
+                           terrain_profile, correction: "dict | None") -> dict:
     """Every one of flyover3d_path.TOTAL_FRAMES frames' own corrected pose (_corrected_pose_at),
-    checked for full coverage by ray casting against the real mesh (frame_coverage), never by
-    rendering: T20261104-171356 round 7's own fast verification, meant to run after every code
-    change, not only before a render ("All 2182 frames take seconds, so run it after every
-    change").
+    checked for full, safe coverage by ray casting against the real mesh (frame_coverage,
+    local_clearance_m), never by rendering: T20261104-171356 round 7's own fast verification,
+    meant to run after every code change, not only before a render ("All 2182 frames take
+    seconds, so run it after every change").
 
     Returns:
-        {"frames_checked": int, "misses": [{"frame": int, "hit_fraction": float}],
-        "worst_hit_fraction": float}: `misses` is empty exactly when every frame is full.
+        {"frames_checked": int, "misses": [{"frame": int, "hit_fraction": float,
+        "clearance_m": float or None}], "worst_hit_fraction": float, "worst_clearance_m": float}:
+        `misses` is empty exactly when every frame is both full and safe.
     """
     misses = []
     worst_hit_fraction = 1.0
+    worst_clearance = math.inf
     for frame_index in range(flyover3d_path.TOTAL_FRAMES):
         pose = _corrected_pose_at(frame_index, bbox_min, bbox_max, footprint_band, terrain_profile,
-                                  dolly_correction)
+                                  correction)
         full, hit_fraction = frame_coverage(bvh_trees, pose)
+        clearance = local_clearance_m(bvh_trees, pose)
         worst_hit_fraction = min(worst_hit_fraction, hit_fraction)
-        if not full:
-            misses.append({"frame": frame_index, "hit_fraction": hit_fraction})
+        if clearance is not None:
+            worst_clearance = min(worst_clearance, clearance)
+        safe = clearance is not None and clearance >= MIN_LOCAL_CLEARANCE_M
+        if not full or not safe:
+            misses.append({"frame": frame_index, "hit_fraction": hit_fraction,
+                          "clearance_m": clearance})
     return {"frames_checked": flyover3d_path.TOTAL_FRAMES, "misses": misses,
-           "worst_hit_fraction": worst_hit_fraction}
+           "worst_hit_fraction": worst_hit_fraction,
+           "worst_clearance_m": worst_clearance if worst_clearance != math.inf else None}
 
 
 def _make_unlit_emission(obj) -> None:
@@ -518,15 +645,15 @@ def _apply_pose(camera, pose: "flyover3d_path.CameraPose3D") -> None:
 
 def render_frames(bbox_min: tuple, bbox_max: tuple, frames_dir: Path, width: int, height: int,
                   samples: int, frame_indices, footprint_band=None, terrain_profile=None,
-                  dolly_correction=None) -> None:
+                  correction=None) -> None:
     """Render `frame_indices` (each a flyover3d_path frame index) into `frames_dir`.
 
     Every frame is a complete, independent Cycles CPU render; a camera and
     a minimal scene are set up once and reused, so only the pose and the
-    render call change per frame. `footprint_band`, `terrain_profile` and `dolly_correction` pass
+    render call change per frame. `footprint_band`, `terrain_profile` and `correction` pass
     straight through to _corrected_pose_at (see main's own build_occupancy_grid /
-    sample_terrain_profile / compute_dolly_correction calls, which produce them from the real
-    decimated mesh).
+    sample_terrain_profile / compute_pitch_and_dolly_correction calls, which produce them from
+    the real decimated mesh).
     """
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
@@ -546,13 +673,14 @@ def render_frames(bbox_min: tuple, bbox_max: tuple, frames_dir: Path, width: int
     camera_data = bpy.data.cameras.new("flyover_camera")
     camera_data.lens_unit = "FOV"
     camera_data.angle = math.radians(flyover3d_path.CAMERA_FOV_DEG)
+    camera_data.clip_start = CAMERA_CLIP_START_M
     camera = bpy.data.objects.new("flyover_camera", camera_data)
     bpy.context.collection.objects.link(camera)
     scene.camera = camera
 
     for frame_index in frame_indices:
         pose = _corrected_pose_at(frame_index, bbox_min, bbox_max, footprint_band, terrain_profile,
-                                  dolly_correction)
+                                  correction)
         _apply_pose(camera, pose)
         scene.render.filepath = str(frames_dir / f"{frame_index:06d}.png")
         started = time.monotonic()
@@ -571,13 +699,13 @@ COVERAGE_CHECK_BACKGROUND_ALPHA = 0.5  # a transparent-film pixel below this alp
 
 def measure_background_coverage(bbox_min: tuple, bbox_max: tuple, footprint_band=None,
                                 terrain_profile=None, frame_step: int = 4,
-                                dolly_correction=None) -> tuple:
+                                correction=None) -> tuple:
     """(worst_fraction, worst_frame_index): a transparent-film render of every `frame_step`'th
     frame across the whole path, at COVERAGE_CHECK_WIDTH_PX by COVERAGE_CHECK_HEIGHT_PX and
     COVERAGE_CHECK_SAMPLES sample, reporting the largest fraction of background (a miss ray,
     alpha 0) pixels found in any one frame: direct, per-pixel evidence for "no black anywhere"
     (T20261104-171356, round 7), not an inference from the camera path's own geometry.
-    `dolly_correction` (see compute_dolly_correction), when given, is applied through
+    `correction` (see compute_pitch_and_dolly_correction), when given, is applied through
     _corrected_pose_at exactly as render_frames applies it, so this check measures the same
     frames a real render would actually produce.
     """
@@ -600,6 +728,7 @@ def measure_background_coverage(bbox_min: tuple, bbox_max: tuple, footprint_band
     camera_data = bpy.data.cameras.new("flyover_coverage_camera")
     camera_data.lens_unit = "FOV"
     camera_data.angle = math.radians(flyover3d_path.CAMERA_FOV_DEG)
+    camera_data.clip_start = CAMERA_CLIP_START_M
     camera = bpy.data.objects.new("flyover_coverage_camera", camera_data)
     bpy.context.collection.objects.link(camera)
     scene.camera = camera
@@ -609,7 +738,7 @@ def measure_background_coverage(bbox_min: tuple, bbox_max: tuple, footprint_band
         worst_fraction, worst_frame = 0.0, None
         for frame_index in range(0, flyover3d_path.TOTAL_FRAMES, frame_step):
             pose = _corrected_pose_at(frame_index, bbox_min, bbox_max, footprint_band,
-                                      terrain_profile, dolly_correction)
+                                      terrain_profile, correction)
             _apply_pose(camera, pose)
             scene.render.filepath = scratch_path
             bpy.ops.render.render(write_still=True)
@@ -680,7 +809,7 @@ def main() -> None:
 
     footprint_band = None
     terrain_profile = None
-    dolly_correction = None
+    correction = None
     if not args.no_footprint:
         grid = build_occupancy_grid(bbox_min, bbox_max, OCCUPANCY_GRID_COLS, OCCUPANCY_GRID_ROWS)
         try:
@@ -701,14 +830,14 @@ def main() -> None:
         raw_terrain_profile = sample_terrain_profile(traverse_start, traverse_end, bbox_max[2],
                                                      TERRAIN_PROFILE_SAMPLES)
         terrain_profile = _smoothed_terrain_profile(raw_terrain_profile)
-        dolly_correction = compute_dolly_correction(bvh_trees, bbox_min, bbox_max, footprint_band,
-                                                     terrain_profile)
-        missing = dolly_correction["frames_without_a_look_at_point"]
+        correction = compute_pitch_and_dolly_correction(bvh_trees, bbox_min, bbox_max,
+                                                        footprint_band, terrain_profile)
+        missing = correction["frames_without_a_look_at_point"]
         if missing:
-            print(f"WARNING: {len(missing)} frame(s) had no forward-ray hit at all, so dolly "
-                 f"correction could not run on them (first few frame indices: {missing[:10]})",
+            print(f"WARNING: {len(missing)} frame(s) had no forward-ray hit at all, so the "
+                 f"correction could not finish on them (first few frame indices: {missing[:10]})",
                  flush=True)
-        tightened = dolly_correction["frames_tightened_in_second_pass"]
+        tightened = correction["frames_tightened_in_second_pass"]
         if tightened:
             print(f"NOTE: {len(tightened)} frame(s) needed a second-pass tightening beyond what "
                  f"smoothing alone gave them (first few frame indices: {tightened[:10]})",
@@ -717,7 +846,7 @@ def main() -> None:
     if args.coverage_check:
         worst_fraction, worst_frame = measure_background_coverage(
             bbox_min, bbox_max, footprint_band=footprint_band, terrain_profile=terrain_profile,
-            frame_step=args.coverage_check_frame_step, dolly_correction=dolly_correction)
+            frame_step=args.coverage_check_frame_step, correction=correction)
         print("RESULT " + json.dumps({"bbox_min": list(bbox_min), "bbox_max": list(bbox_max),
                                       "footprint_band": list(footprint_band) if footprint_band else None,
                                       "worst_background_fraction": worst_fraction,
@@ -726,13 +855,22 @@ def main() -> None:
 
     if args.raycast_check:
         result = raycast_coverage_check(bvh_trees, bbox_min, bbox_max, footprint_band,
-                                        terrain_profile, dolly_correction)
+                                        terrain_profile, correction)
+        pin_frame = PINNED_REGRESSION_FRAME
+        pin_pose = _corrected_pose_at(pin_frame, bbox_min, bbox_max, footprint_band,
+                                      terrain_profile, correction)
+        pin_full, pin_hit_fraction = frame_coverage(bvh_trees, pin_pose)
+        pin_clearance = local_clearance_m(bvh_trees, pin_pose)
         print("RESULT " + json.dumps({"bbox_min": list(bbox_min), "bbox_max": list(bbox_max),
                                       "footprint_band": list(footprint_band) if footprint_band else None,
                                       "frames_checked": result["frames_checked"],
                                       "miss_count": len(result["misses"]),
                                       "misses": result["misses"][:20],
-                                      "worst_hit_fraction": result["worst_hit_fraction"]}),
+                                      "worst_hit_fraction": result["worst_hit_fraction"],
+                                      "worst_clearance_m": result["worst_clearance_m"],
+                                      "pinned_frame": pin_frame, "pinned_frame_full": pin_full,
+                                      "pinned_frame_hit_fraction": pin_hit_fraction,
+                                      "pinned_frame_clearance_m": pin_clearance}),
              flush=True)
         return
 
@@ -742,7 +880,7 @@ def main() -> None:
         frame_indices = list(range(args.frame_start, args.frame_end, args.frame_step))
     render_frames(bbox_min, bbox_max, frames_dir, args.width, args.height, args.samples,
                  frame_indices, footprint_band=footprint_band, terrain_profile=terrain_profile,
-                 dolly_correction=dolly_correction)
+                 correction=correction)
     # One final, machine-readable line the caller parses instead of screen-scraping Blender's own
     # log output (which freely mixes in its own banners and warnings on the same stream).
     print("RESULT " + json.dumps({"bbox_min": list(bbox_min), "bbox_max": list(bbox_max),

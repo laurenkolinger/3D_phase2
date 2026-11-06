@@ -214,6 +214,27 @@ def _climb_descent_height_cap_m(pitch_deg: float, inset_margin_m: float) -> floa
     return inset_margin_m * math.tan(math.radians(shallow_ray_deg))
 
 
+def _view_reach_ahead_m(height_m: float, pitch_deg: float) -> float:
+    """How far ahead of the point directly below the camera its own shallowest visible ray (the
+    top of frame) reaches, at `height_m` above that point and `pitch_deg` below horizon: the
+    inverse of _climb_descent_height_cap_m's own reach-from-height relationship (that function
+    solves "what height keeps the reach inside a given margin"; this solves "how far does a given
+    height actually reach"), used by _traverse_ends to size the traverse's own inset from the
+    real, measured geometry instead of a flat fraction of long_extent that takes no account of
+    how far an oblique view actually looks ahead (Lauren, T20261104-171356, round 7: a dolly
+    correction pulled the camera 0.55 m below the model's own top, into the relief, because the
+    traverse's own fixed-fraction inset left its 38-degree view reaching past the model's real
+    edge at the far end of a real survey, forcing far more correction there than anywhere else on
+    the same path). Returns a very large (effectively unbounded) reach once the shallow ray's own
+    angle above horizontal is near zero or negative, the same convention
+    _climb_descent_height_cap_m uses for the same edge case.
+    """
+    shallow_ray_deg = pitch_deg - math.degrees(math.atan(_HALF_V_FOV_TAN))
+    if shallow_ray_deg <= 1.0:
+        return math.inf
+    return height_m / math.tan(math.radians(shallow_ray_deg))
+
+
 def _capped_climb_descent_height(raw_height: float, pitch_deg: float, s: float, geo: "_Geometry"
                                  ) -> float:
     """`raw_height`, capped by _climb_descent_height_cap_m while `pitch_deg` is below
@@ -546,10 +567,21 @@ class _Geometry:
 
 def _traverse_ends(geo: _Geometry) -> tuple:
     """(start, end): the traverse beat's own two (x, y) endpoints, inset from near_world and
-    far_world by TRAVERSE_INSET_FRACTION so the oblique reef-eye-level view never looks past the
-    transect's own end into open water."""
-    start = geo.along_world(geo.near_world, geo.far_world, TRAVERSE_INSET_FRACTION)
-    end = geo.along_world(geo.near_world, geo.far_world, 1.0 - TRAVERSE_INSET_FRACTION)
+    far_world by whichever is larger of TRAVERSE_INSET_FRACTION and the reef-eye view's own real
+    reach ahead (_view_reach_ahead_m, at REEF_EYE_HEIGHT_FRACTION's own height and
+    REEF_EYE_PITCH_DEG), so the oblique reef-eye-level view never looks past the transect's own
+    end into open water: a flat fraction alone can leave the view reaching past the real edge on
+    a survey whose proportions it was never tuned against (Lauren, T20261104-171356, round 7: a
+    dolly correction pulled the camera 0.55 m below the model's own top, into the relief, because
+    the traverse's far end's own 38-degree view reached past the model's real edge at x 4.9 of
+    5.7 m on a real survey, forcing far more correction there than the flat fraction anticipated).
+    Clamped to at most half of long_extent, so a pathologically large reach can never invert
+    start and end."""
+    reach_m = _view_reach_ahead_m(geo.height_above_short(REEF_EYE_HEIGHT_FRACTION), REEF_EYE_PITCH_DEG)
+    reach_fraction = reach_m / geo.long_extent if math.isfinite(reach_m) else 0.5
+    inset_fraction = min(0.5, max(TRAVERSE_INSET_FRACTION, reach_fraction))
+    start = geo.along_world(geo.near_world, geo.far_world, inset_fraction)
+    end = geo.along_world(geo.near_world, geo.far_world, 1.0 - inset_fraction)
     return start, end
 
 

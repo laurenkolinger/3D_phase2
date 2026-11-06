@@ -321,6 +321,84 @@ class TestTraverseNeverOvershootsTheReef:
                 f"(near margin {near_dist:.3f}m, far margin {far_dist:.3f}m)")
 
 
+class TestViewReachAheadM:
+    """_view_reach_ahead_m: the inverse of _climb_descent_height_cap_m's own reach-from-height
+    relationship, which _traverse_ends uses to size the traverse's own inset from the real
+    geometry (T20261104-171356 round 7, frame 522)."""
+
+    def test_a_worked_example(self):
+        # Hand-verified: CAMERA_FOV_DEG=62, ASPECT_HEIGHT_OVER_WIDTH=9/16 give a vertical half FOV
+        # of about 18.677 degrees; at pitch 38, the shallow ray sits about 19.323 degrees above
+        # horizontal, so a 1 m height reaches about 1 / tan(19.323 deg) =~ 2.851 m ahead.
+        assert fp._view_reach_ahead_m(1.0, 38.0) == pytest.approx(2.8515, abs=1e-3)
+
+    def test_reach_scales_linearly_with_height(self):
+        assert fp._view_reach_ahead_m(2.0, 38.0) == pytest.approx(2.0 * fp._view_reach_ahead_m(1.0, 38.0))
+
+    def test_a_near_zero_shallow_angle_is_effectively_unbounded(self):
+        """At pitch 18 (below the vertical half FOV of about 18.68 degrees), the shallow ray
+        points at or above the horizon: "how far it reaches" stops being a useful bound, the same
+        edge case _climb_descent_height_cap_m already guards against."""
+        assert fp._view_reach_ahead_m(1.0, 18.0) == math.inf
+
+    def test_a_steeper_pitch_reaches_less_far(self):
+        """Confirms the direction find_pitch_and_dolly_correction relies on: tilting toward
+        straight down shortens the shallow ray's own reach."""
+        assert fp._view_reach_ahead_m(1.0, 60.0) < fp._view_reach_ahead_m(1.0, 38.0)
+
+
+class TestTraverseInsetUsesWhicheverMarginIsLarger:
+    """_traverse_ends (T20261104-171356 round 7, frame 522): the traverse's own inset is now the
+    larger of TRAVERSE_INSET_FRACTION and the reef-eye view's own real reach ahead, not the flat
+    fraction alone."""
+
+    def test_the_flat_fraction_still_governs_when_the_reach_is_smaller(self):
+        """On MRS_T1_2023ann's own real, trimmed geometry, the reef-eye view's own reach (about a
+        quarter of the trimmed long axis) is already smaller than TRAVERSE_INSET_FRACTION (0.30),
+        so the inset is unchanged from the flat fraction alone: a regression guard that this fix
+        does not silently shrink the margin an already-working real survey relies on."""
+        bbox_min = (0.0657690018415451, 0.11382099986076355, -0.6132225394248962)
+        bbox_max = (5.7770161628723145, 2.9918301105499268, 0.4323761463165283)
+        geo = fp._Geometry(bbox_min, bbox_max, footprint_band=(0.175, 0.875))
+        reach_m = fp._view_reach_ahead_m(geo.height_above_short(fp.REEF_EYE_HEIGHT_FRACTION),
+                                         fp.REEF_EYE_PITCH_DEG)
+        assert reach_m / geo.long_extent < fp.TRAVERSE_INSET_FRACTION  # confirms the premise
+        flat_start = geo.along_world(geo.near_world, geo.far_world, fp.TRAVERSE_INSET_FRACTION)
+        flat_end = geo.along_world(geo.near_world, geo.far_world, 1.0 - fp.TRAVERSE_INSET_FRACTION)
+        start, end = fp._traverse_ends(geo)
+        assert start == pytest.approx(flat_start) and end == pytest.approx(flat_end)
+
+    def test_the_real_reach_governs_when_it_exceeds_the_flat_fraction(self):
+        """A short, squat survey (long axis only twice the short axis) whose reef-eye view reach
+        genuinely exceeds TRAVERSE_INSET_FRACTION: the inset must grow to match, or the traverse's
+        far end still looks past the model's own real edge exactly as it did on MRS_T1_2023ann."""
+        bbox_min, bbox_max = (0.0, 0.0, -0.5), (3.0, 1.5, 0.5)
+        geo = fp._Geometry(bbox_min, bbox_max)
+        reach_m = fp._view_reach_ahead_m(geo.height_above_short(fp.REEF_EYE_HEIGHT_FRACTION),
+                                         fp.REEF_EYE_PITCH_DEG)
+        reach_fraction = reach_m / geo.long_extent
+        assert reach_fraction > fp.TRAVERSE_INSET_FRACTION  # confirms the premise
+        expected_start = geo.along_world(geo.near_world, geo.far_world, reach_fraction)
+        expected_end = geo.along_world(geo.near_world, geo.far_world, 1.0 - reach_fraction)
+        start, end = fp._traverse_ends(geo)
+        assert start == pytest.approx(expected_start) and end == pytest.approx(expected_end)
+
+    def test_an_extreme_reach_never_inverts_start_and_end(self):
+        """A tiny transect (one metre), where MIN_HEIGHT_ABOVE_TOP_M's own absolute floor makes
+        the reef-eye height, and so the reach, comparable to the whole transect's own length (here
+        a reach_fraction of about 0.998): the inset clamps to at most half of long_extent, so
+        start and end meet at the midpoint rather than crossing."""
+        bbox_min, bbox_max = (0.0, 0.0, -0.01), (1.0, 0.5, 0.01)
+        geo = fp._Geometry(bbox_min, bbox_max)
+        reach_m = fp._view_reach_ahead_m(geo.height_above_short(fp.REEF_EYE_HEIGHT_FRACTION),
+                                         fp.REEF_EYE_PITCH_DEG)
+        assert reach_m / geo.long_extent > 0.5  # confirms the premise: the clamp actually engages
+        start, end = fp._traverse_ends(geo)
+        midpoint = geo.along_world(geo.near_world, geo.far_world, 0.5)
+        assert start == pytest.approx(midpoint, abs=1e-6)
+        assert end == pytest.approx(midpoint, abs=1e-6)
+
+
 class TestInputValidation:
     """Adversarial inputs: a negative time, and a bounding box that is not really a box."""
 

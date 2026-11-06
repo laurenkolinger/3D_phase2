@@ -345,14 +345,19 @@ def _font(size_px: int):
 def _draw_label(canvas, text: str, scale: Optional[tuple], font) -> None:
     """Draw the label bar onto `canvas` in place: `text` left, `scale` (cm, output px) right.
 
+    Reads `canvas`'s own size (never the module's OUTPUT_WIDTH_PX/OUTPUT_HEIGHT_PX constants
+    directly), so this function always matches whatever resolution Blender actually rendered,
+    including a quick preview's own lower resolution.
+
     `scale` is None outside the top-down beat (flyover3d_path.ground_sampling_distance_m), or
     when the ground sampling distance it returns maps to no SCALE_BAR_NICE_CM candidate at all;
     the bar then carries the text alone, never a drawn bar with no meaning.
     """
     _image, image_draw, _font_mod = _pil()
+    width, height = canvas.size
     draw = image_draw.Draw(canvas)
-    bar_top = OUTPUT_HEIGHT_PX - LABEL_BAR_HEIGHT_PX
-    draw.rectangle([0, bar_top, OUTPUT_WIDTH_PX, OUTPUT_HEIGHT_PX], fill=LABEL_BAR_RGB)
+    bar_top = height - LABEL_BAR_HEIGHT_PX
+    draw.rectangle([0, bar_top, width, height], fill=LABEL_BAR_RGB)
     _left, top_t, _right, bottom_t = draw.textbbox((0, 0), text, font=font)
     text_y = bar_top + (LABEL_BAR_HEIGHT_PX - (bottom_t - top_t)) // 2 - top_t
     draw.text((LABEL_MARGIN_PX, text_y), text, font=font, fill=LABEL_TEXT_RGB)
@@ -360,7 +365,7 @@ def _draw_label(canvas, text: str, scale: Optional[tuple], font) -> None:
         return
     cm, px = scale
     caption = f"{cm} cm"
-    bar_right = OUTPUT_WIDTH_PX - LABEL_MARGIN_PX
+    bar_right = width - LABEL_MARGIN_PX
     bar_y = bar_top + LABEL_BAR_HEIGHT_PX * 2 // 3
     bar_left = bar_right - px
     draw.line([(bar_left, bar_y), (bar_right, bar_y)], fill=LABEL_TEXT_RGB, width=SCALE_BAR_THICKNESS_PX)
@@ -371,12 +376,12 @@ def _draw_label(canvas, text: str, scale: Optional[tuple], font) -> None:
     draw.text((bar_left + (px - caption_w) / 2.0, bar_top + 2), caption, font=font, fill=LABEL_TEXT_RGB)
 
 
-def _ffmpeg_command(ffmpeg: str, out_path) -> list:
-    """The ffmpeg argv that reads OUTPUT_WIDTH_PX by OUTPUT_HEIGHT_PX raw RGB24 frames from stdin at
+def _ffmpeg_command(ffmpeg: str, out_path, width: int, height: int) -> list:
+    """The ffmpeg argv that reads `width` by `height` raw RGB24 frames from stdin at
     flyover3d_path.FPS and writes `out_path` as H.264 in an MP4 ready to stream before it finishes
     downloading (faststart)."""
     return [ffmpeg, "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{OUTPUT_WIDTH_PX}x{OUTPUT_HEIGHT_PX}", "-r", str(flyover3d_path.FPS), "-i", "-", "-an",
+           "-s", f"{width}x{height}", "-r", str(flyover3d_path.FPS), "-i", "-", "-an",
            "-c:v", "libx264", "-preset", FFMPEG_PRESET, "-crf", str(FFMPEG_CRF),
            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-loglevel", "error", str(out_path)]
 
@@ -405,8 +410,9 @@ def _write_frames(stdin, frames) -> None:
             pass
 
 
-def _run_ffmpeg_over_frames(ffmpeg: str, out_path, frames, timeout_s: float) -> None:
-    """Pipe every raw RGB24 frame `frames` yields into ffmpeg, writing `out_path`.
+def _run_ffmpeg_over_frames(ffmpeg: str, out_path, frames, timeout_s: float, width: int, height: int) -> None:
+    """Pipe every raw RGB24 frame `frames` yields (each exactly `width` by `height` pixels, raw
+    RGB24) into ffmpeg, writing `out_path`.
 
     ffmpeg's stderr goes to a temporary file, never a pipe, so a message
     there can never block the frame writes the way an unread stderr pipe
@@ -428,7 +434,8 @@ def _run_ffmpeg_over_frames(ffmpeg: str, out_path, frames, timeout_s: float) -> 
         raise FlyoverError(f"a temporary file for ffmpeg's log could not be opened: {exc}") from exc
     with log_file:
         try:
-            proc = subprocess.Popen(_ffmpeg_command(ffmpeg, out_path), stdin=subprocess.PIPE, stderr=log_file)
+            proc = subprocess.Popen(_ffmpeg_command(ffmpeg, out_path, width, height), stdin=subprocess.PIPE,
+                                    stderr=log_file)
         except OSError as exc:
             raise FlyoverError(f"ffmpeg ({ffmpeg}) could not be started: {exc}") from exc
         writer = threading.Thread(target=_write_frames, args=(proc.stdin, frames), daemon=True)
@@ -509,7 +516,8 @@ def _pick_render_source(model_path: Optional[str], dem_path: Optional[str], orth
 # -- the Blender render phase ---------------------------------------------------------------------
 
 def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int, height: int,
-                        timeout_s: float) -> tuple:
+                        timeout_s: float, decimate_target_faces: Optional[int] = None,
+                        samples: Optional[int] = None) -> tuple:
     """Run blender_flyover_render.py over `obj_path`, writing PNG frames into `frames_dir`.
 
     Launched with start_new_session=True, its own process group, so a
@@ -531,6 +539,10 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
     command = [blender, "--background", "--factory-startup", "-noaudio", "--python",
               BLENDER_RENDER_SCRIPT, "--", "--obj", obj_path, "--frames-dir", frames_dir,
               "--width", str(width), "--height", str(height)]
+    if decimate_target_faces is not None:
+        command += ["--decimate-target-faces", str(decimate_target_faces)]
+    if samples is not None:
+        command += ["--samples", str(samples)]
     env = dict(os.environ, **BLENDER_SUBPROCESS_ENV_OVERRIDES)
     try:
         proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -599,7 +611,10 @@ def _labelled_frames(frames_dir: str, bbox_min: tuple, bbox_max: tuple, label_te
 
 
 def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path: Optional[str], out_path,
-                 label_text: str, blender: str, ffmpeg: str, timeout_s: float) -> dict:
+                 label_text: str, blender: str, ffmpeg: str, timeout_s: float,
+                 work_root: Optional[str] = None, width: Optional[int] = None,
+                 height: Optional[int] = None, decimate_target_faces: Optional[int] = None,
+                 samples: Optional[int] = None) -> dict:
     """Render `label_text`'s looping 3D flyover of `model_path` (or its DEM/ortho fallback) to `out_path`.
 
     Two phases share `timeout_s` from one deadline clock: Blender's
@@ -611,6 +626,28 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
     frames directory (and, when the fallback ran, its synthetic OBJ and
     texture) are removed when this function returns, success or failure.
 
+    Parameters:
+        work_root: an existing directory this call's own throwaway working
+            folder is created under (`tempfile.mkdtemp(dir=work_root)`);
+            None (the default) uses the system temporary directory. A
+            caller working under a specific scratch convention (for
+            example an interactive trial run) passes its own path here
+            rather than leaving potentially several gigabytes of frames
+            under the system default.
+        width, height: the rendered and delivered video's own pixel size;
+            None (the default for each) reads this module's own current
+            OUTPUT_WIDTH_PX / OUTPUT_HEIGHT_PX at call time (never bound
+            once when this function is defined, so monkeypatching those
+            constants, as the test suite's own fast_render fixture does,
+            still works). A caller asking for a smaller, quicker preview
+            passes smaller values here; every downstream step (the label
+            bar, the scale bar's own geometry, the ffmpeg command) reads
+            the actual rendered size, never a hardcoded constant, so this
+            is the only place resolution is chosen.
+        decimate_target_faces, samples: forwarded to
+            blender_flyover_render.py when given, overriding its own
+            defaults (a faster, lower-quality preview render).
+
     Returns:
         {"frames", "fps", "width_px", "height_px", "seconds", "source"}.
 
@@ -618,9 +655,11 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
         FlyoverError: see _pick_render_source, _run_blender_render,
             _font and _run_ffmpeg_over_frames.
     """
+    width = OUTPUT_WIDTH_PX if width is None else width
+    height = OUTPUT_HEIGHT_PX if height is None else height
     started = time.monotonic()
     deadline = started + timeout_s
-    work_dir = tempfile.mkdtemp(prefix="flyover3d_")
+    work_dir = tempfile.mkdtemp(prefix="flyover3d_", dir=work_root)
     frames_dir = os.path.join(work_dir, "frames")
     os.makedirs(frames_dir, exist_ok=True)
     try:
@@ -628,8 +667,8 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
         font = _font(LABEL_FONT_PX)
 
         blender_timeout = max(MIN_PHASE_TIMEOUT_S, deadline - time.monotonic())
-        bbox_min, bbox_max = _run_blender_render(blender, source_obj, frames_dir, OUTPUT_WIDTH_PX,
-                                                 OUTPUT_HEIGHT_PX, blender_timeout)
+        bbox_min, bbox_max = _run_blender_render(blender, source_obj, frames_dir, width, height,
+                                                 blender_timeout, decimate_target_faces, samples)
 
         out_path = Path(out_path)
         try:
@@ -645,15 +684,15 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
 
         frames = _labelled_frames(frames_dir, bbox_min, bbox_max, label_text, font)
         ffmpeg_timeout = max(MIN_PHASE_TIMEOUT_S, deadline - time.monotonic())
-        _run_ffmpeg_over_frames(ffmpeg, partial, frames, ffmpeg_timeout)
+        _run_ffmpeg_over_frames(ffmpeg, partial, frames, ffmpeg_timeout, width, height)
         try:
             os.replace(partial, out_path)
         except OSError as exc:
             raise FlyoverError(f"the finished render {partial} could not be moved to {out_path}: {exc}") from exc
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
-    result = {"frames": flyover3d_path.TOTAL_FRAMES, "fps": flyover3d_path.FPS, "width_px": OUTPUT_WIDTH_PX,
-             "height_px": OUTPUT_HEIGHT_PX, "seconds": round(time.monotonic() - started, 1),
+    result = {"frames": flyover3d_path.TOTAL_FRAMES, "fps": flyover3d_path.FPS, "width_px": width,
+             "height_px": height, "seconds": round(time.monotonic() - started, 1),
              "source": "fallback_dem_ortho" if note else "model"}
     if note:
         result["note"] = note
@@ -661,9 +700,13 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
 
 
 def build_flyover(model: Optional[str], dem: Optional[str], ortho: Optional[str], out: str, readable_id: str,
-                  site_table: str, manifest: Optional[str], blender: str, ffmpeg: str, timeout_s: float) -> dict:
+                  site_table: str, manifest: Optional[str], blender: str, ffmpeg: str, timeout_s: float,
+                  work_root: Optional[str] = None, width: Optional[int] = None,
+                  height: Optional[int] = None, decimate_target_faces: Optional[int] = None,
+                  samples: Optional[int] = None) -> dict:
     """Render one survey's flyover; never raises, so its caller is always a subprocess this script
-    controls to the end.
+    controls to the end. `work_root`, `width`, `height`, `decimate_target_faces` and `samples` are
+    passed straight through to render_video (see its own docstring).
 
     Returns:
         {"path", "frames", "fps", "width_px", "height_px", "seconds",
@@ -675,7 +718,8 @@ def build_flyover(model: Optional[str], dem: Optional[str], ortho: Optional[str]
         site_names = read_site_names(Path(site_table)) if site_table else {}
         manifest_path = Path(manifest) if manifest else None
         text = label_line(readable_id, site_names, manifest_path)
-        stats = render_video(model, dem, ortho, out, text, blender, ffmpeg, timeout_s)
+        stats = render_video(model, dem, ortho, out, text, blender, ffmpeg, timeout_s, work_root, width,
+                             height, decimate_target_faces, samples)
         return {"path": str(out), **stats}
     except FlyoverError as exc:
         return {"error": str(exc)}
@@ -703,6 +747,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ffmpeg", default=FFMPEG_DEFAULT, help="The ffmpeg binary to encode with.")
     parser.add_argument("--timeout-s", type=float, default=FFMPEG_TIMEOUT_S, help="The longest Blender and "
                                                                               "ffmpeg together may run before this script gives up.")
+    parser.add_argument("--work-root", default=None, help="An existing directory this run's own throwaway "
+                                                        "working folder is created under; the system "
+                                                        "temporary directory when not given.")
+    parser.add_argument("--width", type=int, default=None, help="The rendered and delivered video's own "
+                                                              f"pixel width (default {OUTPUT_WIDTH_PX}; a quick preview asks for less).")
+    parser.add_argument("--height", type=int, default=None, help="The rendered and delivered video's own "
+                                                               f"pixel height (default {OUTPUT_HEIGHT_PX}).")
+    parser.add_argument("--decimate-target-faces", type=int, default=None, help="Overrides "
+                                                                              "blender_flyover_render.py's own decimation target (a quick preview asks for fewer).")
+    parser.add_argument("--samples", type=int, default=None, help="Overrides blender_flyover_render.py's "
+                                                                 "own Cycles sample count (a quick preview asks for fewer).")
     return parser
 
 
@@ -710,7 +765,8 @@ def main(argv=None) -> int:
     """Parse argv, render the flyover, always write --result-json, and return 0 or 1."""
     args = build_parser().parse_args(argv)
     result = build_flyover(args.model, args.dem, args.ortho, args.out, args.readable_id, args.site_table,
-                           args.manifest, args.blender, args.ffmpeg, args.timeout_s)
+                           args.manifest, args.blender, args.ffmpeg, args.timeout_s, args.work_root,
+                           args.width, args.height, args.decimate_target_faces, args.samples)
     result_path = Path(args.result_json)
     try:
         result_path.parent.mkdir(parents=True, exist_ok=True)

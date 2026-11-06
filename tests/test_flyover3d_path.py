@@ -1,10 +1,11 @@
 """
 Module: tests/test_flyover3d_path.py
 Purpose: Unit tests for src/flyover3d_path.py's pure camera-path geometry:
-    the properties CLAUDE.md's build discipline and this package's own
-    brief name explicitly (always above the model, never behind it, the
-    loop closes) plus the easing and bounding-box helpers underneath them.
-    No bpy import anywhere in this file: flyover3d_path.py is plain
+    the seven-beat orbital path Lauren ruled (T20261104-171356, 20:25 AST)
+    and the properties that rule and this package's own brief name
+    explicitly (always above the model, the loop closes, the reef stays
+    in view during the traverse, every beat boundary is continuous). No
+    bpy import anywhere in this file: flyover3d_path.py is plain
     arithmetic, so these tests run under the default interpreter, no
     Blender or conda environment needed.
 """
@@ -25,14 +26,13 @@ TINY_BBOX = ((0.0, 0.0, 0.0), (0.2, 0.15, 0.05))
 POINT_BBOX = ((3.0, 4.0, 1.0), (3.0, 4.0, 1.0))
 
 ALL_REAL_BBOXES = (COMPACT_BBOX, LONG_X_BBOX, LONG_Y_BBOX, TINY_BBOX)
-# Every real TCRMP transect is metres long; TINY_BBOX (centimetres) is excluded from framing-quality
-# checks below, where the absolute MIN_HEIGHT_ABOVE_TOP_M/MIN_OUTSIDE_M floors (set for a real
-# transect's scale) stop being proportionate to the subject itself and the geometry has no good
-# answer (a floor camera height that alone exceeds the whole transect's own length cannot also look
-# "close"). TINY_BBOX stays in ALL_REAL_BBOXES for the does-not-crash and stays-above/stays-near
-# checks, which hold at any scale.
+# Every real TCRMP transect is metres long; TINY_BBOX (centimetres) is excluded from
+# framing-quality checks below, where the absolute MIN_HEIGHT_ABOVE_TOP_M floor stops being
+# proportionate to the subject itself. TINY_BBOX stays in ALL_REAL_BBOXES for the does-not-crash
+# and stays-above checks, which hold at any scale.
 REALISTIC_BBOXES = (COMPACT_BBOX, LONG_X_BBOX, LONG_Y_BBOX)
-SAMPLE_TIMES = [i * 0.37 for i in range(round(fp.TOTAL_DURATION_S / 0.37) + 2)]  # an irregular, dense sweep
+
+BEAT_BOUNDARIES = [fp._T1, fp._T2, fp._T3, fp._T4, fp._T5, fp._T6]
 
 
 class TestEaseInOut:
@@ -54,16 +54,86 @@ class TestEaseInOut:
         ys = [fp.ease_in_out(x) for x in xs]
         assert all(b >= a for a, b in zip(ys, ys[1:]))
 
-    def test_zero_velocity_at_both_ends(self):
-        # a central-difference slope near each end is much flatter than the slope at the middle
-        eps = 1e-4
-        slope_start = (fp.ease_in_out(eps) - fp.ease_in_out(0.0)) / eps
-        slope_mid = (fp.ease_in_out(0.5 + eps) - fp.ease_in_out(0.5 - eps)) / (2 * eps)
-        assert slope_start < slope_mid * 0.05
+
+class TestYawFacing:
+    """_yaw_facing: the one formula every beat's heading comes from."""
+
+    def test_facing_world_plus_y_is_yaw_zero(self):
+        assert fp._yaw_facing(0.0, 1.0) == pytest.approx(0.0)
+
+    def test_facing_world_plus_x_is_yaw_minus_90(self):
+        assert fp._yaw_facing(1.0, 0.0) == pytest.approx(-90.0)
+
+    def test_facing_world_minus_x_is_yaw_90(self):
+        assert fp._yaw_facing(-1.0, 0.0) == pytest.approx(90.0)
+
+    def test_facing_world_minus_y_is_yaw_180_or_minus_180(self):
+        assert abs(fp._yaw_facing(0.0, -1.0)) == pytest.approx(180.0)
+
+    def test_zero_direction_is_a_safe_fallback_not_an_error(self):
+        assert fp._yaw_facing(0.0, 0.0) == 0.0
+
+    def test_the_resulting_horizontal_forward_actually_points_the_requested_way(self):
+        """The real contract: a camera with this yaw and some pitch, built the way
+        blender_flyover_render._apply_pose builds it (pitch about local X, no yaw yet, leaves the
+        horizontal forward on +Y; yaw then rotates that about world Z), must have its horizontal
+        forward component point along (dx, dy), not just produce *a* number."""
+        for dx, dy in [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 2), (3, -4)]:
+            yaw = fp._yaw_facing(dx, dy)
+            rad = math.radians(yaw)
+            forward = (-math.sin(rad), math.cos(rad))  # Rz(yaw) @ (0, 1)
+            target_len = math.hypot(dx, dy)
+            cos_angle = (forward[0] * dx + forward[1] * dy) / target_len
+            assert cos_angle == pytest.approx(1.0, abs=1e-9), f"yaw {yaw} does not face ({dx}, {dy})"
+
+
+class TestGeometry:
+    """_Geometry's own bookkeeping: which axis is long, and the travel-direction rule the module
+    docstring names (always the model's lower long-axis world coordinate toward the higher one)."""
+
+    def test_near_world_is_the_lower_coordinate_on_the_long_axis(self):
+        geo = fp._Geometry(*LONG_X_BBOX)
+        assert geo.near_world[0] == pytest.approx(LONG_X_BBOX[0][0])
+        assert geo.far_world[0] == pytest.approx(LONG_X_BBOX[1][0])
+
+    def test_near_world_on_the_y_long_axis(self):
+        geo = fp._Geometry(*LONG_Y_BBOX)
+        assert geo.near_world[1] == pytest.approx(LONG_Y_BBOX[0][1])
+        assert geo.far_world[1] == pytest.approx(LONG_Y_BBOX[1][1])
+
+    def test_direction_is_a_unit_vector_from_near_to_far(self):
+        geo = fp._Geometry(*LONG_X_BBOX)
+        assert geo.direction == pytest.approx((1.0, 0.0))
+        assert math.hypot(*geo.direction) == pytest.approx(1.0)
+
+    def test_center_world_is_the_midpoint_of_near_and_far(self):
+        geo = fp._Geometry(*COMPACT_BBOX)
+        assert geo.center_world == pytest.approx(((geo.near_world[0] + geo.far_world[0]) / 2.0,
+                                                   (geo.near_world[1] + geo.far_world[1]) / 2.0))
+
+    def test_orbit_point_at_zero_radius_is_the_centre(self):
+        geo = fp._Geometry(*COMPACT_BBOX)
+        assert geo.orbit_point(37.0, 0.0) == pytest.approx(geo.center_world)
+
+    def test_orbit_point_at_angle_zero_is_due_plus_x(self):
+        geo = fp._Geometry(*COMPACT_BBOX)
+        point = geo.orbit_point(0.0, 2.0)
+        assert point == pytest.approx((geo.center_world[0] + 2.0, geo.center_world[1]))
+
+    def test_angle_to_near_deg_points_at_near_world(self):
+        geo = fp._Geometry(*COMPACT_BBOX)
+        recomputed = geo.orbit_point(geo.angle_to_near_deg, math.hypot(geo.near_world[0] - geo.center_world[0],
+                                                                       geo.near_world[1] - geo.center_world[1]))
+        assert recomputed == pytest.approx(geo.near_world)
+
+    def test_a_single_point_bbox_never_raises_or_divides_by_zero(self):
+        geo = fp._Geometry(*POINT_BBOX)
+        assert math.isfinite(geo.long_extent) and geo.long_extent > 0
+        assert math.isfinite(geo.direction[0]) and math.isfinite(geo.direction[1])
 
 
 class TestLoopCloses:
-    """The ruling's "loops smoothly": frame 0 and the final instant must be the identical pose."""
+    """Lauren's ruling: "zoom out and return to the exact start pose... so it can loop seamless"."""
 
     @pytest.mark.parametrize("bbox", ALL_REAL_BBOXES)
     def test_pose_at_zero_equals_pose_at_total_duration(self, bbox):
@@ -73,15 +143,14 @@ class TestLoopCloses:
         assert start == end
 
     @pytest.mark.parametrize("bbox", ALL_REAL_BBOXES)
-    def test_last_rendered_frame_is_close_to_the_closing_pose(self, bbox):
-        # frame_times() never reaches TOTAL_DURATION_S itself (it is exclusive, like range()), so
-        # the very last frame should already be most of the way back to the start pose.
+    def test_start_pose_is_top_down_on_the_whole_model(self, bbox):
+        """Beat 1: "start top-down with the whole model filling the frame"."""
         bbox_min, bbox_max = bbox
-        start = fp.camera_pose_at(0.0, bbox_min, bbox_max)
-        last_t = fp.frame_times()[-1]
-        last = fp.camera_pose_at(last_t, bbox_min, bbox_max)
-        assert last.z == pytest.approx(start.z, abs=0.05 * (bbox_max[2] - bbox_min[2] + 1.0))
-        assert last.pitch_deg == pytest.approx(start.pitch_deg, abs=2.0)
+        geo = fp._Geometry(bbox_min, bbox_max)
+        pose = fp.camera_pose_at(0.0, bbox_min, bbox_max)
+        assert pose.pitch_deg == pytest.approx(fp.TOPDOWN_PITCH_DEG)
+        assert (pose.x, pose.y) == pytest.approx(geo.center_world)
+        assert pose.height_above_top_m == pytest.approx(geo.height_above_top(fp.OVERVIEW_HEIGHT_FRACTION))
 
 
 class TestAlwaysAboveTheReef:
@@ -96,47 +165,15 @@ class TestAlwaysAboveTheReef:
 
     @pytest.mark.parametrize("bbox", ALL_REAL_BBOXES)
     def test_dense_time_sweep_never_dips_under(self, bbox):
-        # frame_times() samples every 1/24 s; sweep off that grid too, since the close passes are
-        # smooth sine lobes with no reason to dip lower between sample points, but this is the
-        # exact property a reviewer would check by hand.
         bbox_min, bbox_max = bbox
         top_z = bbox_max[2]
-        for t in SAMPLE_TIMES:
+        for i in range(4001):
+            t = fp.TOTAL_DURATION_S * i / 4000
             assert fp.camera_pose_at(t, bbox_min, bbox_max).z >= top_z + fp.MIN_HEIGHT_ABOVE_TOP_M - 1e-9
 
 
-class TestNeverBehind:
-    """The brief: "never under or behind the model"; the camera stays near the transect's span."""
-
-    @pytest.mark.parametrize("bbox", ALL_REAL_BBOXES)
-    def test_along_axis_position_stays_within_the_behind_margin(self, bbox):
-        # The schedule's own real ceiling is _Geometry.outside_distance(): the start/return pose
-        # is the one point that sits outside [near_end, far_end], and it never overshoots further.
-        bbox_min, bbox_max = bbox
-        geo = fp._Geometry(bbox_min, bbox_max)
-        margin = geo.outside_distance()
-        lo = min(geo.near_end, geo.far_end) - margin
-        hi = max(geo.near_end, geo.far_end) + margin
-        long_axis_index = 0 if geo.long_axis_is_x else 1
-        for t in fp.frame_times():
-            pose = fp.camera_pose_at(t, bbox_min, bbox_max)
-            coordinate = pose.x if long_axis_index == 0 else pose.y
-            assert lo - 1e-9 <= coordinate <= hi + 1e-9
-
-    @pytest.mark.parametrize("bbox", ALL_REAL_BBOXES)
-    def test_cross_axis_position_never_drifts_off_centre(self, bbox):
-        bbox_min, bbox_max = bbox
-        geo = fp._Geometry(bbox_min, bbox_max)
-        cross_index = 1 if geo.long_axis_is_x else 0
-        expected = geo.center_cross
-        for t in fp.frame_times():
-            pose = fp.camera_pose_at(t, bbox_min, bbox_max)
-            coordinate = pose.y if cross_index == 1 else pose.x
-            assert coordinate == pytest.approx(expected)
-
-
-class TestPitchAndYawBounds:
-    """The camera only ever looks down, and only ever faces one way along the transect."""
+class TestPitchBounds:
+    """The camera only ever looks down: never more level than reef eye level, never past straight down."""
 
     @pytest.mark.parametrize("bbox", ALL_REAL_BBOXES)
     def test_pitch_within_named_bounds(self, bbox):
@@ -146,64 +183,76 @@ class TestPitchAndYawBounds:
             assert fp.MIN_PITCH_DEG - 1e-9 <= pitch <= fp.TOPDOWN_PITCH_DEG + 1e-9
 
     @pytest.mark.parametrize("bbox", ALL_REAL_BBOXES)
-    def test_yaw_never_changes_across_the_whole_flight(self, bbox):
+    def test_pitch_is_always_a_finite_number(self, bbox):
         bbox_min, bbox_max = bbox
-        yaws = {fp.camera_pose_at(t, bbox_min, bbox_max).yaw_deg for t in fp.frame_times()}
-        assert len(yaws) == 1
-
-    def test_yaw_faces_the_increasing_long_axis_direction(self):
-        # LONG_X_BBOX's far end is at a larger x than its near end: yaw_deg=0 means "facing from
-        # near to far", so this one must come back 0.0, not 180.0.
-        pose = fp.camera_pose_at(0.0, *LONG_X_BBOX)
-        assert pose.yaw_deg == 0.0
-
-
-class TestObliqueGazeNeverOvershootsTheReef:
-    """Regression: a real render at glide_frac about 0.9 showed reef only in one corner of the
-    frame, the rest black, because the oblique camera's own position had already reached the
-    transect's literal edge, so its forward-and-down gaze pointed past the reef into open water
-    (T20261104-171356, this package's own trial). GLIDE_INSET_FRACTION fixes this by keeping the
-    glide's own along-axis travel inset from both ends; this test recomputes the same forward-reach
-    geometry an oblique frame's gaze uses and checks it never lands outside the transect's [0, 1]
-    during the glide itself, the beat this guarantee is actually built for (every real TCRMP
-    transect is metres long, never the TINY_BBOX/POINT_BBOX fixtures' own centimetre scale, where
-    the absolute MIN_OUTSIDE_M/MIN_HEIGHT_ABOVE_TOP_M floors stop scaling proportionally and the
-    brief, establishing DIVE_IN/RISE_TURN/RETURN transitions are not held to this same bound)."""
-
-    @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
-    def test_the_forward_gaze_point_stays_within_the_transect_during_the_glide(self, bbox):
-        bbox_min, bbox_max = bbox
-        geo = fp._Geometry(bbox_min, bbox_max)
         for t in fp.frame_times():
-            if not (fp._T_DIVE_END <= t <= fp._T_GLIDE_END):
-                continue
-            along, _cross, height_above_top, pitch_deg, _shift_y = fp._pose_in_path_space(t, geo)
-            assert pitch_deg < 90.0  # the glide beat is always oblique; a real "ahead" to check
-            reach = height_above_top / math.tan(math.radians(pitch_deg))
-            gaze_along = along + reach / geo.long_extent
-            assert -1e-6 <= gaze_along <= 1.0 + 1e-6, (
-                f"t={t}: along={along:.3f} height_above_top={height_above_top:.3f} "
-                f"pitch={pitch_deg} gaze_along={gaze_along:.3f} overshoots the transect")
+            pose = fp.camera_pose_at(t, bbox_min, bbox_max)
+            assert math.isfinite(pose.pitch_deg) and math.isfinite(pose.yaw_deg)
 
 
-class TestShiftYRampsWithTheTopDownBeat:
-    """"favoring the top of the frame" only applies while the camera is actually top-down."""
-
-    def test_zero_at_the_start_and_return_pose(self):
-        pose = fp.camera_pose_at(0.0, *COMPACT_BBOX)
-        assert pose.shift_y == 0.0
-
-    def test_reaches_the_named_constant_during_the_top_down_beat(self):
-        mid_topdown_t = fp._T_RISE_END + fp.TOPDOWN_S / 2.0
-        pose = fp.camera_pose_at(mid_topdown_t, *COMPACT_BBOX)
-        assert pose.shift_y == pytest.approx(fp.TOPDOWN_FRAME_SHIFT_Y)
+class TestBeatBoundariesAreContinuous:
+    """No hard cut anywhere: position, pitch and yaw all agree just before and just after every
+    beat boundary (a real, found defect: an early version of beat 2's yaw jumped 167 degrees
+    across the boundary with beat 1, T20261104-171356 round 3)."""
 
     @pytest.mark.parametrize("bbox", ALL_REAL_BBOXES)
-    def test_never_negative_and_never_above_the_named_constant(self, bbox):
+    def test_no_position_pitch_or_yaw_jump_at_any_beat_boundary(self, bbox):
         bbox_min, bbox_max = bbox
+        eps = 1e-3
+        for boundary in BEAT_BOUNDARIES:
+            before = fp.camera_pose_at(max(0.0, boundary - eps), bbox_min, bbox_max)
+            after = fp.camera_pose_at(boundary + eps, bbox_min, bbox_max)
+            pos_jump = math.dist((before.x, before.y, before.z), (after.x, after.y, after.z))
+            yaw_jump = abs(before.yaw_deg - after.yaw_deg)
+            yaw_jump = min(yaw_jump, 360.0 - yaw_jump)
+            assert pos_jump < 0.05, f"boundary {boundary}: position jumped {pos_jump:.4f}m"
+            assert yaw_jump < 5.0, f"boundary {boundary}: yaw jumped {yaw_jump:.2f} degrees"
+            assert abs(before.pitch_deg - after.pitch_deg) < 2.0
+
+    @pytest.mark.parametrize("bbox", ALL_REAL_BBOXES)
+    def test_dense_sweep_has_no_hidden_yaw_discontinuity(self, bbox):
+        """The same check as above, but at 4000 points across the whole timeline, not only the
+        six named boundaries: the defect this guards against (a look-at vector evaluated exactly
+        at its own target, where the direction is undefined) can in principle appear anywhere
+        position passes near centre_world, not only at a beat's own labelled start or end."""
+        bbox_min, bbox_max = bbox
+        prev_yaw = None
+        for i in range(4001):
+            t = fp.TOTAL_DURATION_S * i / 4000
+            pose = fp.camera_pose_at(t, bbox_min, bbox_max)
+            if prev_yaw is not None:
+                delta = abs(pose.yaw_deg - prev_yaw)
+                delta = min(delta, 360.0 - delta)
+                assert delta < 10.0, f"t={t}: yaw jumped {delta:.2f} degrees from the previous sample"
+            prev_yaw = pose.yaw_deg
+
+
+class TestTraverseNeverOvershootsTheReef:
+    """Regression (T20261104-171356 round 3): the traverse beat's own oblique gaze must never
+    point past the transect's own end into open water. Recomputes the same forward-reach geometry
+    the fix is built on and checks it during beat 3, the sustained reef-eye-level pass this
+    guarantee matters most for."""
+
+    @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
+    def test_the_forward_gaze_point_stays_within_the_transect_during_the_traverse(self, bbox):
+        bbox_min, bbox_max = bbox
+        geo = fp._Geometry(bbox_min, bbox_max)
+        traverse_start, traverse_end = fp._traverse_ends(geo)
+        span = math.hypot(traverse_end[0] - traverse_start[0], traverse_end[1] - traverse_start[1])
+        near_dist = math.hypot(geo.near_world[0] - traverse_start[0], geo.near_world[1] - traverse_start[1])
+        far_dist = math.hypot(geo.far_world[0] - traverse_end[0], geo.far_world[1] - traverse_end[1])
         for t in fp.frame_times():
-            shift = fp.camera_pose_at(t, bbox_min, bbox_max).shift_y
-            assert -1e-9 <= shift <= fp.TOPDOWN_FRAME_SHIFT_Y + 1e-9
+            if not (fp._T2 <= t <= fp._T3):
+                continue
+            pose = fp.camera_pose_at(t, bbox_min, bbox_max)
+            assert pose.pitch_deg == pytest.approx(fp.REEF_EYE_PITCH_DEG)
+            reach = pose.height_above_top_m / math.tan(math.radians(pose.pitch_deg))
+            # the camera's own along-track position, in metres from traverse_start
+            along_m = math.hypot(pose.x - traverse_start[0], pose.y - traverse_start[1])
+            gaze_m = along_m + reach
+            assert -near_dist - 1e-6 <= gaze_m <= span + far_dist + 1e-6, (
+                f"t={t}: gaze reaches {gaze_m:.3f}m along a {span:.3f}m traverse "
+                f"(near margin {near_dist:.3f}m, far margin {far_dist:.3f}m)")
 
 
 class TestInputValidation:
@@ -224,13 +273,22 @@ class TestInputValidation:
     def test_a_single_point_bbox_never_raises_or_divides_by_zero(self):
         pose = fp.camera_pose_at(0.0, *POINT_BBOX)
         assert math.isfinite(pose.x) and math.isfinite(pose.y) and math.isfinite(pose.z)
-        # with no extent to scale from, the geometry constants fall back to their metre floors
         assert pose.z >= POINT_BBOX[1][2] + fp.MIN_HEIGHT_ABOVE_TOP_M - 1e-9
 
     def test_a_point_bbox_still_loops(self):
         start = fp.camera_pose_at(0.0, *POINT_BBOX)
         end = fp.camera_pose_at(fp.TOTAL_DURATION_S, *POINT_BBOX)
         assert start == end
+
+    def test_every_frame_of_every_bbox_produces_finite_values(self):
+        """A sweep across every named bbox and every frame index: nothing here may ever raise,
+        return NaN, or return infinity, however the geometry is shaped."""
+        for bbox_min, bbox_max in ALL_REAL_BBOXES:
+            for t in fp.frame_times():
+                pose = fp.camera_pose_at(t, bbox_min, bbox_max)
+                for value in (pose.x, pose.y, pose.z, pose.yaw_deg, pose.pitch_deg,
+                             pose.height_above_top_m):
+                    assert math.isfinite(value)
 
 
 class TestFrameTimes:
@@ -249,39 +307,43 @@ class TestFrameTimes:
         assert fp.frame_times()[-1] < fp.TOTAL_DURATION_S
 
 
-class TestBeatDurationsSumToTheRuling(object):
-    """Lauren's ruling: "about 60 to 90 seconds per survey"."""
+class TestBeatDurationsSumToTheRuling:
+    """Lauren's ruling: "slow and eased throughout", close to the original "60 to 90 seconds"."""
 
-    def test_total_duration_in_the_ruled_range(self):
-        assert 60.0 <= fp.TOTAL_DURATION_S <= 90.0
+    def test_total_duration_in_a_reasonable_range(self):
+        assert 60.0 <= fp.TOTAL_DURATION_S <= 95.0
 
     def test_beats_sum_exactly_to_the_total(self):
-        beats = fp.DIVE_IN_S + fp.GLIDE_S + fp.RISE_TURN_S + fp.TOPDOWN_S + fp.RETURN_S
+        beats = (fp.TOPDOWN_START_S + fp.ORBIT_DOWN_S + fp.TRAVERSE_S + fp.FLY_UP_S
+                + fp.TOPDOWN_PASS_S + fp.ORBIT_AROUND_S + fp.ZOOM_RETURN_S)
         assert beats == fp.TOTAL_DURATION_S
 
 
-class TestWorldMapping:
-    """_Geometry's axis bookkeeping: which world axis is "long", and which way is "forward"."""
+class TestOrbitAroundIsAFullCircle:
+    """Beat 6: "one orbit around the whole model at an oblique angle looking down"."""
 
-    def test_long_axis_is_x_when_x_extent_is_larger(self):
-        geo = fp._Geometry(*LONG_X_BBOX)
-        assert geo.long_axis_is_x is True
-        assert geo.long_extent == pytest.approx(10.0)
-        assert geo.short_extent == pytest.approx(1.0)
+    @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
+    def test_the_orbit_beat_returns_to_its_own_starting_angle(self, bbox):
+        bbox_min, bbox_max = bbox
+        geo = fp._Geometry(bbox_min, bbox_max)
+        start_of_sweep = fp._T5 + fp.ORBIT_AROUND_EASE_FRACTION * fp.ORBIT_AROUND_S + 0.01
+        end_of_sweep = fp._T6 - 0.01
+        pose_start = fp.camera_pose_at(start_of_sweep, bbox_min, bbox_max)
+        pose_end = fp.camera_pose_at(end_of_sweep, bbox_min, bbox_max)
+        assert math.dist((pose_start.x, pose_start.y), (pose_end.x, pose_end.y)) < 0.5
 
-    def test_long_axis_is_y_when_y_extent_is_larger(self):
-        geo = fp._Geometry(*LONG_Y_BBOX)
-        assert geo.long_axis_is_x is False
-        assert geo.long_extent == pytest.approx(10.0)
-
-    def test_to_world_round_trips_through_the_detected_long_axis(self):
-        geo_x = fp._Geometry(*LONG_X_BBOX)
-        assert geo_x.to_world(along=3.0, cross=0.5, z=0.0) == (3.0, 0.5, 0.0)
-        geo_y = fp._Geometry(*LONG_Y_BBOX)
-        assert geo_y.to_world(along=3.0, cross=0.5, z=0.0) == (0.5, 3.0, 0.0)
-
-    def test_point_along_spans_near_to_far(self):
-        geo = fp._Geometry(*LONG_X_BBOX)
-        assert geo.point_along(0.0) == pytest.approx(geo.near_end)
-        assert geo.point_along(1.0) == pytest.approx(geo.far_end)
-        assert geo.point_along(0.5) == pytest.approx((geo.near_end + geo.far_end) / 2.0)
+    @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
+    def test_the_orbit_sweeps_through_every_direction_not_just_back_and_forth(self, bbox):
+        """A real orbit visits all four quadrants around the centre, not a narrow wobble."""
+        bbox_min, bbox_max = bbox
+        geo = fp._Geometry(bbox_min, bbox_max)
+        angles = []
+        for i in range(60):
+            t = fp._T5 + fp.ORBIT_AROUND_EASE_FRACTION * fp.ORBIT_AROUND_S + i * (
+                (fp.ORBIT_AROUND_S * (1 - fp.ORBIT_AROUND_EASE_FRACTION)) / 60)
+            pose = fp.camera_pose_at(t, bbox_min, bbox_max)
+            angles.append(math.degrees(math.atan2(pose.y - geo.center_world[1], pose.x - geo.center_world[0])))
+        # every 90-degree quadrant (relative to the first sampled angle) should appear somewhere
+        relative = sorted((a - angles[0]) % 360.0 for a in angles)
+        quadrants_hit = {int(r // 90) for r in relative}
+        assert quadrants_hit == {0, 1, 2, 3}

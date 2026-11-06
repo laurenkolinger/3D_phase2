@@ -187,6 +187,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--frame-end", type=int, default=flyover3d_path.TOTAL_FRAMES)
     parser.add_argument("--frame-step", type=int, default=1, help="Render every Nth frame index "
                         "(a quick low-frame-rate preview of the full path; 1 for every frame).")
+    parser.add_argument("--frame-list", default=None, help="A comma-separated list of exact frame "
+                        "indices to render instead of --frame-start/--frame-end/--frame-step (a "
+                        "handful of check frames spanning the path in one Blender session).")
     return parser
 
 
@@ -197,7 +200,10 @@ def main() -> None:
     frames_dir = Path(args.frames_dir)
     frames_dir.mkdir(parents=True, exist_ok=True)
     bbox_min, bbox_max = import_and_prepare(args.obj, args.decimate_target_faces)
-    frame_indices = list(range(args.frame_start, args.frame_end, args.frame_step))
+    if args.frame_list:
+        frame_indices = [int(token) for token in args.frame_list.split(",") if token.strip()]
+    else:
+        frame_indices = list(range(args.frame_start, args.frame_end, args.frame_step))
     render_frames(bbox_min, bbox_max, frames_dir, args.width, args.height, args.samples, frame_indices)
     # One final, machine-readable line the caller parses instead of screen-scraping Blender's own
     # log output (which freely mixes in its own banners and warnings on the same stream).

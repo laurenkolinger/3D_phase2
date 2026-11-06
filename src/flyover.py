@@ -520,7 +520,8 @@ def _pick_render_source(model_path: Optional[str], dem_path: Optional[str], orth
 
 def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int, height: int,
                         timeout_s: float, decimate_target_faces: Optional[int] = None,
-                        samples: Optional[int] = None, frame_step: int = 1) -> tuple:
+                        samples: Optional[int] = None, frame_step: int = 1,
+                        threads: Optional[int] = None) -> tuple:
     """Run blender_flyover_render.py over `obj_path`, writing PNG frames into `frames_dir`.
 
     Launched with start_new_session=True, its own process group, so a
@@ -554,6 +555,8 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
         command += ["--samples", str(samples)]
     if frame_step != 1:
         command += ["--frame-step", str(frame_step)]
+    if threads is not None:
+        command += ["--threads", str(threads)]
     env = dict(os.environ, **BLENDER_SUBPROCESS_ENV_OVERRIDES)
     try:
         proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -638,7 +641,8 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
                  label_text: str, blender: str, ffmpeg: str, timeout_s: float,
                  work_root: Optional[str] = None, width: Optional[int] = None,
                  height: Optional[int] = None, decimate_target_faces: Optional[int] = None,
-                 samples: Optional[int] = None, frame_step: int = 1) -> dict:
+                 samples: Optional[int] = None, frame_step: int = 1,
+                 threads: Optional[int] = None) -> dict:
     """Render `label_text`'s looping 3D flyover of `model_path` (or its DEM/ortho fallback) to `out_path`.
 
     Two phases share `timeout_s` from one deadline clock: Blender's
@@ -706,7 +710,8 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
 
         blender_timeout = max(MIN_PHASE_TIMEOUT_S, deadline - time.monotonic())
         bbox_min, bbox_max = _run_blender_render(blender, source_obj, frames_dir, width, height,
-                                                 blender_timeout, decimate_target_faces, samples, frame_step)
+                                                 blender_timeout, decimate_target_faces, samples,
+                                                 frame_step, threads)
 
         out_path = Path(out_path)
         try:
@@ -741,10 +746,11 @@ def build_flyover(model: Optional[str], dem: Optional[str], ortho: Optional[str]
                   site_table: str, manifest: Optional[str], blender: str, ffmpeg: str, timeout_s: float,
                   work_root: Optional[str] = None, width: Optional[int] = None,
                   height: Optional[int] = None, decimate_target_faces: Optional[int] = None,
-                  samples: Optional[int] = None, frame_step: int = 1) -> dict:
+                  samples: Optional[int] = None, frame_step: int = 1,
+                  threads: Optional[int] = None) -> dict:
     """Render one survey's flyover; never raises, so its caller is always a subprocess this script
-    controls to the end. `work_root`, `width`, `height`, `decimate_target_faces`, `samples` and
-    `frame_step` are passed straight through to render_video (see its own docstring).
+    controls to the end. `work_root`, `width`, `height`, `decimate_target_faces`, `samples`,
+    `frame_step` and `threads` are passed straight through to render_video (see its own docstring).
 
     Returns:
         {"path", "frames", "fps", "width_px", "height_px", "seconds",
@@ -757,7 +763,7 @@ def build_flyover(model: Optional[str], dem: Optional[str], ortho: Optional[str]
         manifest_path = Path(manifest) if manifest else None
         text = label_line(readable_id, site_names, manifest_path)
         stats = render_video(model, dem, ortho, out, text, blender, ffmpeg, timeout_s, work_root, width,
-                             height, decimate_target_faces, samples, frame_step)
+                             height, decimate_target_faces, samples, frame_step, threads)
         return {"path": str(out), **stats}
     except FlyoverError as exc:
         return {"error": str(exc)}
@@ -800,6 +806,9 @@ def build_parser() -> argparse.ArgumentParser:
                                                                 "the full 80-second path (1, the default, is the real flyover); the delivered "
                                                                 "video's own frame rate drops by the same factor, so it still plays back over "
                                                                 "the real 80 seconds, just less smoothly.")
+    parser.add_argument("--threads", type=int, default=None, help="Caps Blender's own CPU thread count "
+                                                                "(unset, the default, lets Blender use every core); render politely beside "
+                                                                "other work on this box by capping it.")
     return parser
 
 
@@ -808,7 +817,8 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     result = build_flyover(args.model, args.dem, args.ortho, args.out, args.readable_id, args.site_table,
                            args.manifest, args.blender, args.ffmpeg, args.timeout_s, args.work_root,
-                           args.width, args.height, args.decimate_target_faces, args.samples, args.frame_step)
+                           args.width, args.height, args.decimate_target_faces, args.samples,
+                           args.frame_step, args.threads)
     result_path = Path(args.result_json)
     try:
         result_path.parent.mkdir(parents=True, exist_ok=True)

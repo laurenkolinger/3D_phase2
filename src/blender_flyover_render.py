@@ -38,12 +38,24 @@ import bpy
 import mathutils
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import flyover3d_path  # noqa: E402  (bpy scripts import after bpy on purpose; see module docstring)
+import flyover3d_footprint  # noqa: E402  (bpy scripts import after bpy on purpose; see module docstring)
+import flyover3d_path  # noqa: E402
 
 DECIMATE_TARGET_FACES_DEFAULT = 180_000  # fast on 64 CPU cores, still reads as a solid reef surface
 DECIMATE_MIN_RATIO = 0.01  # never decimate past 1% of the original faces, however dense the source
 CYCLES_SAMPLES_DEFAULT = 24  # enough to anti-alias an unlit emission surface; no light transport noise
 EMISSION_STRENGTH = 1.0
+
+# "Never accept black" (Lauren, T20261104-171356, round 7): the camera path needs real footprint
+# and terrain data, not just the bounding box, sampled once by raycasting the real decimated mesh
+# (never a separate DEM lookup, which would need coordinates translated between two different
+# grids and could disagree with the exact surface this renderer actually draws).
+OCCUPANCY_GRID_COLS = 240  # columns along the long axis: fine enough that solid_long_axis_band's
+                          # own trim lands within about long_extent / 240 of the real edge
+OCCUPANCY_GRID_ROWS = 48   # rows across the short axis
+TERRAIN_PROFILE_SAMPLES = 60  # points along the traverse the eye-level glide's own height follows
+RAYCAST_CLEARANCE_M = 5.0  # how far above top_z every downward raycast starts, comfortably above
+                           # the decimated mesh's own highest point on every real survey measured
 
 
 def _bounding_box_world(objects) -> tuple:
@@ -92,6 +104,60 @@ def import_and_prepare(obj_path: str, decimate_target_faces: int) -> tuple:
     return _bounding_box_world(objects)
 
 
+def _raycast_down(depsgraph, x: float, y: float, start_z: float) -> "float | None":
+    """The world Z where a ray cast straight down from (x, y, start_z) first hits any visible
+    mesh, or None if it hits nothing (open water, past a ragged edge, inside a hole)."""
+    origin = mathutils.Vector((x, y, start_z))
+    direction = mathutils.Vector((0.0, 0.0, -1.0))
+    hit, location, _normal, _index, _obj, _matrix = bpy.context.scene.ray_cast(
+        depsgraph, origin, direction)
+    return location.z if hit else None
+
+
+def build_occupancy_grid(bbox_min: tuple, bbox_max: tuple, n_cols: int, n_rows: int) -> list:
+    """A `flyover3d_footprint.solid_long_axis_band`-ready occupancy grid: `n_rows` by `n_cols`
+    booleans, True where a straight-down raycast from well above `bbox_max`'s own top finds the
+    real decimated mesh, sampled across the bounding box's own full horizontal extent (long axis
+    along the columns, short along the rows, matching whichever of X or Y is actually longer)."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    start_z = bbox_max[2] + RAYCAST_CLEARANCE_M
+    long_axis_is_x = (bbox_max[0] - bbox_min[0]) >= (bbox_max[1] - bbox_min[1])
+    grid = []
+    for row in range(n_rows):
+        row_values = []
+        row_frac = (row + 0.5) / n_rows
+        for col in range(n_cols):
+            col_frac = (col + 0.5) / n_cols
+            if long_axis_is_x:
+                x = bbox_min[0] + (bbox_max[0] - bbox_min[0]) * col_frac
+                y = bbox_min[1] + (bbox_max[1] - bbox_min[1]) * row_frac
+            else:
+                x = bbox_min[0] + (bbox_max[0] - bbox_min[0]) * row_frac
+                y = bbox_min[1] + (bbox_max[1] - bbox_min[1]) * col_frac
+            row_values.append(_raycast_down(depsgraph, x, y, start_z) is not None)
+        grid.append(row_values)
+    return grid
+
+
+def sample_terrain_profile(traverse_start: tuple, traverse_end: tuple, top_z: float,
+                           n_samples: int) -> list:
+    """(frac, local_z) pairs, `n_samples` long, `frac` from 0 (traverse_start) to 1
+    (traverse_end): the real decimated mesh's own local elevation along the eye-level glide's
+    own path, for flyover3d_path.camera_pose_at's own `terrain_profile` argument. A point with no
+    hit (a gap in the mesh exactly on the centreline, rare but possible) falls back to `top_z`,
+    the pre-round-7 behaviour, rather than leaving a hole in the profile."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    start_z = top_z + RAYCAST_CLEARANCE_M
+    profile = []
+    for i in range(n_samples):
+        frac = i / (n_samples - 1) if n_samples > 1 else 0.0
+        x = traverse_start[0] + (traverse_end[0] - traverse_start[0]) * frac
+        y = traverse_start[1] + (traverse_end[1] - traverse_start[1]) * frac
+        local_z = _raycast_down(depsgraph, x, y, start_z)
+        profile.append((frac, local_z if local_z is not None else top_z))
+    return profile
+
+
 def _make_unlit_emission(obj) -> None:
     """Rewire every material slot on `obj` so its surface is an unlit Emission of the image
     texture Metashape's OBJ export already wired to Base Color (Task W4: "the texture shown as
@@ -135,12 +201,14 @@ def _apply_pose(camera, pose: "flyover3d_path.CameraPose3D") -> None:
 
 
 def render_frames(bbox_min: tuple, bbox_max: tuple, frames_dir: Path, width: int, height: int,
-                  samples: int, frame_indices) -> None:
+                  samples: int, frame_indices, footprint_band=None, terrain_profile=None) -> None:
     """Render `frame_indices` (each a flyover3d_path frame index) into `frames_dir`.
 
     Every frame is a complete, independent Cycles CPU render; a camera and
     a minimal scene are set up once and reused, so only the pose and the
-    render call change per frame.
+    render call change per frame. `footprint_band` and `terrain_profile` pass straight through
+    to flyover3d_path.camera_pose_at (see main's own build_occupancy_grid /
+    sample_terrain_profile call, which produces them from the real decimated mesh).
     """
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
@@ -166,7 +234,9 @@ def render_frames(bbox_min: tuple, bbox_max: tuple, frames_dir: Path, width: int
 
     for frame_index in frame_indices:
         t_s = frame_index / flyover3d_path.FPS
-        pose = flyover3d_path.camera_pose_at(t_s, bbox_min, bbox_max)
+        pose = flyover3d_path.camera_pose_at(t_s, bbox_min, bbox_max,
+                                             footprint_band=footprint_band,
+                                             terrain_profile=terrain_profile)
         _apply_pose(camera, pose)
         scene.render.filepath = str(frames_dir / f"{frame_index:06d}.png")
         started = time.monotonic()
@@ -190,6 +260,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--frame-list", default=None, help="A comma-separated list of exact frame "
                         "indices to render instead of --frame-start/--frame-end/--frame-step (a "
                         "handful of check frames spanning the path in one Blender session).")
+    parser.add_argument("--threads", type=int, default=0, help="Cycles' own CPU thread cap (0, "
+                        "the default, lets Blender use every core); render politely beside "
+                        "other work on this box by capping it, e.g. --threads 32 of 64.")
+    parser.add_argument("--no-footprint", action="store_true", help="Skip occupancy-grid and "
+                        "terrain-profile sampling (the raw bounding box's own full extent, no "
+                        "terrain-following): for a fast debug or check-frame render where the "
+                        "extra raycast pass is not worth its own cost.")
     return parser
 
 
@@ -197,18 +274,39 @@ def main() -> None:
     """Parse this script's own argv (after Blender's "--"), render, and print the result."""
     argv = sys.argv[sys.argv.index("--") + 1:]
     args = build_parser().parse_args(argv)
+    if args.threads > 0:
+        bpy.context.scene.render.threads_mode = "FIXED"
+        bpy.context.scene.render.threads = args.threads
     frames_dir = Path(args.frames_dir)
     frames_dir.mkdir(parents=True, exist_ok=True)
     bbox_min, bbox_max = import_and_prepare(args.obj, args.decimate_target_faces)
+
+    footprint_band = None
+    terrain_profile = None
+    worst_background_fraction = None
+    if not args.no_footprint:
+        grid = build_occupancy_grid(bbox_min, bbox_max, OCCUPANCY_GRID_COLS, OCCUPANCY_GRID_ROWS)
+        try:
+            footprint_band = flyover3d_footprint.solid_long_axis_band(grid)
+        except flyover3d_footprint.FootprintTooRaggedError as exc:
+            print(f"WARNING: {exc}; framing from the full bounding box instead", flush=True)
+        traverse_start, traverse_end = flyover3d_path.traverse_ends_for(bbox_min, bbox_max,
+                                                                        footprint_band)
+        terrain_profile = sample_terrain_profile(traverse_start, traverse_end, bbox_max[2],
+                                                 TERRAIN_PROFILE_SAMPLES)
+
     if args.frame_list:
         frame_indices = [int(token) for token in args.frame_list.split(",") if token.strip()]
     else:
         frame_indices = list(range(args.frame_start, args.frame_end, args.frame_step))
-    render_frames(bbox_min, bbox_max, frames_dir, args.width, args.height, args.samples, frame_indices)
+    render_frames(bbox_min, bbox_max, frames_dir, args.width, args.height, args.samples,
+                 frame_indices, footprint_band=footprint_band, terrain_profile=terrain_profile)
     # One final, machine-readable line the caller parses instead of screen-scraping Blender's own
     # log output (which freely mixes in its own banners and warnings on the same stream).
     print("RESULT " + json.dumps({"bbox_min": list(bbox_min), "bbox_max": list(bbox_max),
-                                  "frames_rendered": len(frame_indices)}), flush=True)
+                                  "frames_rendered": len(frame_indices),
+                                  "footprint_band": list(footprint_band) if footprint_band else None}),
+         flush=True)
 
 
 if __name__ == "__main__":

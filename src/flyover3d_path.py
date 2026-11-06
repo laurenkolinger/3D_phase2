@@ -715,7 +715,17 @@ def _build_smooth_flight(geo: _Geometry,
         t0, x0, y0, z0, yaw0, pitch0 = samples[i - 1]
         t1, x1, y1, z1, yaw1, pitch1 = samples[i]
         arc_m = math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 + (z1 - z0) ** 2)
-        angle_deg = _angle_between_deg(_forward_vector(yaw0, pitch0), _forward_vector(yaw1, pitch1))
+        # Two different angular changes, the larger governs: the look direction's own change
+        # (_angle_between_deg on the forward vectors) understates a fast yaw change near nadir,
+        # where pitch alone already points the forward vector straight down and yaw barely moves
+        # it further, yet the image still visibly spins about its own centre; raw_yaw_deg_s
+        # catches that screen-spin case directly (confirmed as the coordinator's own reported 373
+        # deg/s snap at the old orbit entry, T20261104-171356 round 7: a near-nadir moment where
+        # the look-direction angle alone measured only 73 deg/s for the same frame pair).
+        look_angle_deg = _angle_between_deg(_forward_vector(yaw0, pitch0), _forward_vector(yaw1, pitch1))
+        raw_yaw_delta = abs(yaw1 - yaw0)
+        raw_yaw_delta = min(raw_yaw_delta, 360.0 - raw_yaw_delta)
+        angle_deg = max(look_angle_deg, raw_yaw_delta)
         min_dt = max(arc_m / max_translation_speed, angle_deg / MAX_ANGULAR_SPEED_DEG_S, 1e-9)
         t_mid = (t0 + t1) / 2.0
         if FLIGHT_EASE_S > 0.0:
@@ -801,6 +811,15 @@ def camera_pose_at(t_s: float, bbox_min: tuple, bbox_max: tuple,
     height_above_top = z - geo.top_z
     return CameraPose3D(x=world_x, y=world_y, z=z, yaw_deg=yaw_deg, pitch_deg=pitch_deg,
                         shift_y=0.0, height_above_top_m=height_above_top)
+
+
+def traverse_ends_for(bbox_min: tuple, bbox_max: tuple,
+                      footprint_band: Optional[Tuple[float, float]] = None) -> Tuple[tuple, tuple]:
+    """(traverse_start, traverse_end): the eye-level glide's own two (x, y) endpoints for a
+    survey spanning `bbox_min` to `bbox_max`, trimmed to `footprint_band` when one is given (see
+    _Geometry). The one public entry point blender_flyover_render.py's own terrain-profile
+    sampling needs, so it never reaches into this module's own private _Geometry/_traverse_ends."""
+    return _traverse_ends(_Geometry(bbox_min, bbox_max, footprint_band))
 
 
 def frame_times() -> list:

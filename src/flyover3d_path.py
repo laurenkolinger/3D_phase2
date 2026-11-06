@@ -181,7 +181,7 @@ ORBIT_AROUND_HEIGHT_SHORT_FRACTION = 0.40  # the whole-model orbit's height abov
 # long_extent): keeps the oblique traverse's own gaze from looking past the transect's own end
 # into open water (T20261104-171356, round 2: "reef only in one corner of the frame"); unaffected
 # by the short_extent-based height change above, since insets move along the long axis only.
-TRAVERSE_INSET_FRACTION = 0.25
+TRAVERSE_INSET_FRACTION = 0.30
 
 # Beats 2 and 4 (the spiral descent and the climb back up) hold position fixed at one end of the
 # traverse while height and pitch move between their own two endpoint states; both endpoints are

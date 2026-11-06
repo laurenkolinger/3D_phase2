@@ -25,6 +25,13 @@ TINY_BBOX = ((0.0, 0.0, 0.0), (0.2, 0.15, 0.05))
 POINT_BBOX = ((3.0, 4.0, 1.0), (3.0, 4.0, 1.0))
 
 ALL_REAL_BBOXES = (COMPACT_BBOX, LONG_X_BBOX, LONG_Y_BBOX, TINY_BBOX)
+# Every real TCRMP transect is metres long; TINY_BBOX (centimetres) is excluded from framing-quality
+# checks below, where the absolute MIN_HEIGHT_ABOVE_TOP_M/MIN_OUTSIDE_M floors (set for a real
+# transect's scale) stop being proportionate to the subject itself and the geometry has no good
+# answer (a floor camera height that alone exceeds the whole transect's own length cannot also look
+# "close"). TINY_BBOX stays in ALL_REAL_BBOXES for the does-not-crash and stays-above/stays-near
+# checks, which hold at any scale.
+REALISTIC_BBOXES = (COMPACT_BBOX, LONG_X_BBOX, LONG_Y_BBOX)
 SAMPLE_TIMES = [i * 0.37 for i in range(round(fp.TOTAL_DURATION_S / 0.37) + 2)]  # an irregular, dense sweep
 
 
@@ -149,6 +156,34 @@ class TestPitchAndYawBounds:
         # near to far", so this one must come back 0.0, not 180.0.
         pose = fp.camera_pose_at(0.0, *LONG_X_BBOX)
         assert pose.yaw_deg == 0.0
+
+
+class TestObliqueGazeNeverOvershootsTheReef:
+    """Regression: a real render at glide_frac about 0.9 showed reef only in one corner of the
+    frame, the rest black, because the oblique camera's own position had already reached the
+    transect's literal edge, so its forward-and-down gaze pointed past the reef into open water
+    (T20261104-171356, this package's own trial). GLIDE_INSET_FRACTION fixes this by keeping the
+    glide's own along-axis travel inset from both ends; this test recomputes the same forward-reach
+    geometry an oblique frame's gaze uses and checks it never lands outside the transect's [0, 1]
+    during the glide itself, the beat this guarantee is actually built for (every real TCRMP
+    transect is metres long, never the TINY_BBOX/POINT_BBOX fixtures' own centimetre scale, where
+    the absolute MIN_OUTSIDE_M/MIN_HEIGHT_ABOVE_TOP_M floors stop scaling proportionally and the
+    brief, establishing DIVE_IN/RISE_TURN/RETURN transitions are not held to this same bound)."""
+
+    @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
+    def test_the_forward_gaze_point_stays_within_the_transect_during_the_glide(self, bbox):
+        bbox_min, bbox_max = bbox
+        geo = fp._Geometry(bbox_min, bbox_max)
+        for t in fp.frame_times():
+            if not (fp._T_DIVE_END <= t <= fp._T_GLIDE_END):
+                continue
+            along, _cross, height_above_top, pitch_deg, _shift_y = fp._pose_in_path_space(t, geo)
+            assert pitch_deg < 90.0  # the glide beat is always oblique; a real "ahead" to check
+            reach = height_above_top / math.tan(math.radians(pitch_deg))
+            gaze_along = along + reach / geo.long_extent
+            assert -1e-6 <= gaze_along <= 1.0 + 1e-6, (
+                f"t={t}: along={along:.3f} height_above_top={height_above_top:.3f} "
+                f"pitch={pitch_deg} gaze_along={gaze_along:.3f} overshoots the transect")
 
 
 class TestShiftYRampsWithTheTopDownBeat:

@@ -17,9 +17,12 @@ Inputs: a frame time t_s in [0, TOTAL_DURATION_S], and the model's
     axes the orthomosaic's own pixel grid shares).
 Outputs: CameraPose3D (world position, yaw and pitch in degrees, and a lens
     shift) for every t_s; always above the reef top with a clamped margin,
-    never past BEHIND_MARGIN_FRACTION outside either end of the transect,
-    and the pose at t_s=0 equals the pose at t_s=TOTAL_DURATION_S exactly
-    (not merely close), so the rendered video loops with no visible seam.
+    never further outside either end of the transect than the start pose's
+    own _Geometry.outside_distance(), and during the glide the camera's own
+    forward gaze never overshoots past the transect's far end either
+    (GLIDE_INSET_FRACTION). The pose at t_s=0 equals the pose at
+    t_s=TOTAL_DURATION_S exactly (not merely close), so the rendered video
+    loops with no visible seam.
 """
 from __future__ import annotations
 
@@ -63,6 +66,17 @@ MIN_PITCH_DEG = DIVE_PITCH_DEG  # the shallowest the camera is ever allowed to l
 START_OUTSIDE_FRACTION = 0.22      # how far beyond the transect's near end the start/return pose sits
 START_HEIGHT_FRACTION = 0.60       # its height above the reef top: high enough to see the whole site
 GLIDE_HEIGHT_FRACTION = 0.16       # the oblique glide's base height above the reef top: low, immersive
+# How far inset from each end of the transect the glide's own along-axis travel stays (a fraction
+# of long_extent, the same units as `along`): at GLIDE_HEIGHT_FRACTION's height and DIVE_PITCH_DEG,
+# the camera's forward gaze lands on the ground GLIDE_HEIGHT_FRACTION / tan(DIVE_PITCH_DEG) ahead of
+# the camera's own position (0.205 at this module's own constants); without this inset, a camera
+# whose own position has already reached the literal end of the transect looks past it into open
+# water, and most of the frame goes empty (observed directly: a real frame at glide_frac 0.9 showed
+# reef only in one corner). A margin above that exact reach (tests/test_flyover3d_path.py checks the
+# real figure, not this rounded one) keeps a real stretch of reef ahead of the gaze at every point
+# in the glide, including right at its own two ends where the close-pass dip is at its own 0, the
+# tallest (so furthest-reaching) the glide's height ever is.
+GLIDE_INSET_FRACTION = 0.24
 CLOSE_PASS_DIP_FRACTION = 0.075    # how much lower the camera dips at each close pass's deepest point
 N_CLOSE_PASSES = 3                 # close, immersive passes a diver would make during the glide
 TOPDOWN_HEIGHT_FRACTION = 0.68     # the top-down flyover's height: high enough to frame the whole transect
@@ -212,16 +226,19 @@ def _pose_in_path_space(t_s: float, geo: _Geometry) -> tuple:
     start_along = -geo.outside_distance() / geo.long_extent
     start_height = geo.height_above_top(START_HEIGHT_FRACTION)
     start = (start_along, geo.center_cross, start_height, DIVE_PITCH_DEG, 0.0)
+    # The glide itself never reaches the transect's literal ends (GLIDE_INSET_FRACTION), so the
+    # oblique gaze always has real reef ahead of it, not open water past the edge.
+    glide_near, glide_far = GLIDE_INSET_FRACTION, 1.0 - GLIDE_INSET_FRACTION
 
     if t_s <= _T_DIVE_END:
         glide_start_height = geo.height_above_top(GLIDE_HEIGHT_FRACTION)
-        glide_start = (0.0, geo.center_cross, glide_start_height, DIVE_PITCH_DEG, 0.0)
+        glide_start = (glide_near, geo.center_cross, glide_start_height, DIVE_PITCH_DEG, 0.0)
         frac = ease_in_out(t_s / DIVE_IN_S)
         return tuple(_lerp(a, b, frac) for a, b in zip(start, glide_start))
 
     if t_s <= _T_GLIDE_END:
         glide_frac = (t_s - _T_DIVE_END) / GLIDE_S
-        along = _lerp(0.0, 1.0, glide_frac)
+        along = _lerp(glide_near, glide_far, glide_frac)
         base_height = geo.height_above_top(GLIDE_HEIGHT_FRACTION)
         dip = geo.height_above_top(CLOSE_PASS_DIP_FRACTION) * _close_pass_dip(glide_frac)
         height = max(geo.height_above_top(0.0), base_height - dip)
@@ -229,7 +246,7 @@ def _pose_in_path_space(t_s: float, geo: _Geometry) -> tuple:
 
     if t_s <= _T_RISE_END:
         glide_end_height = geo.height_above_top(GLIDE_HEIGHT_FRACTION)
-        glide_end = (1.0, geo.center_cross, glide_end_height, DIVE_PITCH_DEG, 0.0)
+        glide_end = (glide_far, geo.center_cross, glide_end_height, DIVE_PITCH_DEG, 0.0)
         topdown_at_far = (1.0, geo.center_cross, geo.height_above_top(TOPDOWN_HEIGHT_FRACTION),
                           TOPDOWN_PITCH_DEG, TOPDOWN_FRAME_SHIFT_Y)
         frac = ease_in_out((t_s - _T_GLIDE_END) / RISE_TURN_S)

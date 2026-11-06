@@ -6,8 +6,9 @@ Purpose: Blender-side driver for the 3D flyover: import one survey's
     texture (Task W4's "shown as captured, no added lighting"), then step
     the camera from flyover3d_path.camera_pose_at across every frame and
     write each one as a PNG into --frames-dir. This file is run only as a
-    subprocess argument to /snap/bin/blender (see step_flyover_3d in
-    step2_export.py); Metashape's own Python never imports it, so it is
+    subprocess argument to /snap/bin/blender, launched by src/flyover.py's
+    own _run_blender_render (itself step2_export.py's step_flyover, one
+    layer further out); Metashape's own Python never imports it, so it is
     free to use bpy, which only exists inside Blender's interpreter.
 Inputs (after Blender's own "--", so Blender's argument parser never sees
     them): --obj (the delivered OBJ model), --frames-dir (an existing,
@@ -15,12 +16,14 @@ Inputs (after Blender's own "--", so Blender's argument parser never sees
     (the render resolution), --decimate-target-faces (optional override),
     --samples (optional override).
 Outputs: --frames-dir filled with one PNG per frame, named by a
-    zero-padded frame index, plus a JSON line on stdout per frame
-    ("FRAME <index> <seconds>") so the calling process can show progress
-    and detect a stall; the process exits 0 on success. Any failure
-    (a missing or unreadable OBJ, zero imported geometry, a missing
-    font-free render path) raises, which Blender reports as a non-zero
-    exit and a Python traceback on stderr for the caller to read back.
+    zero-padded frame index, one progress line on stdout per frame
+    ("FRAME <index> <seconds>"), and a final "RESULT {json}" line
+    (bbox_min, bbox_max, frames_rendered) flyover.py's own
+    _run_blender_render parses instead of screen-scraping Blender's own
+    log output; the process exits 0 on success. Any failure (a missing or
+    unreadable OBJ, zero imported geometry, a missing font-free render
+    path) raises, which Blender reports as a non-zero exit and a Python
+    traceback on stderr for the caller to read back.
 """
 from __future__ import annotations
 

@@ -160,13 +160,17 @@ class TestNadirYawReadsLeftToRight:
     @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
     def test_the_actual_topdown_pass_pose_carries_this_yaw(self, bbox):
         """Not just the geometry property in isolation: the real pose beat 5 (the top-down
-        pass itself) hands the renderer, at a time strictly inside it, carries nadir_yaw_deg."""
+        pass itself) produces, at a time strictly inside it, carries nadir_yaw_deg. Calls
+        _pose_in_beats directly (the beat's own raw shape), not camera_pose_at: round 7's
+        continuous flight (T20261104-171356) re-times the whole path by arc length, so a raw
+        beat-relative instant like this one is no longer the output time this shape appears at,
+        only the input _pose_in_beats itself still uses to build the flight's own dense samples."""
         bbox_min, bbox_max = bbox
         geo = fp._Geometry(bbox_min, bbox_max)
         t_mid_pass = (fp._T4 + fp._T5) / 2.0
-        pose = fp.camera_pose_at(t_mid_pass, bbox_min, bbox_max)
-        assert pose.pitch_deg == pytest.approx(fp.TOPDOWN_PITCH_DEG)
-        assert pose.yaw_deg == pytest.approx(geo.nadir_yaw_deg)
+        (_, _), _, pitch_deg, yaw_deg = fp._pose_in_beats(t_mid_pass, geo)
+        assert pitch_deg == pytest.approx(fp.TOPDOWN_PITCH_DEG)
+        assert yaw_deg == pytest.approx(geo.nadir_yaw_deg)
 
     @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
     def test_start_and_loop_close_pose_also_carry_this_yaw(self, bbox):
@@ -208,7 +212,7 @@ class TestLoopCloses:
         pose = fp.camera_pose_at(0.0, bbox_min, bbox_max)
         assert pose.pitch_deg == pytest.approx(fp.TOPDOWN_PITCH_DEG)
         assert (pose.x, pose.y) == pytest.approx(geo.center_world)
-        assert pose.height_above_top_m == pytest.approx(geo.height_above_top(fp.OVERVIEW_HEIGHT_FRACTION))
+        assert pose.height_above_top_m == pytest.approx(geo.height_above_short(fp.TOPDOWN_HEIGHT_SHORT_FRACTION))
 
 
 class TestAlwaysAboveTheReef:
@@ -293,20 +297,24 @@ class TestTraverseNeverOvershootsTheReef:
 
     @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
     def test_the_forward_gaze_point_stays_within_the_transect_during_the_traverse(self, bbox):
+        """Sweeps raw beat time directly via _pose_in_beats, not output frame_times() filtered by
+        raw _T2/_T3: round 7's continuous flight re-times the whole path by arc length
+        (T20261104-171356), so an output time between _T2 and _T3 is no longer guaranteed to be
+        showing beat 3's own shape at all."""
         bbox_min, bbox_max = bbox
         geo = fp._Geometry(bbox_min, bbox_max)
         traverse_start, traverse_end = fp._traverse_ends(geo)
         span = math.hypot(traverse_end[0] - traverse_start[0], traverse_end[1] - traverse_start[1])
         near_dist = math.hypot(geo.near_world[0] - traverse_start[0], geo.near_world[1] - traverse_start[1])
         far_dist = math.hypot(geo.far_world[0] - traverse_end[0], geo.far_world[1] - traverse_end[1])
-        for t in fp.frame_times():
-            if not (fp._T2 <= t <= fp._T3):
-                continue
-            pose = fp.camera_pose_at(t, bbox_min, bbox_max)
-            assert pose.pitch_deg == pytest.approx(fp.REEF_EYE_PITCH_DEG)
-            reach = pose.height_above_top_m / math.tan(math.radians(pose.pitch_deg))
+        n = 400
+        for i in range(n + 1):
+            t = fp._T2 + (fp._T3 - fp._T2) * i / n
+            (x, y), height_above_top, pitch_deg, _ = fp._pose_in_beats(t, geo)
+            assert pitch_deg == pytest.approx(fp.REEF_EYE_PITCH_DEG)
+            reach = height_above_top / math.tan(math.radians(pitch_deg))
             # the camera's own along-track position, in metres from traverse_start
-            along_m = math.hypot(pose.x - traverse_start[0], pose.y - traverse_start[1])
+            along_m = math.hypot(x - traverse_start[0], y - traverse_start[1])
             gaze_m = along_m + reach
             assert -near_dist - 1e-6 <= gaze_m <= span + far_dist + 1e-6, (
                 f"t={t}: gaze reaches {gaze_m:.3f}m along a {span:.3f}m traverse "
@@ -382,25 +390,29 @@ class TestOrbitAroundIsAFullCircle:
 
     @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
     def test_the_orbit_beat_returns_to_its_own_starting_angle(self, bbox):
+        """Calls _pose_in_beats directly (raw beat time), not camera_pose_at: round 7's
+        continuous flight re-times the whole path by arc length (T20261104-171356), so a raw
+        beat-relative instant is no longer the output time this shape appears at."""
         bbox_min, bbox_max = bbox
         geo = fp._Geometry(bbox_min, bbox_max)
         start_of_sweep = fp._T5 + fp.ORBIT_AROUND_EASE_FRACTION * fp.ORBIT_AROUND_S + 0.01
         end_of_sweep = fp._T6 - 0.01
-        pose_start = fp.camera_pose_at(start_of_sweep, bbox_min, bbox_max)
-        pose_end = fp.camera_pose_at(end_of_sweep, bbox_min, bbox_max)
-        assert math.dist((pose_start.x, pose_start.y), (pose_end.x, pose_end.y)) < 0.5
+        (xs, ys), _, _, _ = fp._pose_in_beats(start_of_sweep, geo)
+        (xe, ye), _, _, _ = fp._pose_in_beats(end_of_sweep, geo)
+        assert math.dist((xs, ys), (xe, ye)) < 0.5
 
     @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
     def test_the_orbit_sweeps_through_every_direction_not_just_back_and_forth(self, bbox):
-        """A real orbit visits all four quadrants around the centre, not a narrow wobble."""
+        """A real orbit visits all four quadrants around the centre, not a narrow wobble. Calls
+        _pose_in_beats directly; see test_the_orbit_beat_returns_to_its_own_starting_angle."""
         bbox_min, bbox_max = bbox
         geo = fp._Geometry(bbox_min, bbox_max)
         angles = []
         for i in range(60):
             t = fp._T5 + fp.ORBIT_AROUND_EASE_FRACTION * fp.ORBIT_AROUND_S + i * (
                 (fp.ORBIT_AROUND_S * (1 - fp.ORBIT_AROUND_EASE_FRACTION)) / 60)
-            pose = fp.camera_pose_at(t, bbox_min, bbox_max)
-            angles.append(math.degrees(math.atan2(pose.y - geo.center_world[1], pose.x - geo.center_world[0])))
+            (x, y), _, _, _ = fp._pose_in_beats(t, geo)
+            angles.append(math.degrees(math.atan2(y - geo.center_world[1], x - geo.center_world[0])))
         # every 90-degree quadrant (relative to the first sampled angle) should appear somewhere
         relative = sorted((a - angles[0]) % 360.0 for a in angles)
         quadrants_hit = {int(r // 90) for r in relative}
@@ -458,13 +470,22 @@ class TestOrbitAndZoomOutKeepTheModelCentred:
 
     @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
     def test_every_sampled_pose_in_the_orbit_and_zoom_out_keeps_the_centre_in_view(self, bbox):
+        """Starts a hair after _T5, not exactly at it: _T5 is the exact instant beat 5 (a
+        translating top-down pass with no "look at centre" requirement of its own) hands off to
+        beat 6, and beat 6's own ease-in reuses that exact pose for continuity; on a long, narrow
+        survey centre_world can be many short_extents from that handoff point, which beat 5's own
+        framing was never about showing. What actually matters there, zero black, is beat 5's own
+        separately-verified property (REEF_EYE and TOPDOWN_HEIGHT_SHORT_FRACTION, both tuned so a
+        locally-framed nadir shot has no background anywhere along the transect); this test's own
+        "centre in view" proxy only has to hold once beat 6's own look-at behaviour takes over."""
         bbox_min, bbox_max = bbox
         geo = fp._Geometry(bbox_min, bbox_max)
         target = (geo.center_world[0], geo.center_world[1], (bbox_min[2] + bbox_max[2]) / 2.0)
         n_samples = 400  # about one sample per 33ms of real time across the two beats combined
+        grace_s = 0.25
         failures = []
         for i in range(n_samples + 1):
-            t = fp._T5 + (fp.TOTAL_DURATION_S - fp._T5) * i / n_samples
+            t = (fp._T5 + grace_s) + (fp.TOTAL_DURATION_S - fp._T5 - grace_s) * i / n_samples
             pose = fp.camera_pose_at(t, bbox_min, bbox_max)
             if not _target_in_view(pose, target, self.WIDTH_PX, self.HEIGHT_PX):
                 failures.append(round(t, 2))

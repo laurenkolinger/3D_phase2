@@ -113,6 +113,7 @@ def view_coverage(pose, heightfield: Callable[[float, float], Optional[float]],
     half_v = math.atan(math.tan(half_h) * height_px / width_px)
 
     def yaw_rotate(v):
+        """`v` rotated by `yaw` (the enclosing pose's own yaw_deg, in radians) about world Z."""
         return (v[0] * math.cos(yaw) - v[1] * math.sin(yaw),
                v[0] * math.sin(yaw) + v[1] * math.cos(yaw), v[2])
 

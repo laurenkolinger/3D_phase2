@@ -113,6 +113,39 @@ ORBIT_DOWN_YAW_BLEND_FRACTION = 0.12
 # radius, height and pitch, before the 360-degree sweep itself begins.
 ORBIT_AROUND_EASE_FRACTION = 0.15
 
+# Beat 6's own ease-in travels from traverse_start to orbit_entry, both on the straight line
+# through centre_world that near_world, far_world and orbit_entry all share by construction (see
+# _Geometry: orbit_entry sits at angle_to_near_deg, the angle to near_world, so it is on that same
+# line), so the correct look-at-centre yaw is one constant value for the whole ease-in, not
+# something to approach gradually. Only a short leading fraction still blends away from
+# nadir_yaw_deg, matching beat 5's own ending orientation at s=0 for continuity (pitch is 90 there
+# too, so yaw still means screen rotation, not look direction, for an instant). Spreading that
+# blend across the whole ease-in, as an earlier version of this module did, swung yaw up to 135
+# degrees off the correct angle at mid-ease-in and put the model out of frame entirely (a real
+# rendered frame, T20261104-171356, round 6, confirmed directly against this module's own numbers
+# before any render: centre_world fell outside the camera's own field of view from s=0.26 to
+# s=0.67 of the ease-in).
+ORBIT_ENTRY_YAW_BLEND_FRACTION = 0.12
+
+# Beat 7's own zoom-out travels from orbit_entry to centre_world in a straight line, so the
+# correct look-at-centre yaw is similarly one constant value for almost the whole beat; only a
+# short trailing fraction blends toward nadir_yaw_deg, for continuity with the loop's own closing
+# pose (pitch 90 there, where a look-at vector is undefined anyway: position reaches centre_world
+# exactly as v reaches 1). The same mid-beat framing defect as ORBIT_ENTRY_YAW_BLEND_FRACTION's
+# own docstring describes, confirmed the same way, for v from about 0.35 to 0.68.
+ZOOM_RETURN_YAW_BLEND_FRACTION = 0.12
+
+# Even with yaw exactly correct throughout (ORBIT_ENTRY_YAW_BLEND_FRACTION above), centre_world
+# still fell just outside the camera's own vertical field of view early in beat 6's ease-in
+# (confirmed directly against this module's own numbers, holding yaw at the ideal value and
+# sweeping pitch alone): position moves toward orbit_entry, offsetting further from centre_world,
+# faster than a plain lerp(90, ORBIT_PITCH_DEG, s) tilts the camera down to compensate. Raising s
+# to this power before that lerp (s stays in [0, 1], so both ends are untouched: still exactly 90
+# at s=0, still exactly ORBIT_PITCH_DEG at s=1) makes pitch leave 90 sooner without changing either
+# endpoint, which closed the gap with comfortable margin (worst case 13.1 degrees of the 18.7
+# available, versus 19.5, over budget, at the plain linear lerp this replaces).
+ORBIT_ENTRY_PITCH_EASE_POWER = 0.6
+
 MIN_HEIGHT_ABOVE_TOP_M = 0.35  # an absolute floor, so a very short transect never asks for a height
                               # below what is physically sensible regardless of how small long_extent is
 
@@ -177,6 +210,31 @@ def _lerp(a: float, b: float, frac: float) -> float:
 def _lerp_point(a: tuple, b: tuple, frac: float) -> tuple:
     """The (x, y) point between `a` and `b` at `frac` (0 to 1), each axis independently."""
     return _lerp(a[0], b[0], frac), _lerp(a[1], b[1], frac)
+
+
+def _lerp_angle_deg(a_deg: float, b_deg: float, frac: float) -> float:
+    """The angle from `a_deg` toward `b_deg` at `frac` (0 to 1), always the short way around the
+    circle (at most 180 degrees of travel), never a plain numeric lerp on the two raw degree
+    values. Needed because two yaw values that are the same direction, or nearly so, can still be
+    far apart as plain numbers (179 and -179 are 2 degrees apart as angles, 358 as numbers); a
+    plain `_lerp` swings the long way around in that case. Found as a real, measured defect
+    (T20261104-171356, round 6): beat 6's own leading yaw blend, fixed to a short fraction of the
+    ease-in by ORBIT_ENTRY_YAW_BLEND_FRACTION, still swung through 90 and 0 degrees on its way
+    from nadir_yaw_deg to the correct look-at angle, taking centre_world outside the camera's own
+    field of view for part of that short span, confirmed directly against this module's own
+    numbers (a 270-degree swing where the short way around is only 90).
+
+    frac=0 and frac=1 return `a_deg` and `b_deg` exactly (never a wrapped equivalent such as
+    -180.0 for 180.0): the two are the same angle for any sin/cos use, but not the same float, and
+    this module's own loop-closure contract (the pose at t=0 equals the pose at
+    TOTAL_DURATION_S exactly) compares CameraPose3D fields with plain equality.
+    """
+    if frac <= 0.0:
+        return a_deg
+    if frac >= 1.0:
+        return b_deg
+    delta = (b_deg - a_deg + 180.0) % 360.0 - 180.0
+    return a_deg + delta * frac
 
 
 def _yaw_facing(dx: float, dy: float) -> float:
@@ -339,7 +397,7 @@ def _pose_in_beats(t_s: float, geo: _Geometry) -> tuple:
         height = _lerp(overview_height, reef_eye_height, s)
         pitch = _lerp(TOPDOWN_PITCH_DEG, REEF_EYE_PITCH_DEG, s)
         if s < ORBIT_DOWN_YAW_BLEND_FRACTION:
-            yaw = _lerp(start_pose[3], _yaw_look_at(position, geo.center_world),
+            yaw = _lerp_angle_deg(start_pose[3], _yaw_look_at(position, geo.center_world),
                        s / ORBIT_DOWN_YAW_BLEND_FRACTION)
         else:
             yaw = _yaw_look_at(position, geo.center_world)
@@ -359,7 +417,7 @@ def _pose_in_beats(t_s: float, geo: _Geometry) -> tuple:
         s = ease_in_out((t_s - _T3) / FLY_UP_S)
         height = _lerp(reef_eye_height, topdown_pass_height, s)
         pitch = _lerp(REEF_EYE_PITCH_DEG, TOPDOWN_PITCH_DEG, s)
-        yaw = _lerp(_yaw_facing(*geo.direction), geo.nadir_yaw_deg, s)
+        yaw = _lerp_angle_deg(_yaw_facing(*geo.direction), geo.nadir_yaw_deg, s)
         return traverse_end, height, pitch, yaw
 
     # (5) a second top-down pass, back along the length: nadir_yaw_deg throughout, so the transect
@@ -373,22 +431,24 @@ def _pose_in_beats(t_s: float, geo: _Geometry) -> tuple:
 
     # (6) one orbit around the whole model, oblique, looking down: a short ease into the orbit's
     # own fixed radius, height and pitch, then a full 360-degree sweep back to the same angle. The
-    # ease-in's own yaw is interpolated directly from nadir_yaw_deg (beat 5's own ending
-    # orientation) to the sweep phase's own starting look-at value, the same reasoning as beats 2
-    # and 7: this connector briefly passes through pitch 90 (TOPDOWN_PITCH_DEG), where yaw means
-    # screen orientation, not a look-at direction, so a look-at vector here does not describe the
-    # same thing nadir_yaw_deg does and the two do not agree on their own. The sweep phase itself
-    # (u at or past ORBIT_AROUND_EASE_FRACTION), the part of this beat Lauren approved unchanged,
-    # keeps its own look-at-centre yaw exactly as before.
+    # ease-in's own yaw holds one constant look-at-centre value (see ORBIT_ENTRY_YAW_BLEND_FRACTION)
+    # for nearly the whole span, blending away from nadir_yaw_deg only in a short leading fraction,
+    # for continuity with beat 5's own ending orientation at s=0. The sweep phase itself (u at or
+    # past ORBIT_AROUND_EASE_FRACTION), the part of this beat Lauren approved unchanged, keeps its
+    # own look-at-centre yaw exactly as before.
     if t_s <= _T6:
         u = (t_s - _T5) / ORBIT_AROUND_S
         orbit_entry = geo.orbit_point(geo.angle_to_near_deg, orbit_radius)
+        entry_look_at_yaw = _yaw_look_at(orbit_entry, geo.center_world)
         if u < ORBIT_AROUND_EASE_FRACTION:
             s = ease_in_out(u / ORBIT_AROUND_EASE_FRACTION)
             position = _lerp_point(traverse_start, orbit_entry, s)
             height = _lerp(topdown_pass_height, orbit_height, s)
-            pitch = _lerp(TOPDOWN_PITCH_DEG, ORBIT_PITCH_DEG, s)
-            yaw = _lerp(geo.nadir_yaw_deg, _yaw_look_at(orbit_entry, geo.center_world), s)
+            pitch = _lerp(TOPDOWN_PITCH_DEG, ORBIT_PITCH_DEG, s ** ORBIT_ENTRY_PITCH_EASE_POWER)
+            if s < ORBIT_ENTRY_YAW_BLEND_FRACTION:
+                yaw = _lerp_angle_deg(geo.nadir_yaw_deg, entry_look_at_yaw, s / ORBIT_ENTRY_YAW_BLEND_FRACTION)
+            else:
+                yaw = entry_look_at_yaw
         else:
             sweep = (u - ORBIT_AROUND_EASE_FRACTION) / (1.0 - ORBIT_AROUND_EASE_FRACTION)
             angle = geo.angle_to_near_deg + 360.0 * sweep
@@ -397,15 +457,23 @@ def _pose_in_beats(t_s: float, geo: _Geometry) -> tuple:
             yaw = _yaw_look_at(position, geo.center_world)
         return position, height, pitch, yaw
 
-    # (7) zoom out and ease back to the exact start pose, so the loop closes. Yaw, for the same
-    # reason as beat 2, is interpolated directly rather than looked at: position approaches
-    # centre_world exactly as v approaches 1, where a look-at vector is not well-defined.
+    # (7) zoom out and ease back to the exact start pose, so the loop closes. Position travels in
+    # a straight line from orbit_entry to centre_world, so the correct look-at-centre yaw is one
+    # constant value (entry_look_at_yaw) for nearly the whole beat; only a short trailing fraction
+    # blends toward nadir_yaw_deg (see ZOOM_RETURN_YAW_BLEND_FRACTION), for continuity with the
+    # loop's own closing pose, where position reaches centre_world exactly and a look-at vector is
+    # no longer well-defined.
     orbit_entry = geo.orbit_point(geo.angle_to_near_deg, orbit_radius)
+    entry_look_at_yaw = _yaw_look_at(orbit_entry, geo.center_world)
     v = ease_in_out(min(1.0, (t_s - _T6) / ZOOM_RETURN_S))
     position = _lerp_point(orbit_entry, geo.center_world, v)
     height = _lerp(orbit_height, overview_height, v)
     pitch = _lerp(ORBIT_PITCH_DEG, TOPDOWN_PITCH_DEG, v)
-    yaw = _lerp(_yaw_look_at(orbit_entry, geo.center_world), start_pose[3], v)
+    blend_start = 1.0 - ZOOM_RETURN_YAW_BLEND_FRACTION
+    if v < blend_start:
+        yaw = entry_look_at_yaw
+    else:
+        yaw = _lerp_angle_deg(entry_look_at_yaw, start_pose[3], (v - blend_start) / ZOOM_RETURN_YAW_BLEND_FRACTION)
     return position, height, pitch, yaw
 
 

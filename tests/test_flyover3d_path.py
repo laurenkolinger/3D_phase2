@@ -132,6 +132,64 @@ class TestGeometry:
         assert math.isfinite(geo.direction[0]) and math.isfinite(geo.direction[1])
 
 
+class TestNadirYawReadsLeftToRight:
+    """Lauren watched the first preview and called out the one thing wrong with it
+    (T20261104-171356, 21:30 AST, round 4): "the top down pass should be from left to
+    right.... not vertically." nadir_yaw_deg is the fix: the one yaw every straight-down
+    moment uses, so the transect runs horizontally and the pass's own travel (traverse_end
+    toward traverse_start, i.e. far_world toward near_world) reads left to right on screen."""
+
+    @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
+    def test_screen_right_at_nadir_matches_the_passs_own_travel_direction(self, bbox):
+        """At pitch 90 there is no pitch rotation (blender_flyover_render._apply_pose rotates
+        90 - pitch_deg about local X, zero here), so yaw alone sets screen orientation: the
+        camera's own local +X (screen right), rotated by yaw about world Z, lands at world
+        (cos(yaw), sin(yaw)). The top-down pass (beat 5) travels from traverse_end toward
+        traverse_start, i.e. far_world toward near_world; for it to read left to right, that
+        travel direction must equal screen-right, not point away from it."""
+        bbox_min, bbox_max = bbox
+        geo = fp._Geometry(bbox_min, bbox_max)
+        yaw = geo.nadir_yaw_deg
+        screen_right = (math.cos(math.radians(yaw)), math.sin(math.radians(yaw)))
+        travel_x = geo.near_world[0] - geo.far_world[0]
+        travel_y = geo.near_world[1] - geo.far_world[1]
+        travel_len = math.hypot(travel_x, travel_y)
+        travel_unit = (travel_x / travel_len, travel_y / travel_len)
+        assert screen_right == pytest.approx(travel_unit, abs=1e-9)
+
+    @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
+    def test_the_actual_topdown_pass_pose_carries_this_yaw(self, bbox):
+        """Not just the geometry property in isolation: the real pose beat 5 (the top-down
+        pass itself) hands the renderer, at a time strictly inside it, carries nadir_yaw_deg."""
+        bbox_min, bbox_max = bbox
+        geo = fp._Geometry(bbox_min, bbox_max)
+        t_mid_pass = (fp._T4 + fp._T5) / 2.0
+        pose = fp.camera_pose_at(t_mid_pass, bbox_min, bbox_max)
+        assert pose.pitch_deg == pytest.approx(fp.TOPDOWN_PITCH_DEG)
+        assert pose.yaw_deg == pytest.approx(geo.nadir_yaw_deg)
+
+    @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
+    def test_start_and_loop_close_pose_also_carry_this_yaw(self, bbox):
+        """Beat 1's opening whole-model frame and beat 7's closing one are nadir too, so they
+        must already be horizontal, not just the pass partway through the loop."""
+        bbox_min, bbox_max = bbox
+        geo = fp._Geometry(bbox_min, bbox_max)
+        start = fp.camera_pose_at(0.0, bbox_min, bbox_max)
+        end = fp.camera_pose_at(fp.TOTAL_DURATION_S, bbox_min, bbox_max)
+        assert start.yaw_deg == pytest.approx(geo.nadir_yaw_deg)
+        assert end.yaw_deg == pytest.approx(geo.nadir_yaw_deg)
+
+    def test_a_concrete_real_shaped_bbox_regression(self):
+        """COMPACT_BBOX is shaped like the real MRS_T1_2023ann survey (long axis is X, near_world
+        the lower-X end). Pin the actual number so a future change to nadir_yaw_deg's own formula
+        has to fail a concrete assertion, not just an abstract property."""
+        geo = fp._Geometry(*COMPACT_BBOX)
+        assert geo.direction == pytest.approx((1.0, 0.0))
+        assert geo.nadir_yaw_deg == pytest.approx(180.0)
+        pose = fp.camera_pose_at(0.0, *COMPACT_BBOX)
+        assert pose.yaw_deg == pytest.approx(180.0)
+
+
 class TestLoopCloses:
     """Lauren's ruling: "zoom out and return to the exact start pose... so it can loop seamless"."""
 
@@ -347,3 +405,87 @@ class TestOrbitAroundIsAFullCircle:
         relative = sorted((a - angles[0]) % 360.0 for a in angles)
         quadrants_hit = {int(r // 90) for r in relative}
         assert quadrants_hit == {0, 1, 2, 3}
+
+
+def _camera_basis(pose: fp.CameraPose3D) -> tuple:
+    """(forward, right, up), each a world (x, y, z) unit-ish vector, matching
+    blender_flyover_render._apply_pose's own convention exactly: pitch about local X by
+    90 - pitch_deg (camera-default forward (0, 0, -1) and up (0, 1, 0), right (1, 0, 0), local X
+    is the rotation axis so right is untouched by it), then yaw about world Z."""
+    theta = math.radians(90.0 - pose.pitch_deg)
+    yaw = math.radians(pose.yaw_deg)
+    forward_pitched = (0.0, math.sin(theta), -math.cos(theta))
+    up_pitched = (0.0, math.cos(theta), math.sin(theta))
+    right_pitched = (1.0, 0.0, 0.0)
+
+    def yaw_rotate(v):
+        return (v[0] * math.cos(yaw) - v[1] * math.sin(yaw),
+                v[0] * math.sin(yaw) + v[1] * math.cos(yaw), v[2])
+
+    return yaw_rotate(forward_pitched), yaw_rotate(right_pitched), yaw_rotate(up_pitched)
+
+
+def _target_in_view(pose: fp.CameraPose3D, target: tuple, width_px: int, height_px: int) -> bool:
+    """Whether `target` (a world (x, y, z) point) falls inside `pose`'s own view frustum, at
+    flyover3d_path.CAMERA_FOV_DEG on the wider (width_px) side, the same sensor-fit convention
+    ground_sampling_distance_m already documents."""
+    forward, right, up = _camera_basis(pose)
+    d = (target[0] - pose.x, target[1] - pose.y, target[2] - pose.z)
+    along_forward = d[0] * forward[0] + d[1] * forward[1] + d[2] * forward[2]
+    if along_forward <= 0.0:
+        return False
+    along_right = d[0] * right[0] + d[1] * right[1] + d[2] * right[2]
+    along_up = d[0] * up[0] + d[1] * up[1] + d[2] * up[2]
+    half_h_fov_deg = fp.CAMERA_FOV_DEG / 2.0
+    half_v_fov_deg = math.degrees(math.atan(math.tan(math.radians(half_h_fov_deg)) * height_px / width_px))
+    right_off_deg = math.degrees(math.atan2(along_right, along_forward))
+    up_off_deg = math.degrees(math.atan2(along_up, along_forward))
+    return abs(right_off_deg) <= half_h_fov_deg and abs(up_off_deg) <= half_v_fov_deg
+
+
+class TestOrbitAndZoomOutKeepTheModelCentred:
+    """Lauren watched preview2 and called out the orbit and the zoom-out (T20261104-171356,
+    round 6, after 8-second sampling): frames there were "black or nearly empty", the camera
+    "looks past it or sits too far". The ruling: the model's own bounding-box centre stays in the
+    frame centre, and the model fills at least half the frame, through the whole orbit (beat 6)
+    and zoom-out (beat 7). Checked by projecting the real centre into the real camera frustum
+    built the same way blender_flyover_render._apply_pose builds it (pitch about local X, then
+    yaw about world Z), not by trusting the path geometry's own intent."""
+
+    WIDTH_PX, HEIGHT_PX = 960, 540  # the preview's own resolution; the frustum's shape (the FOV
+    # split between width and height) is the same at any resolution sharing this aspect ratio,
+    # including the 1920x1080 production render.
+
+    @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
+    def test_every_sampled_pose_in_the_orbit_and_zoom_out_keeps_the_centre_in_view(self, bbox):
+        bbox_min, bbox_max = bbox
+        geo = fp._Geometry(bbox_min, bbox_max)
+        target = (geo.center_world[0], geo.center_world[1], (bbox_min[2] + bbox_max[2]) / 2.0)
+        n_samples = 400  # about one sample per 33ms of real time across the two beats combined
+        failures = []
+        for i in range(n_samples + 1):
+            t = fp._T5 + (fp.TOTAL_DURATION_S - fp._T5) * i / n_samples
+            pose = fp.camera_pose_at(t, bbox_min, bbox_max)
+            if not _target_in_view(pose, target, self.WIDTH_PX, self.HEIGHT_PX):
+                failures.append(round(t, 2))
+        assert not failures, f"centre_world left the frame at t={failures}"
+
+    @pytest.mark.parametrize("bbox", REALISTIC_BBOXES)
+    def test_the_model_fills_at_least_half_the_frame_through_the_orbit_and_zoom_out(self, bbox):
+        """Half the frame's own width, in ground metres at the camera's own slant range, is the
+        model's long_extent or more: the same "how big does the subject read" question as
+        ground_sampling_distance_m answers for the top-down beats, asked here at an oblique angle
+        too, where the slant range (not the vertical height alone) sets the scale."""
+        bbox_min, bbox_max = bbox
+        geo = fp._Geometry(bbox_min, bbox_max)
+        half_h_fov = math.radians(fp.CAMERA_FOV_DEG) / 2.0
+        n_samples = 400
+        worst_fraction = math.inf
+        for i in range(n_samples + 1):
+            t = fp._T5 + (fp.TOTAL_DURATION_S - fp._T5) * i / n_samples
+            pose = fp.camera_pose_at(t, bbox_min, bbox_max)
+            dx, dy = geo.center_world[0] - pose.x, geo.center_world[1] - pose.y
+            slant_range = math.hypot(math.hypot(dx, dy), pose.height_above_top_m)
+            frame_width_m = 2.0 * slant_range * math.tan(half_h_fov)
+            worst_fraction = min(worst_fraction, geo.long_extent / frame_width_m)
+        assert worst_fraction >= 0.5, f"the model spans only {worst_fraction:.2f} of the frame width at its worst point"

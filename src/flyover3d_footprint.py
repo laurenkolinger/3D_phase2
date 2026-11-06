@@ -214,6 +214,43 @@ def _largest_rectangle_in_histogram(heights: Sequence[int]) -> Tuple[int, Tuple[
     return best_area, best
 
 
+def occupancy_bounding_box(occupancy_grid: Sequence[Sequence[bool]]) -> Tuple[int, int, int, int]:
+    """(row_start, row_end, col_start, col_end), each end exclusive: the smallest axis-aligned box
+    containing every True cell in `occupancy_grid`.
+
+    Unlike largest_occupied_rectangle, a cell inside this box need not itself be True: a ragged
+    edge or an internal hole stays inside the box, only the box's own four edges are pulled in to
+    the occupied region's own true outer extent (Lauren, round 10: "the entire length of the
+    transect has to fit in the horizontal width of the frame... take that length from the
+    occupancy extent, not the band"; the band is largest_occupied_rectangle's own conservative,
+    fully-solid subset, too small for "the whole model fits in one frame").
+
+    Returns (0, 0, 0, 0) when no cell at all is occupied.
+
+    Raises:
+        ValueError: an empty grid, or rows of inconsistent width.
+
+    Example:
+        >>> occupancy_bounding_box([[False, False], [False, True]])
+        (1, 2, 1, 2)
+        >>> occupancy_bounding_box([[False, False], [False, False]])
+        (0, 0, 0, 0)
+    """
+    n_rows = len(occupancy_grid)
+    if n_rows == 0:
+        raise ValueError("an empty occupancy grid has no bounding box")
+    n_cols = len(occupancy_grid[0])
+    if n_cols == 0:
+        raise ValueError("an occupancy grid with zero-width rows has no bounding box")
+    if any(len(row) != n_cols for row in occupancy_grid):
+        raise ValueError("every row of an occupancy grid must have the same width")
+    occupied_rows = [r for r in range(n_rows) if any(occupancy_grid[r])]
+    if not occupied_rows:
+        return (0, 0, 0, 0)
+    occupied_cols = [c for c in range(n_cols) if any(occupancy_grid[r][c] for r in range(n_rows))]
+    return occupied_rows[0], occupied_rows[-1] + 1, occupied_cols[0], occupied_cols[-1] + 1
+
+
 def largest_occupied_rectangle(occupancy_grid: Sequence[Sequence[bool]]) -> Tuple[int, int, int, int]:
     """(row_start, row_end, col_start, col_end), each end exclusive: the largest axis-aligned
     rectangle of entirely-True cells in `occupancy_grid`, found by applying the classic "largest

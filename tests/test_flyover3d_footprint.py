@@ -226,3 +226,57 @@ class TestLargestOccupiedRectangle:
         row_start, row_end, col_start, col_end = fp.largest_occupied_rectangle(grid)
         assert (row_end - row_start) * (col_end - col_start) == 9
         assert (row_start, row_end, col_start, col_end) == (0, 3, 0, 3)
+
+
+class TestOccupancyBoundingBox:
+    """occupancy_bounding_box (round 10, Lauren: "the entire length of the transect has to fit in
+    the horizontal width of the frame... take that length from the occupancy extent, not the
+    band"): the outer box of every True cell, unlike largest_occupied_rectangle a ragged edge or
+    an internal hole stays inside it rather than excluding it."""
+
+    def test_a_fully_occupied_grid_is_the_whole_grid(self):
+        grid = [[True] * 6 for _ in range(4)]
+        assert fp.occupancy_bounding_box(grid) == (0, 4, 0, 6)
+
+    def test_an_empty_grid_returns_an_all_zero_box(self):
+        grid = [[False] * 5 for _ in range(5)]
+        assert fp.occupancy_bounding_box(grid) == (0, 0, 0, 0)
+
+    def test_a_single_occupied_cell_is_a_one_by_one_box(self):
+        grid = [[False, False, False], [False, True, False], [False, False, False]]
+        assert fp.occupancy_bounding_box(grid) == (1, 2, 1, 2)
+
+    def test_an_internal_hole_stays_inside_the_box_unlike_the_largest_rectangle(self):
+        """A single False cell in the middle of an otherwise solid grid still leaves the bounding
+        box as the whole grid (the hole is inside it, not excluded), where
+        largest_occupied_rectangle would instead report a smaller, hole-free rectangle."""
+        grid = [[True, True, True], [True, False, True], [True, True, True]]
+        assert fp.occupancy_bounding_box(grid) == (0, 3, 0, 3)
+        assert fp.largest_occupied_rectangle(grid) != (0, 3, 0, 3)
+
+    def test_a_ragged_edge_is_included_unlike_the_largest_rectangle(self):
+        """A single stray cell well outside an otherwise compact block still pulls the bounding
+        box out to include it, where largest_occupied_rectangle would stay with the compact,
+        fully-solid block alone."""
+        n_rows, n_cols = 5, 10
+        grid = [[False] * n_cols for _ in range(n_rows)]
+        for r in range(1, 4):
+            for c in range(1, 4):
+                grid[r][c] = True
+        grid[0][9] = True  # one stray cell, far from the solid block
+        assert fp.occupancy_bounding_box(grid) == (0, 4, 1, 10)
+        rect = fp.largest_occupied_rectangle(grid)
+        assert rect == (1, 4, 1, 4)
+
+    def test_two_separate_blocks_the_box_spans_both(self):
+        n_rows, n_cols = 10, 10
+        grid = [[False] * n_cols for _ in range(n_rows)]
+        grid[0][0] = True
+        grid[9][9] = True
+        assert fp.occupancy_bounding_box(grid) == (0, 10, 0, 10)
+
+    def test_rejects_an_empty_grid_and_uneven_rows(self):
+        with pytest.raises(ValueError):
+            fp.occupancy_bounding_box([])
+        with pytest.raises(ValueError):
+            fp.occupancy_bounding_box([[True, True], [True]])

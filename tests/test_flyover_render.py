@@ -81,7 +81,8 @@ def make_ortho(path: Path, width: int = 20, height: int = 10) -> None:
 def fake_blender(tmp_path: Path, name: str = "fake_blender.py", frames_rendered: int = None,
                  exit_code: int = 0, write_result: bool = True, sleep_s: float = 0.0,
                  bbox_min=(0.0, 0.0, 0.0), bbox_max=(1.0, 1.0, 0.2), band=None, z_top=None,
-                 z_bot=None, frame_step: int = 1, capture_env_path: Path = None) -> str:
+                 z_bot=None, occupancy_extent=None, frame_step: int = 1,
+                 capture_env_path: Path = None) -> str:
     """A stand-in for /snap/bin/blender: parses --frames-dir/--width/--height/--frame-step out of
     its own argv (everything blender_flyover_render.py would otherwise read after Blender's own
     "--"), writes `frames_rendered` (default: however many indices a full-length, `frame_step`-
@@ -96,9 +97,11 @@ def fake_blender(tmp_path: Path, name: str = "fake_blender.py", frames_rendered:
     test can check what _run_blender_render actually started the process with, not just what its
     own command-building logic intended to pass.
 
-    `band`, `z_top` and `z_bot` default to a sensible band derived from `bbox_min`/`bbox_max`
-    (round 9's own real RESULT shape), not a bare bounding box: the real blender_flyover_render.py
-    always reports all five.
+    `band`, `z_top`, `z_bot` and `occupancy_extent` default to sensible values derived from
+    `bbox_min`/`bbox_max` (round 10's own real RESULT shape), not a bare bounding box: the real
+    blender_flyover_render.py always reports all six. `occupancy_extent` defaults to `band` itself
+    widened by 0.05 m on every side (band is always a tighter subset of it, BAND_SHRINK_M, in the
+    real pipeline); a test that cares about the two differing more than that passes its own.
     """
     if band is None:
         band = (bbox_min[0], bbox_max[0], bbox_min[1], bbox_max[1])
@@ -106,6 +109,8 @@ def fake_blender(tmp_path: Path, name: str = "fake_blender.py", frames_rendered:
         z_top = bbox_max[2]
     if z_bot is None:
         z_bot = bbox_min[2] - 0.1
+    if occupancy_extent is None:
+        occupancy_extent = (band[0] - 0.05, band[1] + 0.05, band[2] - 0.05, band[3] + 0.05)
     from PIL import Image
     path = tmp_path / name
     expected = (len(range(0, flyover3d_path.TOTAL_FRAMES, frame_step)) if frames_rendered is None
@@ -134,7 +139,8 @@ def fake_blender(tmp_path: Path, name: str = "fake_blender.py", frames_rendered:
     if write_result:
         body += (f"print('RESULT ' + json.dumps({{'bbox_min': {list(bbox_min)!r}, "
                 f"'bbox_max': {list(bbox_max)!r}, 'band': {list(band)!r}, 'z_top': {z_top!r}, "
-                f"'z_bot': {z_bot!r}, 'frames_rendered': {expected}}}))\n")
+                f"'z_bot': {z_bot!r}, 'occupancy_extent': {list(occupancy_extent)!r}, "
+                f"'frames_rendered': {expected}}}))\n")
     else:
         body += "print('blender crashed before writing a RESULT line', file=sys.stderr)\n"
     body += f"sys.exit({exit_code})\n"

@@ -134,6 +134,95 @@ DISTANCE_BISECTION_TOLERANCE_M = 0.01    # same, for the distance search
 PITCH_SMOOTH_WINDOW_FRAMES = 31          # about a second at FPS (30): see smooth_safety_bound
 DISTANCE_SMOOTH_WINDOW_FRAMES = 31
 
+KEYFRAME_SPACING_S = 1.0  # how densely the designed shape below is sampled into keyframes for the
+                         # periodic spline: fine enough for visual smoothness, coarse enough that
+                         # the spline's own O(n^3) solve stays fast (a few dozen keyframes), and,
+                         # above all, UNIFORM. A sparse set of keyframes at only the beats' own
+                         # logical transition points, tried first, left some neighbouring
+                         # intervals twenty times the width of others (the orbit's own dense
+                         # sweep beside the traverse's own long, slow glide), which a natural
+                         # cubic spline answered with real, measured instability: yaw diverging
+                         # into the thousands of degrees within half a second of the loop's own
+                         # start. Sampling the SAME designed shape at one uniform rate instead
+                         # keeps every interval close to this one width, however long or short the
+                         # beat it falls in, and the instability was gone the moment it did.
+KEYFRAME_SETTLE_S = 1.5  # how long the designed shape holds the hold's own exact values, flat,
+                         # just after leaving it and just before returning to it (see the settle
+                         # segments in _flight_keyframes's own docstring): small next to any
+                         # beat's own duration (5 to 20 s), so it does not change the pacing Lauren
+                         # approved in any way a person would notice.
+ZOOM_SETTLE_S = 1.0  # round 10: a second, shorter settle, at (hold_yaw, 90 degrees, d_topdown),
+                     # between early zoom return's own end and late zoom return's own real climb
+                     # to the contain-fit hold distance (see f5b and f5c in _flight_keyframes's own
+                     # body): the same fix as KEYFRAME_SETTLE_S, for the same reason, at a second
+                     # boundary round 10 adds.
+MIN_SAMPLES_PER_SEGMENT = 4  # every segment, however short, gets at least this many keyframes:
+                            # see n_samples's own comment in _flight_keyframes for why a short,
+                            # two-keyframe segment is not enough on its own to hold a shape flat.
+
+# -- round 10 (Lauren, relayed by the coordinator): the hold and the end-on view show the WHOLE ---
+# model, not only the band's own safe, solid subset, so the frame outside the model's own outline
+# may show background there and only there: "the entire length of the transect has to fit in the
+# horizontal width of the frame... the hold and loop frame must show the whole model in one frame:
+# a contain fit... there can be black space on top and bottom, but the full width needs to be
+# shown" (the hold); "the camera moves down and toward the left (start) end while turning to look
+# along the length. It arrives at an end-on view... in which the whole transect recedes from the
+# bottom edge of the frame to its far end near the top, centred, as large as possible while every
+# part stays in frame" (the new second beat, replacing the spiral orbit-down). Every other frame
+# keeps the band-based provably-full rule unchanged.
+CONTAIN_FIT_MARGIN_FRACTION = 0.02  # "the 2 percent margin": both the hold's contain fit and the
+                                    # end-on view's own framing keep this much clear room, as a
+                                    # fraction of the extent or of the frame (see each use site)
+END_ON_FAR_TOP_FRACTION = 0.15  # "its far end within the top 15 percent"
+END_ON_BACK_HEIGHT_FRACTION = 0.18  # the end-on view's own initial back-distance and height above
+                                    # z_top, both this fraction of the occupancy extent's own long
+                                    # axis (a roughly 45-degree behind-and-above vantage: back and
+                                    # height start equal). Only the INITIAL ratio of the two, not
+                                    # their absolute size: _solve_end_on_pose's own two-step
+                                    # bisection (pitch, then one scale factor) finds the exact
+                                    # camera placement regardless, proven directly (the near end's
+                                    # own screen position depends only on the RATIO of height to
+                                    # back-distance, which scaling the two together never changes).
+                                    # This only shapes the shot's own general character.
+END_ON_PITCH_BISECTION_TOLERANCE_DEG = 0.01
+END_ON_SCALE_BISECTION_TOLERANCE = 0.0001  # a unitless scale factor's own tolerance
+END_ON_SCALE_SEARCH_MIN = 1e-6  # the end-on pose solver's own scale-factor bisection bracket:
+END_ON_SCALE_SEARCH_MAX = 1.0e4  # wide enough that the true root is never missed on any real or
+                                 # synthetic survey tested (a 1-to-20000 ratio of long axis to
+                                 # camera offset), yet the bisection still converges in under 40 steps
+END_ON_FIT_TOLERANCE = 0.005  # how far outside its own exact target (on a -1 to 1 screen scale)
+                              # end_on_view_is_fit still accepts the near or far end landing:
+                              # _solve_end_on_pose's own two bisections, at their tolerances above,
+                              # measured directly to leave a residual under 1e-4 on a real survey
+                              # shape, so this is generous headroom, not a loosened requirement
+
+EARLY_TRAVERSE_FRACTION = 0.3  # the first this-much of TRAVERSE_S eases from the end-on view to
+                               # reef eye level (Lauren: "The traverse then glides forward along
+                               # the full length to the far end, descending smoothly to reef eye
+                               # level"); the remainder holds reef eye level exactly as round 9's
+                               # own traverse always did. Exempt from the full-frame rule until
+                               # this segment's own end, verified (TestEarlyTraverseReachesFull)
+                               # to already be provably full there on every band tested, since it
+                               # lands precisely on round 9's own already-proven reef-eye keyframe.
+LATE_ZOOM_RETURN_FRACTION = 0.3  # the last this-much of ZOOM_RETURN_S eases from an ordinary,
+                                 # still provably-full point on the original zoom-out curve to the
+                                 # new contain-fit hold (Lauren: "the zoom return as it arrives at
+                                 # the hold"); the remainder behaves exactly as round 9's own zoom
+                                 # return always did. Exempt from the full-frame rule from this
+                                 # segment's own start.
+
+# Flight-relative (offset from TOPDOWN_START_S) boundaries of the whole-model frame family: both
+# pure durations, not dependent on any one survey's own geometry, so they are module constants,
+# not something _flight_keyframes recomputes per survey. See _is_exempt_offset's own docstring.
+# LATE_EXEMPT_START_S mirrors _flight_keyframes's own f5b exactly: late zoom return's real span is
+# counted back from the settle-into-hold segment (FLIGHT_DURATION_S minus KEYFRAME_SETTLE_S), not
+# from FLIGHT_DURATION_S itself, or the settle segment's own KEYFRAME_SETTLE_S eats into the
+# fraction LATE_ZOOM_RETURN_FRACTION promises, leaving less real transition time than intended
+# (confirmed directly: counted from FLIGHT_DURATION_S, the distance transition from d_topdown to
+# d_contain was squeezed into 0.68 s instead of 2.18 s, a measured 19 m/s smoothness regression).
+EARLY_EXEMPT_END_S = ORBIT_DOWN_S + EARLY_TRAVERSE_FRACTION * TRAVERSE_S
+LATE_EXEMPT_START_S = FLIGHT_DURATION_S - KEYFRAME_SETTLE_S - LATE_ZOOM_RETURN_FRACTION * ZOOM_RETURN_S
+
 
 @dataclass(frozen=True)
 class CameraPose3D:
@@ -307,6 +396,34 @@ def frame_is_provably_full(x: float, y: float, z: float, yaw_deg: float, pitch_d
                 if not (x_min <= px <= x_max and y_min <= py <= y_max):
                     return False
     return True
+
+
+# -- the whole-model frame family: exempt from the rule above (Lauren, round 10) -----------------
+# "Exempt from the full-frame rule, with black allowed only outside the model's outline: the hold,
+# the move from the hold to the end-on view, the end-on view itself, and the start of the traverse
+# until the camera is low and close enough to be provably full, then the zoom return as it arrives
+# at the hold. Every other frame stays provably full." EARLY_EXEMPT_END_S and LATE_EXEMPT_START_S
+# (both pure durations, defined above, not dependent on any one survey) mark exactly where this
+# family's own two windows begin and end, in flight-relative time (t_s minus TOPDOWN_START_S).
+
+def _is_exempt_offset(offset_s: float) -> bool:
+    """True when flight-relative `offset_s` (t_s minus TOPDOWN_START_S, so 0 at the first flight
+    frame after the hold) falls inside the whole-model frame family's own two windows: before
+    EARLY_EXEMPT_END_S (settling out of the hold, descending to the end-on view, and the early,
+    still-descending part of the traverse) or at or after LATE_EXEMPT_START_S (the late part of
+    the zoom return and settling back into the hold)."""
+    return offset_s < EARLY_EXEMPT_END_S or offset_s >= LATE_EXEMPT_START_S
+
+
+def frame_is_exempt_from_full_frame_rule(t_s: float) -> bool:
+    """True when `t_s` (seconds into the flyover) falls inside round 10's own whole-model frame
+    family (the hold itself, plus the matching stretches at the start and end of the flight that
+    ease into and out of it), where frame_is_provably_full's rule does not apply and background
+    may show outside the model's own outline instead of across the whole frame.
+    """
+    if t_s <= TOPDOWN_START_S or t_s >= TOTAL_DURATION_S:
+        return True
+    return _is_exempt_offset(t_s - TOPDOWN_START_S)
 
 
 # -- smoothing a per-frame safety bound without ever losing the safety it guarantees -------------
@@ -535,8 +652,44 @@ class _PeriodicCubicSpline:
 
 # -- the band's own geometry: near/far ends, centre, short and long extents ----------------------
 
+def _extent_ends_and_extents(extent: Tuple[float, float, float, float], noun: str
+                             ) -> Tuple[Tuple[float, float], Tuple[float, float], float, float]:
+    """(near_world, far_world, short_extent, long_extent) for one (x_min, x_max, y_min, y_max)
+    `extent`, at its own cross-axis midpoint, by this module's one travel-direction rule: always
+    from the lower long-axis world coordinate toward the higher one (see this module's own
+    docstring, "Travel direction"). Shared by _Geometry (for the band and, separately, the
+    occupancy extent) and end_on_view_is_fit (which has no _Geometry of its own to read this
+    from, only a bare occupancy_extent tuple), so the one rule lives in one place.
+
+    Raises:
+        ValueError: `extent` has zero or negative width or height (`noun` names it in the
+            message, for example "a band" or "an occupancy extent").
+    """
+    x_min, x_max, y_min, y_max = extent
+    if x_max <= x_min or y_max <= y_min:
+        raise ValueError(f"{noun} must have positive width and height, got {extent!r}")
+    long_axis_is_x = (x_max - x_min) >= (y_max - y_min)
+    short_extent = (y_max - y_min) if long_axis_is_x else (x_max - x_min)
+    long_extent = (x_max - x_min) if long_axis_is_x else (y_max - y_min)
+    center_cross = (y_min + y_max) / 2.0 if long_axis_is_x else (x_min + x_max) / 2.0
+    if long_axis_is_x:
+        near_world, far_world = (x_min, center_cross), (x_max, center_cross)
+    else:
+        near_world, far_world = (center_cross, y_min), (center_cross, y_max)
+    return near_world, far_world, short_extent, long_extent
+
+
+def _unit_direction_between(near_world: Tuple[float, float], far_world: Tuple[float, float]
+                            ) -> Tuple[float, float]:
+    """The unit (x, y) vector from `near_world` to `far_world`."""
+    dx = far_world[0] - near_world[0]
+    dy = far_world[1] - near_world[1]
+    length = math.hypot(dx, dy)
+    return dx / length, dy / length
+
+
 class _Geometry:
-    """The one-time measurements a survey's own band gives the camera path.
+    """The one-time measurements a survey's own band AND occupancy extent give the camera path.
 
     Attributes:
         band: the (x_min, x_max, y_min, y_max) this _Geometry was built from.
@@ -546,51 +699,90 @@ class _Geometry:
             band's own cross-axis midpoint. near_world is always the lower coordinate on the long
             axis, far_world the higher one; every beat that moves along the band's own length
             goes from near_world toward far_world.
-        center_world: the long axis's own midpoint, at the cross axis's own midpoint: the point
-            the whole-model beats look at, and the point the orbit circles.
+        center_world: the long axis's own midpoint, at the cross axis's own midpoint.
         direction: the unit (x, y) vector from near_world to far_world.
+        occupancy_extent: the (x_min, x_max, y_min, y_max) this _Geometry was ALSO built from
+            (round 10): the real footprint's own full outer extent, ragged edges and internal
+            holes included, never shrunk the way the band is (flyover3d_footprint.
+            occupancy_bounding_box). Used only by the hold and the end-on view, the two moments
+            that show the whole model rather than only the band's own safe, solid subset.
+        occupancy_short_extent, occupancy_long_extent, occupancy_near_world, occupancy_far_world,
+        occupancy_center_world, occupancy_direction: occupancy_extent's own versions of this
+            class's band-based attributes above, by the same lower-to-higher-coordinate travel
+            rule (this module's one "start" rule, applied to occupancy_extent on its own terms,
+            independently of where the band's own near and far ends happen to fall).
     """
 
-    def __init__(self, band: Tuple[float, float, float, float]):
-        """Derives every measurement this module's beats need from `band` (x_min, x_max, y_min,
-        y_max): see this class's own docstring for what each one means.
+    def __init__(self, band: Tuple[float, float, float, float],
+                occupancy_extent: Tuple[float, float, float, float]):
+        """Derives every measurement this module's beats need from `band` and `occupancy_extent`
+        (each x_min, x_max, y_min, y_max): see this class's own docstring for what each one means.
 
         Raises:
-            ValueError: `band` has zero or negative width or height.
+            ValueError: `band` or `occupancy_extent` has zero or negative width or height.
         """
-        x_min, x_max, y_min, y_max = band
-        if x_max <= x_min or y_max <= y_min:
-            raise ValueError(f"a band must have positive width and height, got {band!r}")
         self.band = band
-        long_axis_is_x = (x_max - x_min) >= (y_max - y_min)
-        self.short_extent = (y_max - y_min) if long_axis_is_x else (x_max - x_min)
-        self.long_extent = (x_max - x_min) if long_axis_is_x else (y_max - y_min)
-        center_cross = (y_min + y_max) / 2.0 if long_axis_is_x else (x_min + x_max) / 2.0
-        if long_axis_is_x:
-            self.near_world, self.far_world = (x_min, center_cross), (x_max, center_cross)
-        else:
-            self.near_world, self.far_world = (center_cross, y_min), (center_cross, y_max)
+        self.near_world, self.far_world, self.short_extent, self.long_extent = (
+            _extent_ends_and_extents(band, "a band"))
         self.center_world = ((self.near_world[0] + self.far_world[0]) / 2.0,
                              (self.near_world[1] + self.far_world[1]) / 2.0)
-        dx = self.far_world[0] - self.near_world[0]
-        dy = self.far_world[1] - self.near_world[1]
-        self.direction = (dx / self.long_extent, dy / self.long_extent)
+        self.direction = _unit_direction_between(self.near_world, self.far_world)
+
+        self.occupancy_extent = occupancy_extent
+        (self.occupancy_near_world, self.occupancy_far_world, self.occupancy_short_extent,
+         self.occupancy_long_extent) = _extent_ends_and_extents(occupancy_extent, "an occupancy extent")
+        self.occupancy_center_world = (
+            (self.occupancy_near_world[0] + self.occupancy_far_world[0]) / 2.0,
+            (self.occupancy_near_world[1] + self.occupancy_far_world[1]) / 2.0)
+        self.occupancy_direction = _unit_direction_between(self.occupancy_near_world, self.occupancy_far_world)
 
     def along_world(self, frac: float) -> Tuple[float, float]:
         """The (x, y) point `frac` of the way from near_world to far_world (0 to 1, or beyond)."""
         return (self.near_world[0] + (self.far_world[0] - self.near_world[0]) * frac,
                self.near_world[1] + (self.far_world[1] - self.near_world[1]) * frac)
 
+    def occupancy_along_world(self, frac: float) -> Tuple[float, float]:
+        """The (x, y) point `frac` of the way from occupancy_near_world to occupancy_far_world (0
+        to 1, or beyond: round 10's end-on view sits behind the near end, at a negative frac)."""
+        return (self.occupancy_near_world[0]
+               + (self.occupancy_far_world[0] - self.occupancy_near_world[0]) * frac,
+               self.occupancy_near_world[1]
+               + (self.occupancy_far_world[1] - self.occupancy_near_world[1]) * frac)
+
+    def band_fraction_of(self, world_xy: Tuple[float, float]) -> float:
+        """The band-relative fraction along_world would need to reach `world_xy`'s own projection
+        onto the band's near-to-far line: the inverse of along_world, so a look-at point defined
+        relative to the occupancy extent (the hold, the end-on view) can still be expressed as the
+        one (s, yaw, pitch, distance) keyframe shape _flight_keyframes uses for every beat, and
+        camera_pose_at's own per-frame evaluation never needs to know which extent a given
+        keyframe's own s was really measured against."""
+        dx = world_xy[0] - self.near_world[0]
+        dy = world_xy[1] - self.near_world[1]
+        return (dx * self.direction[0] + dy * self.direction[1]) / self.long_extent
+
     @property
     def nadir_yaw_deg(self) -> float:
-        """The yaw every straight-down (pitch 90) moment uses, so the band's own long axis runs
-        horizontally across the frame and the top-down pass (which travels far_world toward
-        near_world) reads left to right. At pitch 90 there is no pitch rotation at all, so yaw
-        alone decides screen orientation: the camera's own local +X (screen right) rotated by yaw
-        about world Z lands at world (cos(yaw), sin(yaw)); solving that for the desired
-        screen-right direction (near_world minus far_world) gives yaw = atan2(ry, rx) directly."""
+        """The yaw every straight-down (pitch 90) moment inside the provably-full rule uses, so
+        the band's own long axis runs horizontally across the frame and the top-down pass (which
+        travels far_world toward near_world) reads left to right. At pitch 90 there is no pitch
+        rotation at all, so yaw alone decides screen orientation: the camera's own local +X
+        (screen right) rotated by yaw about world Z lands at world (cos(yaw), sin(yaw)); solving
+        that for the desired screen-right direction (near_world minus far_world) gives
+        yaw = atan2(ry, rx) directly."""
         right_x = self.near_world[0] - self.far_world[0]
         right_y = self.near_world[1] - self.far_world[1]
+        return math.degrees(math.atan2(right_y, right_x))
+
+    @property
+    def hold_yaw_deg(self) -> float:
+        """The hold and end-on-view family's own yaw (round 10, Lauren: "start end on the left"):
+        the opposite of nadir_yaw_deg, and built from the occupancy extent's own near and far ends
+        rather than the band's, since this family frames the occupancy extent, not the band.
+        nadir_yaw_deg puts near_world on the screen's own RIGHT (so the topdown PASS, travelling
+        far to near, reads left to right); negating that screen-right direction instead puts the
+        occupancy extent's own near (start) end on the LEFT."""
+        right_x = self.occupancy_far_world[0] - self.occupancy_near_world[0]
+        right_y = self.occupancy_far_world[1] - self.occupancy_near_world[1]
         return math.degrees(math.atan2(right_y, right_x))
 
 
@@ -625,62 +817,292 @@ def _oblique_distance(short_extent: float, height_fraction: float, pitch_deg: fl
     return height / math.sin(math.radians(pitch_deg))
 
 
+def _contain_fit_topdown_distance(long_extent: float, short_extent: float, slab_thickness_m: float,
+                                  margin_fraction: float = CONTAIN_FIT_MARGIN_FRACTION) -> float:
+    """The nadir distance (height above z_top) at which the camera's own full frame shows AT
+    LEAST `long_extent` by `short_extent`, with `margin_fraction` of extra room on every side: a
+    "contain" fit (Lauren, round 10: "Scale so that both the full length (horizontal) and the full
+    width (vertical) fit, whichever is tighter, with the 2 percent margin"), the opposite goal
+    from _topdown_distance's own "stay safely inside a known-solid rectangle": this ADDS room, it
+    never removes it, so the LARGER of the two axis-driven heights is the one that guarantees
+    BOTH axes fit (the smaller one would leave whichever axis needed the larger height cropped);
+    _topdown_distance instead takes the smaller, for the opposite reason, explained in its own
+    docstring.
+
+    `slab_thickness_m` is accepted for a consistent call shape with _topdown_distance and
+    _oblique_distance (every designed distance in this module takes it), but never actually used
+    to adjust the height: containment is checked against the occupancy extent flattened onto
+    z_top (end_on_view_is_fit and this function's own test suite do the same simplification
+    frame_is_provably_full's own corner test makes), and a world point at z_bot, being further
+    from an overhead camera than the same (x, y) at z_top, projects CLOSER to the frame's own
+    centre, not further from it, so z_top is already the binding case; subtracting slab_thickness_m
+    here (copied, at first, from _topdown_distance's own pattern, for the opposite reason that
+    function has it) pulled the camera closer instead of giving it more room, and the occupancy
+    extent's own long-axis ends measurably projected outside the frame (confirmed directly:
+    u = -1.147 on MRS_T1_2023ann's own real shape, against a required |u| <= 1).
+    """
+    del slab_thickness_m  # documented above: kept for a consistent (long, short, slab) call shape
+    height_for_short = (short_extent * (1.0 + margin_fraction)) / (2.0 * _HALF_V_FOV_TAN)
+    height_for_long = (long_extent * (1.0 + margin_fraction)) / (2.0 * _HALF_H_FOV_TAN)
+    return max(MIN_HEIGHT_ABOVE_TOP_M, max(height_for_short, height_for_long))
+
+
+# -- the end-on view: the whole model seen lengthwise, from just behind and above its start end --
+# (Lauren, round 10, replacing the spiral orbit-down): "the camera moves down and toward the left
+# (start) end while turning to look along the length. It arrives at an end-on view from just
+# behind and above the start end, in which the whole transect recedes from the bottom edge of the
+# frame to its far end near the top, centred, as large as possible while every part stays in
+# frame." Exempt from the provably-full rule, like the hold: background may show outside the
+# model's own outline.
+
+def _project_to_screen(camera_xyz: Tuple[float, float, float], yaw_deg: float, pitch_deg: float,
+                       world_point_xyz: Tuple[float, float, float]) -> Tuple[float, float]:
+    """(u, v): where `world_point_xyz` projects on a camera at `camera_xyz`/`yaw_deg`/`pitch_deg`'s
+    own screen (u=-1 left, u=1 right, v=-1 bottom, v=1 top): the inverse of
+    blender_flyover_render._frame_ray_directions's own direction_at, decomposing the point's own
+    direction from the camera onto the forward, right and up basis and dividing by each axis's own
+    half-FOV tangent, the same convention _frame_ray_directions itself documents.
+
+    Raises:
+        ValueError: `world_point_xyz` is at or behind the camera's own forward plane (forward
+            component 0 or negative): there is no finite, meaningful screen position for a point
+            the camera cannot see at all, however far u or v would otherwise read.
+    """
+    forward = _forward_vector(yaw_deg, pitch_deg)
+    right = _right_vector(yaw_deg)
+    up = _up_vector(yaw_deg, pitch_deg)
+    dx = world_point_xyz[0] - camera_xyz[0]
+    dy = world_point_xyz[1] - camera_xyz[1]
+    dz = world_point_xyz[2] - camera_xyz[2]
+    forward_component = dx * forward[0] + dy * forward[1] + dz * forward[2]
+    if forward_component <= 0.0:
+        raise ValueError(f"world point {world_point_xyz!r} is behind or at the camera's own "
+                         f"forward plane (forward component {forward_component!r})")
+    right_component = dx * right[0] + dy * right[1] + dz * right[2]
+    up_component = dx * up[0] + dy * up[1] + dz * up[2]
+    u = (right_component / forward_component) / _HALF_H_FOV_TAN
+    v = (up_component / forward_component) / _HALF_V_FOV_TAN
+    return u, v
+
+
+def _angle_below_horizontal_deg(height_m: float, horizontal_distance_m: float) -> float:
+    """The angle below horizontal (positive downward) from a camera `height_m` above a ground
+    point `horizontal_distance_m` away (atan2, so a non-positive horizontal_distance_m, a point
+    directly below or behind the camera's own ground projection, still returns a sensible answer
+    rather than raising)."""
+    return math.degrees(math.atan2(height_m, horizontal_distance_m))
+
+
+def _end_on_screen_v(angle_below_horizontal_deg: float, pitch_deg: float) -> float:
+    """The screen-v (-1 bottom to +1 top) a point at `angle_below_horizontal_deg` below the
+    camera's own horizontal projects to, for a camera aimed `pitch_deg` below horizontal: a point
+    steeper below horizontal than the camera's own aim lands toward the bottom of frame. Used only
+    by _solve_end_on_pose's own bisections, where camera, near end and far end all lie in one
+    vertical plane (the end-on view's own yaw points directly along the occupancy extent's long
+    axis), the one case this shortcut (rather than the general _project_to_screen) is valid for."""
+    delta = math.radians(angle_below_horizontal_deg - pitch_deg)
+    return -math.tan(delta) / _HALF_V_FOV_TAN
+
+
+def _solve_end_on_pose(occupancy_long_extent: float, occupancy_short_extent: float
+                       ) -> Tuple[float, float, float]:
+    """(back_m, height_m, pitch_deg): the end-on view's own camera offset, behind and above the
+    occupancy extent's own near (start) end along its own long axis, and pitch, solved so the near
+    end projects to the bottom of frame within CONTAIN_FIT_MARGIN_FRACTION and the far end
+    projects within the top END_ON_FAR_TOP_FRACTION.
+
+    Two SEQUENTIAL bisections, not one combined search, because of a clean property proven by
+    direct derivation (and checked numerically against several survey shapes before this was
+    trusted): scaling (back_m, height_m) together by any factor s > 0 leaves the near end's own
+    screen position EXACTLY unchanged (the angle from the camera down to the near end,
+    atan2(height_m, back_m), is scale-invariant, since atan2 depends only on the ratio of its two
+    arguments), so first bisecting pitch alone, for a fixed, arbitrary initial back_m and height_m
+    (END_ON_BACK_HEIGHT_FRACTION), to plant the near end exactly at its own target, then bisecting
+    one scale factor to plant the far end at ITS target without disturbing the near end at all,
+    converges to the unique exact answer in two passes, never an iterated search.
+
+    occupancy_short_extent is accepted for a future width safeguard: an unusually short, wide
+    occupancy extent can need the camera held further back than this function alone provides, to
+    keep the near end's own width inside frame too; not yet needed by any survey or synthetic
+    shape this package tests against (every one stays well inside frame; see
+    tests/test_flyover3d_path.py's own TestSolveEndOnPose), so not yet built. A known, narrower
+    scope than the long, thin transects round 10 was asked to frame, the same kind of explicitly
+    scoped limit round 9 left for an unusually elongated survey.
+    """
+    back0 = height0 = END_ON_BACK_HEIGHT_FRACTION * occupancy_long_extent
+    alpha_near = _angle_below_horizontal_deg(height0, back0)
+    bottom_target_v = -1.0 + 2.0 * CONTAIN_FIT_MARGIN_FRACTION
+    top_target_v = 1.0 - 2.0 * END_ON_FAR_TOP_FRACTION
+
+    # Step 1: v(near) increases monotonically with pitch (verified directly before this was
+    # trusted: a steeper pitch turns the camera further away from the near end's own fixed
+    # downward angle, pushing it toward, then past, the bottom of frame); bisect for the pitch
+    # where it lands exactly on bottom_target_v.
+    lo_pitch, hi_pitch = 0.0, 89.0
+    while hi_pitch - lo_pitch > END_ON_PITCH_BISECTION_TOLERANCE_DEG:
+        mid_pitch = (lo_pitch + hi_pitch) / 2.0
+        if _end_on_screen_v(alpha_near, mid_pitch) < bottom_target_v:
+            lo_pitch = mid_pitch
+        else:
+            hi_pitch = mid_pitch
+    pitch_deg = (lo_pitch + hi_pitch) / 2.0
+
+    def far_v(scale: float) -> float:
+        """Screen-v of the far end (occupancy_long_extent away from the near end) at `scale`
+        times the initial back0/height0, at this closure's own enclosing pitch_deg."""
+        alpha_far = _angle_below_horizontal_deg(scale * height0, scale * back0 + occupancy_long_extent)
+        return _end_on_screen_v(alpha_far, pitch_deg)
+
+    # Step 2: v(far) decreases monotonically with scale (a camera scaled further back and up sees
+    # the far end at a shallower angle, closer to its own now-fixed pitch, which reads as moving
+    # DOWN the frame from a large positive v toward, then past, v(near)'s own value); bisect for
+    # the scale where it lands exactly on top_target_v.
+    lo_scale, hi_scale = END_ON_SCALE_SEARCH_MIN, END_ON_SCALE_SEARCH_MAX
+    while hi_scale - lo_scale > END_ON_SCALE_BISECTION_TOLERANCE:
+        mid_scale = (lo_scale + hi_scale) / 2.0
+        if far_v(mid_scale) < top_target_v:
+            hi_scale = mid_scale
+        else:
+            lo_scale = mid_scale
+    scale = (lo_scale + hi_scale) / 2.0
+    return scale * back0, scale * height0, pitch_deg
+
+
+def end_on_view_is_fit(x: float, y: float, z: float, yaw_deg: float, pitch_deg: float,
+                       occupancy_extent: Tuple[float, float, float, float], z_top: float,
+                       bottom_margin_fraction: float = CONTAIN_FIT_MARGIN_FRACTION,
+                       far_top_fraction: float = END_ON_FAR_TOP_FRACTION) -> bool:
+    """True exactly when a camera at (x, y, z, yaw_deg, pitch_deg) sees the WHOLE occupancy_extent
+    (its four corners, flattened onto z_top, the same simplification frame_is_provably_full's own
+    corner test makes) inside its own frame, with the near end (occupancy_extent's own lower
+    long-axis coordinate, this module's one "start" rule) within `bottom_margin_fraction` of
+    touching the bottom edge, and the far end within the top `far_top_fraction` (Lauren, round
+    10's own end-on-fit test).
+
+    Example:
+        >>> extent = (0.0, 10.0, 0.0, 1.5)
+        >>> back_m, height_m, pitch_deg = _solve_end_on_pose(10.0, 1.5)
+        >>> end_on_view_is_fit(-back_m, 0.75, height_m, -90.0, pitch_deg, extent, z_top=0.0)
+        True
+    """
+    near_world, far_world, short_extent, _long_extent = _extent_ends_and_extents(
+        occupancy_extent, "an occupancy extent")
+    direction = _unit_direction_between(near_world, far_world)
+    perp = (-direction[1], direction[0])
+    half_short = short_extent / 2.0
+    corners = {
+        "near_left": (near_world[0] + perp[0] * half_short, near_world[1] + perp[1] * half_short, z_top),
+        "near_right": (near_world[0] - perp[0] * half_short, near_world[1] - perp[1] * half_short, z_top),
+        "far_left": (far_world[0] + perp[0] * half_short, far_world[1] + perp[1] * half_short, z_top),
+        "far_right": (far_world[0] - perp[0] * half_short, far_world[1] - perp[1] * half_short, z_top),
+    }
+    try:
+        projected = {name: _project_to_screen((x, y, z), yaw_deg, pitch_deg, corner)
+                    for name, corner in corners.items()}
+    except ValueError:
+        return False
+
+    u_limit = 1.0 - bottom_margin_fraction
+    if any(abs(u) > u_limit for u, _v in projected.values()):
+        return False
+    # Both v bounds below carry END_ON_FIT_TOLERANCE's own small headroom on the side that is
+    # genuinely a boundary _solve_end_on_pose's own two bisections aim AT (not merely inside):
+    # a bisected answer settles a hair short of its exact target, never past it, and without this
+    # slack that residual alone (confirmed directly against a real solved pose, see
+    # END_ON_FIT_TOLERANCE's own docstring) reads as a failure though the pose is correct.
+    bottom_limit = -1.0 + 2.0 * bottom_margin_fraction
+    if any(v < -1.0 or v > bottom_limit + END_ON_FIT_TOLERANCE for _u, v in
+          (projected["near_left"], projected["near_right"])):
+        return False
+    top_limit = 1.0 - 2.0 * far_top_fraction
+    if any(v < top_limit - END_ON_FIT_TOLERANCE or v > 1.0 for _u, v in
+          (projected["far_left"], projected["far_right"])):
+        return False
+    return True
+
+
+def _end_on_keyframe(geo: "_Geometry") -> Tuple[float, float, float, float]:
+    """(s, yaw_deg, pitch_deg, distance_m): the end-on view's own keyframe, in the same
+    band-relative (s, yaw, pitch, distance) shape _flight_keyframes uses for every beat (see
+    _Geometry.band_fraction_of for why a keyframe built from the occupancy extent still fits this
+    shape, verified directly, not only by this derivation, before it was trusted: re-expressing a
+    (back_m, height_m, pitch_deg) camera position this way and comparing the two reproduces the
+    same (x, y, z) to floating-point precision).
+
+    Solves _solve_end_on_pose against `geo`'s own occupancy extent (the whole model, round 10),
+    then re-expresses that camera position as a look-at fraction and distance along the BAND's own
+    near-to-far line, the one every other keyframe's own s is measured against: distance_m follows
+    directly from height_m = distance_m * sin(pitch_deg); the look-at point's own occupancy-
+    relative fraction follows from back_m = distance_m * cos(pitch_deg) minus how far along the
+    occupancy axis that look-at point itself sits.
+    """
+    back_m, height_m, pitch_deg = _solve_end_on_pose(geo.occupancy_long_extent, geo.occupancy_short_extent)
+    distance_m = height_m / math.sin(math.radians(pitch_deg))
+    s_occupancy = (height_m / math.tan(math.radians(pitch_deg)) - back_m) / geo.occupancy_long_extent
+    world_point = geo.occupancy_along_world(s_occupancy)
+    s_band = geo.band_fraction_of(world_point)
+    yaw_deg = _yaw_facing(*geo.occupancy_direction)
+    return s_band, yaw_deg, pitch_deg, distance_m
+
+
 _UNWIND_TO_FIRST_KEYFRAME = object()  # a sentinel _flight_keyframes's own yaw_target can carry,
                                       # distinct from any real angle or from None: see its own
                                       # handling in the segment loop below for why the zoom-out
                                       # beat needs this third case, neither a shortest-path target
                                       # nor "hold what you already have".
 
-KEYFRAME_SPACING_S = 1.0  # how densely the designed shape below is sampled into keyframes for the
-                         # periodic spline: fine enough for visual smoothness, coarse enough that
-                         # the spline's own O(n^3) solve stays fast (a few dozen keyframes), and,
-                         # above all, UNIFORM. A sparse set of keyframes at only the beats' own
-                         # logical transition points, tried first, left some neighbouring
-                         # intervals twenty times the width of others (the orbit's own dense
-                         # sweep beside the traverse's own long, slow glide), which a natural
-                         # cubic spline answered with real, measured instability: yaw diverging
-                         # into the thousands of degrees within half a second of the loop's own
-                         # start. Sampling the SAME designed shape at one uniform rate instead
-                         # keeps every interval close to this one width, however long or short the
-                         # beat it falls in, and the instability was gone the moment it did.
-KEYFRAME_SETTLE_S = 1.5  # how long the designed shape holds the hold's own exact values, flat,
-                         # just after leaving it and just before returning to it (see the settle
-                         # segments in _flight_keyframes's own docstring): small next to any
-                         # beat's own duration (5 to 20 s), so it does not change the pacing Lauren
-                         # approved in any way a person would notice.
-MIN_SAMPLES_PER_SEGMENT = 4  # every segment, however short, gets at least this many keyframes:
-                            # see n_samples's own comment in _flight_keyframes for why a short,
-                            # two-keyframe segment is not enough on its own to hold a shape flat.
-
 
 def _flight_keyframes(geo: _Geometry, slab_thickness_m: float
                       ) -> Tuple[List[float], List[float], List[float],
                                 List[float], List[float]]:
-    """(times, s_values, yaw_values, pitch_values, distance_values): the seven-beat narrative's
-    own "designed" shape, sampled at one uniform rate (KEYFRAME_SPACING_S) into keyframes for one
+    """(times, s_values, yaw_values, pitch_values, distance_values): the narrative's own
+    "designed" shape, sampled at one uniform rate (KEYFRAME_SPACING_S) into keyframes for one
     periodic C2 spline over FLIGHT_DURATION_S (the static opening hold, t_s in [0,
     TOPDOWN_START_S], is never part of this: camera_pose_at special-cases it directly, exactly as
     the hold's own value here is only ever used to make the spline's own first keyframe continuous
     with it). Each beat eases (ease_in_out) from its own start values to its own end values across
     its own span, except the orbit's own 360-degree sweep, which turns at a constant rate.
 
-    `s_values` are fractions along geo's own near_world-to-far_world line (the look-at point for
-    every beat lies on this line: Lauren, T20261104-171356, round 9, "every beat aims at a
-    look-at point on the band's centre line"); `yaw_values` are unwrapped (see _accumulate_yaw),
-    so the orbit's own full 360-degree sweep is a plain, continuous increase, never a wrap.
-    `slab_thickness_m` (z_top minus z_bot) sizes every designed distance down so each already
-    accounts for the band's own two planes, not only z_top (see _topdown_distance's own docstring).
+    Round 10 (Lauren, relayed by the coordinator) replaces two of the seven beats' own shape, and
+    the hold's own values, while leaving every other beat exactly as round 9 left it: (1) the hold
+    now shows the WHOLE model (the occupancy extent, a contain fit, "start end on the left"), not
+    only the band; (2) in place of the spiral orbit-down, the camera descends toward the start end
+    while turning to face along the transect, arriving at an end-on view (_end_on_keyframe) that
+    also shows the whole model, lengthwise; the first EARLY_TRAVERSE_FRACTION of the traverse then
+    eases from there down to reef eye level, where the remainder of the traverse (unchanged from
+    round 9) takes over. Climbing, the second top-down pass, and the orbit are entirely unchanged.
+    The last LATE_ZOOM_RETURN_FRACTION of the zoom return eases from an ordinary, still
+    provably-full point on round 9's own original zoom-out curve to the new whole-model hold,
+    rather than to round 9's own band-fit topdown pose. frame_is_exempt_from_full_frame_rule marks
+    exactly where these replaced stretches fall; _cached_flight_plan reads it to know which frames
+    this function's own per-frame correction must never touch.
+
+    `s_values` are fractions along geo's own near_world-to-far_world line (the BAND's line: even a
+    keyframe built from the occupancy extent, the hold and the end-on view, is re-expressed onto
+    this same line first, see _Geometry.band_fraction_of, so camera_pose_at's own per-frame
+    evaluation never needs to know which extent a given keyframe's own s was really measured
+    against). `yaw_values` are unwrapped (see _accumulate_yaw), so the orbit's own full
+    360-degree sweep is a plain, continuous increase, never a wrap. `slab_thickness_m` (z_top
+    minus z_bot) sizes every band-fit designed distance down so each already accounts for the
+    band's own two planes, not only z_top (see _topdown_distance's own docstring); the contain-fit
+    and end-on distances do the same for the same reason, documented at their own definitions.
     """
     d_topdown = _topdown_distance(geo.long_extent, geo.short_extent, slab_thickness_m)
     d_reef = _oblique_distance(geo.short_extent, REEF_EYE_HEIGHT_FRACTION, REEF_EYE_PITCH_DEG,
                                slab_thickness_m)
     d_orbit = _oblique_distance(geo.short_extent, ORBIT_HEIGHT_FRACTION, ORBIT_PITCH_DEG,
                                 slab_thickness_m)
+    d_contain = _contain_fit_topdown_distance(geo.occupancy_long_extent, geo.occupancy_short_extent,
+                                              slab_thickness_m)
     s_near, s_far = TRAVERSE_INSET_FRACTION, 1.0 - TRAVERSE_INSET_FRACTION
     yaw_nadir = geo.nadir_yaw_deg
     yaw_facing = _yaw_facing(*geo.direction)
+    yaw_hold = geo.hold_yaw_deg
+    s_hold = geo.band_fraction_of(geo.occupancy_center_world)
+    s_endon, yaw_endon, pitch_endon, dist_endon = _end_on_keyframe(geo)
 
     f1 = ORBIT_DOWN_S
+    f1b = f1 + EARLY_TRAVERSE_FRACTION * TRAVERSE_S  # early traverse (end-on to reef eye) ends here
     f2 = f1 + TRAVERSE_S
     f3 = f2 + FLY_UP_S
     f4 = f3 + TOPDOWN_PASS_S
@@ -698,6 +1120,25 @@ def _flight_keyframes(geo: _Geometry, slab_thickness_m: float
                             # period, tried first, left a 0.033 s wrap interval beside neighbours
                             # thirty times as wide, and yaw diverged into the hundreds of degrees
                             # within the very first second of the loop)
+    # Late zoom return's own real span is (f5c, settle_in_start), not (f5b, f6): the settle-into-
+    # hold segment (KEYFRAME_SETTLE_S, below) already eats into the end of ZOOM_RETURN_S, so f5c
+    # is placed LATE_ZOOM_RETURN_FRACTION * ZOOM_RETURN_S back from settle_in_start, not from f6,
+    # or late zoom return is left with far less time than its own fraction promises (confirmed
+    # directly: computed from f6, the distance transition from d_topdown to d_contain was
+    # squeezed into 0.68 s instead of 2.18 s, a measured 19 m/s spike, well past the smoothness
+    # cap, landing exactly on the segment boundary this produces). A short settle (ZOOM_SETTLE_S,
+    # f5b to f5c) sits between early zoom return's own end and that real transition, for the same
+    # reason KEYFRAME_SETTLE_S sits beside the hold (its own docstring, below): without it, the
+    # spline still curves early zoom return's own approach toward late zoom return's steep climb
+    # before the boundary is even reached, overshooting pitch past 90 degrees and forcing a real,
+    # measured correction in the last normal frames before the exempt rule takes over, read as a
+    # 12.7 m/s jump exactly at that boundary; this settle decouples the two curves, as it already
+    # does for the hold, and removes the overshoot the same way.
+    f5c = f6 - KEYFRAME_SETTLE_S - LATE_ZOOM_RETURN_FRACTION * ZOOM_RETURN_S
+    f5b = f5c - ZOOM_SETTLE_S
+    assert f1b < f2 and f5 < f5b < f5c < f6, "EARLY_TRAVERSE_FRACTION and LATE_ZOOM_RETURN_FRACTION " \
+        "must each stay strictly between 0 and 1, and ZOOM_SETTLE_S must leave room before them, " \
+        "so the splits they add never collapse a beat"
 
     # Each tuple: (t_start, t_end, s_start, s_end, yaw_target_at_end (physical, mod 360) or None
     # for the orbit sweep, pitch_start, pitch_end, dist_start, dist_end, is_orbit_sweep).
@@ -715,12 +1156,14 @@ def _flight_keyframes(geo: _Geometry, slab_thickness_m: float
     settle_out_end = KEYFRAME_SETTLE_S
     settle_in_start = f6 - KEYFRAME_SETTLE_S
     segments = [
-        (0.0, settle_out_end, 0.5, 0.5, yaw_nadir, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
-        d_topdown, d_topdown, False),                                     # settle out of the hold
-        (settle_out_end, f1, 0.5, s_near, yaw_facing, TOPDOWN_PITCH_DEG, REEF_EYE_PITCH_DEG,
-        d_topdown, d_reef, False),                                       # (2) orbit down
-        (f1, f2, s_near, s_far, yaw_facing, REEF_EYE_PITCH_DEG, REEF_EYE_PITCH_DEG,
-        d_reef, d_reef, False),                                          # (3) traverse
+        (0.0, settle_out_end, s_hold, s_hold, yaw_hold, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
+        d_contain, d_contain, False),                                     # settle out of the hold
+        (settle_out_end, f1, s_hold, s_endon, yaw_endon, TOPDOWN_PITCH_DEG, pitch_endon,
+        d_contain, dist_endon, False),                                   # (2) descend to end-on
+        (f1, f1b, s_endon, s_near, yaw_facing, pitch_endon, REEF_EYE_PITCH_DEG,
+        dist_endon, d_reef, False),                                      # (3a) early traverse
+        (f1b, f2, s_near, s_far, yaw_facing, REEF_EYE_PITCH_DEG, REEF_EYE_PITCH_DEG,
+        d_reef, d_reef, False),                                          # (3b) late traverse
         (f2, f3, s_far, s_far, yaw_nadir, REEF_EYE_PITCH_DEG, TOPDOWN_PITCH_DEG,
         d_reef, d_topdown, False),                                       # (4) climb
         (f3, f4, s_far, s_near, yaw_nadir, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
@@ -729,18 +1172,22 @@ def _flight_keyframes(geo: _Geometry, slab_thickness_m: float
         d_topdown, d_orbit, False),                                      # (6) orbit ease-in
         (f4b, f5, 0.5, 0.5, None, ORBIT_PITCH_DEG, ORBIT_PITCH_DEG,
         d_orbit, d_orbit, True),                                         # (6) orbit sweep
-        (f5, settle_in_start, 0.5, 0.5, _UNWIND_TO_FIRST_KEYFRAME, ORBIT_PITCH_DEG, TOPDOWN_PITCH_DEG,
-        d_orbit, d_topdown, False),                                      # (7) zoom out
-        (settle_in_start, f6, 0.5, 0.5, yaw_nadir, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
-        d_topdown, d_topdown, False),                                    # settle into the hold
+        (f5, f5b, 0.5, 0.5, _UNWIND_TO_FIRST_KEYFRAME, ORBIT_PITCH_DEG, TOPDOWN_PITCH_DEG,
+        d_orbit, d_topdown, False),                                      # (7a) early zoom return
+        (f5b, f5c, 0.5, 0.5, None, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
+        d_topdown, d_topdown, False),                                    # settle before the climb
+        (f5c, settle_in_start, 0.5, s_hold, None, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
+        d_topdown, d_contain, False),                                    # (7b) late zoom return
+        (settle_in_start, f6, s_hold, s_hold, None, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
+        d_contain, d_contain, False),                                    # settle into the hold
     ]
 
     times: List[float] = [0.0]
-    s_vals: List[float] = [0.5]
-    yaw_vals: List[float] = [yaw_nadir]
+    s_vals: List[float] = [s_hold]
+    yaw_vals: List[float] = [yaw_hold]
     pitch_vals: List[float] = [TOPDOWN_PITCH_DEG]
-    dist_vals: List[float] = [d_topdown]
-    yaw_now = yaw_nadir
+    dist_vals: List[float] = [d_contain]
+    yaw_now = yaw_hold
 
     last_segment_index = len(segments) - 1
     for segment_index, (t_start, t_end, s_start, s_end, yaw_target, pitch_start, pitch_end,
@@ -801,14 +1248,23 @@ def _flight_keyframes(geo: _Geometry, slab_thickness_m: float
 
 
 @functools.lru_cache(maxsize=8)
-def _cached_flight_plan(band: Tuple[float, float, float, float], z_top: float, z_bot: float
+def _cached_flight_plan(band: Tuple[float, float, float, float], z_top: float, z_bot: float,
+                        occupancy_extent: Tuple[float, float, float, float]
                         ) -> Tuple[_Geometry, _PeriodicCubicSpline, _PeriodicCubicSpline, list, list]:
-    """Builds (or returns the cached) _Geometry, the s and yaw splines, and the per-frame
-    corrected-and-smoothed pitch and distance for one (band, z_top, z_bot): expensive enough
-    (TOTAL_FRAMES corrections, each up to a few dozen frame_is_provably_full calls) to build once
-    and reuse across every frame of one render; still well under a second, since
-    frame_is_provably_full is plain trigonometry, no raycasting."""
-    geo = _Geometry(band)
+    """Builds (or returns the cached) _Geometry, the s and yaw splines, and the per-frame pitch and
+    distance for one (band, z_top, z_bot, occupancy_extent): expensive enough (TOTAL_FRAMES
+    corrections, each up to a few dozen frame_is_provably_full calls) to build once and reuse
+    across every frame of one render; still well under a second, since frame_is_provably_full is
+    plain trigonometry, no raycasting.
+
+    A frame outside the whole-model frame family (frame_is_exempt_from_full_frame_rule) is never
+    passed through _correct_pitch_and_distance at all: that correction exists to guarantee the
+    band-based provably-full rule, which round 10's hold and end-on view deliberately do not
+    follow (Lauren: "there can be black space on top and bottom, but the full width needs to be
+    shown"), so an exempt frame's own pitch and distance are exactly its own designed (spline)
+    value, never corrected and never smoothed together with a neighbour's.
+    """
+    geo = _Geometry(band, occupancy_extent)
     slab_thickness_m = z_top - z_bot
     times, s_vals, yaw_vals, pitch_vals, dist_vals = _flight_keyframes(geo, slab_thickness_m)
     s_spline = _PeriodicCubicSpline(times, s_vals, FLIGHT_DURATION_S)
@@ -816,24 +1272,38 @@ def _cached_flight_plan(band: Tuple[float, float, float, float], z_top: float, z
     pitch_spline = _PeriodicCubicSpline(times, pitch_vals, FLIGHT_DURATION_S)
     dist_spline = _PeriodicCubicSpline(times, dist_vals, FLIGHT_DURATION_S)
 
-    # The hold's own frames are never read back directly (camera_pose_at special-cases them), but
-    # smooth_safety_bound's own window, for a flight frame close to the hold/flight boundary, DOES
-    # reach back across it: filling these placeholders with the hold's own real, already-safe
-    # distance (never an arbitrary floor) keeps that window honest (a real, measured regression
-    # otherwise: an arbitrary DISTANCE_FLOOR_M placeholder here pulled the very first flight
-    # frame's own smoothed distance down to that floor too, a 0.33 m clearance an 85 m/s lurch
-    # away from the hold's own 3.19 m, T20261104-171356 round 9's own first smoothness check).
+    # The hold's own frames (t_s outside (TOPDOWN_START_S, TOTAL_DURATION_S)) are never read back
+    # through this array (camera_pose_at special-cases them directly), but smooth_safety_bound's
+    # own window, for a flight frame close to the hold/flight boundary, DOES reach back across it:
+    # filling these placeholders with the hold's own real, already-correct contain-fit distance
+    # (never an arbitrary floor) keeps that window honest (a real, measured regression otherwise,
+    # round 9: an arbitrary DISTANCE_FLOOR_M placeholder here pulled the very first flight frame's
+    # own smoothed distance down to that floor too, an 85 m/s lurch away from the hold's own true
+    # distance). d_contain, not round 9's own d_topdown: the hold's own distance changed in round
+    # 10 (the hold now contain-fits the occupancy extent, not the band), so this placeholder must
+    # match it or the same contamination returns, just against the new value instead of the old.
+    d_contain = _contain_fit_topdown_distance(geo.occupancy_long_extent, geo.occupancy_short_extent,
+                                              slab_thickness_m)
     raw_pitch = [TOPDOWN_PITCH_DEG] * TOTAL_FRAMES
-    raw_dist = [_topdown_distance(geo.long_extent, geo.short_extent, slab_thickness_m)] * TOTAL_FRAMES
+    raw_dist = [d_contain] * TOTAL_FRAMES
+    exempt = [True] * TOTAL_FRAMES  # a hold-period frame index is exempt too: it is never read
+                                    # back through this array either way, but marking it exempt
+                                    # keeps this list's own meaning consistent with frame_is_
+                                    # exempt_from_full_frame_rule for every frame it does cover
     for frame_index in range(TOTAL_FRAMES):
         t_s = frame_index / FPS
         if t_s <= TOPDOWN_START_S or t_s >= TOTAL_DURATION_S:
             continue
         offset = t_s - TOPDOWN_START_S
-        s = s_spline.value_at(offset)
-        yaw = yaw_spline.value_at(offset)
         pitch_designed = pitch_spline.value_at(offset)
         dist_designed = dist_spline.value_at(offset)
+        if _is_exempt_offset(offset):
+            raw_pitch[frame_index] = pitch_designed
+            raw_dist[frame_index] = dist_designed
+            continue
+        exempt[frame_index] = False
+        s = s_spline.value_at(offset)
+        yaw = yaw_spline.value_at(offset)
         look_at = (*geo.along_world(s), z_top)
         pitch, dist = _correct_pitch_and_distance(look_at, yaw, pitch_designed, dist_designed,
                                                    band, z_top, z_bot)
@@ -844,21 +1314,36 @@ def _cached_flight_plan(band: Tuple[float, float, float, float], z_top: float, z
                                          PITCH_SMOOTH_WINDOW_FRAMES, take_min=False)
     smoothed_dist = smooth_safety_bound(raw_dist, DISTANCE_SMOOTH_WINDOW_FRAMES,
                                         DISTANCE_SMOOTH_WINDOW_FRAMES, take_min=True)
+    # An exempt frame keeps its own exact designed value: the smoothing pass above exists only to
+    # protect a NORMAL frame's own safety bound near a boundary (see this function's own docstring
+    # and the placeholder comment above); running it over an exempt frame too, and then discarding
+    # that result here, is simpler and exactly as correct as excluding exempt frames from the pass
+    # outright, since raw_pitch/raw_dist already hold the exempt frame's own unsmoothed value.
+    for frame_index in range(TOTAL_FRAMES):
+        if exempt[frame_index]:
+            smoothed_pitch[frame_index] = raw_pitch[frame_index]
+            smoothed_dist[frame_index] = raw_dist[frame_index]
     return geo, s_spline, yaw_spline, smoothed_pitch, smoothed_dist
 
 
-def camera_pose_at(t_s: float, band: Tuple[float, float, float, float], z_top: float,
-                   z_bot: float) -> CameraPose3D:
+def camera_pose_at(t_s: float, band: Tuple[float, float, float, float], z_top: float, z_bot: float,
+                   occupancy_extent: Tuple[float, float, float, float]) -> CameraPose3D:
     """The camera's world pose at `t_s` seconds into the flyover of a survey whose solid band is
     `band` (x_min, x_max, y_min, y_max), with real-surface planes `z_top` (its highest point) and
-    `z_bot` (a robust low estimate): see this module's own docstring for where these three values
-    come from (blender_flyover_render.py, by raycasting the real mesh) and why every frame this
-    returns is provably full (frame_is_provably_full), not merely likely so.
+    `z_bot` (a robust low estimate), and whose full real footprint (ragged edges and internal
+    holes included, never shrunk the way `band` is) is `occupancy_extent`: see this module's own
+    docstring for where these four values come from (blender_flyover_render.py: `band`, `z_top`
+    and `z_bot` by raycasting the real mesh into a heightfield, `occupancy_extent` from that same
+    heightfield's own occupancy mask, flyover3d_footprint.occupancy_bounding_box) and why every
+    frame outside the whole-model frame family (frame_is_exempt_from_full_frame_rule) this
+    function returns is provably full (frame_is_provably_full), not merely likely so; a frame
+    inside that family instead satisfies end_on_view_is_fit (the hold and the end-on view) or is a
+    smooth transition between the two rules, with no test of its own.
 
     t_s in [0, TOPDOWN_START_S] (the opening hold) and t_s >= TOTAL_DURATION_S (the loop's own
     closing instant) return the exact same static pose; every t_s between is the periodic spline's
-    own value at that moment, corrected and smoothed once per (band, z_top, z_bot) and cached
-    (_cached_flight_plan).
+    own value at that moment, corrected (outside the exempt family) and smoothed once per (band,
+    z_top, z_bot, occupancy_extent) and cached (_cached_flight_plan).
 
     Raises:
         ValueError: a negative time, or `z_bot` at or above `z_top`.
@@ -868,13 +1353,15 @@ def camera_pose_at(t_s: float, band: Tuple[float, float, float, float], z_top: f
     if z_bot >= z_top:
         raise ValueError(f"z_bot ({z_bot!r}) must be below z_top ({z_top!r})")
     geo, s_spline, yaw_spline, smoothed_pitch, smoothed_dist = _cached_flight_plan(
-        band, z_top, z_bot)
+        band, z_top, z_bot, occupancy_extent)
 
     if t_s <= TOPDOWN_START_S or t_s >= TOTAL_DURATION_S:
-        look_at = (geo.center_world[0], geo.center_world[1], z_top)
-        distance = _topdown_distance(geo.long_extent, geo.short_extent, z_top - z_bot)
-        x, y, z = _position_from_look_at(look_at, geo.nadir_yaw_deg, TOPDOWN_PITCH_DEG, distance)
-        return CameraPose3D(x=x, y=y, z=z, yaw_deg=geo.nadir_yaw_deg, pitch_deg=TOPDOWN_PITCH_DEG,
+        slab_thickness_m = z_top - z_bot
+        look_at = (*geo.occupancy_center_world, z_top)
+        distance = _contain_fit_topdown_distance(geo.occupancy_long_extent, geo.occupancy_short_extent,
+                                                 slab_thickness_m)
+        x, y, z = _position_from_look_at(look_at, geo.hold_yaw_deg, TOPDOWN_PITCH_DEG, distance)
+        return CameraPose3D(x=x, y=y, z=z, yaw_deg=geo.hold_yaw_deg, pitch_deg=TOPDOWN_PITCH_DEG,
                             shift_y=0.0, height_above_top_m=z - z_top)
 
     offset = t_s - TOPDOWN_START_S

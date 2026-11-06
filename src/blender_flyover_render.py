@@ -142,7 +142,6 @@ def _raycast_down(depsgraph, x: float, y: float, start_z: float) -> "float | Non
 HEIGHTFIELD_CELL_SIZE_M = 0.02  # 2 cm
 BAND_CLOSING_RADIUS_M = 0.10  # "about a 10 cm morphological closing"
 BAND_SHRINK_M = 0.03  # "shrink it by 3 cm"
-BAND_BACKDROP_MARGIN_M = 0.10  # the backdrop plane's own margin past the band on every side
 BACKDROP_BELOW_Z_BOT_M = 0.02  # "a backdrop plane at z_bot minus 2 cm"
 Z_BOT_PERCENTILE_FRACTION = 0.005  # "its 0.5th percentile": 0.5 percent, not the median
 MIN_SLAB_THICKNESS_M = 0.05  # a degenerate, perfectly flat band (z_bot would equal z_top) gets at
@@ -182,8 +181,10 @@ def build_heightfield(bbox_min: tuple, bbox_max: tuple,
 
 def compute_band_and_planes(bbox_min: tuple, bbox_max: tuple,
                             cell_size_m: float = HEIGHTFIELD_CELL_SIZE_M) -> tuple:
-    """(band, z_top, z_bot): the solid band this survey's own real mesh supports, and its own two
-    height planes (see this module's own docstring for what each is for).
+    """(band, z_top, z_bot, occupancy_extent): the solid band this survey's own real mesh
+    supports, its own two height planes, and the real footprint's own full outer extent (round
+    10: ragged edges and internal holes included, never shrunk the way `band` is) (see this
+    module's own docstring for what each is for).
 
     Raises:
         FlyoverFramingError: no occupied heightfield cell at all, the largest occupied rectangle
@@ -197,19 +198,33 @@ def compute_band_and_planes(bbox_min: tuple, bbox_max: tuple,
         raise FlyoverFramingError(
             "no occupied cell at all in this survey's own heightfield; every downward raycast "
             "across the whole bounding box missed the real mesh")
+    occ_row_start, occ_row_end, occ_col_start, occ_col_end = (
+        flyover3d_footprint.occupancy_bounding_box(closed))
 
     width_m = bbox_max[0] - bbox_min[0]
     depth_m = bbox_max[1] - bbox_min[1]
-    x_min = bbox_min[0] + col_start * width_m / n_cols
-    x_max = bbox_min[0] + col_end * width_m / n_cols
-    y_min = bbox_min[1] + row_start * depth_m / n_rows
-    y_max = bbox_min[1] + row_end * depth_m / n_rows
+
+    def _grid_to_world(row_start_cell, row_end_cell, col_start_cell, col_end_cell) -> tuple:
+        """(x_min, x_max, y_min, y_max): one heightfield cell range converted to this survey's own
+        world metres, shared by the band's own (shrunk) extent and the occupancy extent (not
+        shrunk), so the two always agree on the one grid-to-world mapping."""
+        return (bbox_min[0] + col_start_cell * width_m / n_cols,
+               bbox_min[0] + col_end_cell * width_m / n_cols,
+               bbox_min[1] + row_start_cell * depth_m / n_rows,
+               bbox_min[1] + row_end_cell * depth_m / n_rows)
+
+    x_min, x_max, y_min, y_max = _grid_to_world(row_start, row_end, col_start, col_end)
     band = (x_min + BAND_SHRINK_M, x_max - BAND_SHRINK_M,
            y_min + BAND_SHRINK_M, y_max - BAND_SHRINK_M)
     if band[1] <= band[0] or band[3] <= band[2]:
         raise FlyoverFramingError(
             f"the largest occupied rectangle {(x_min, x_max, y_min, y_max)!r} is too small to "
             f"survive shrinking by {BAND_SHRINK_M} m on every side")
+    occupancy_extent = _grid_to_world(occ_row_start, occ_row_end, occ_col_start, occ_col_end)
+    if occupancy_extent[1] <= occupancy_extent[0] or occupancy_extent[3] <= occupancy_extent[2]:
+        raise FlyoverFramingError(
+            f"the occupancy extent {occupancy_extent!r} is degenerate; this should never happen "
+            "when the band above it was found, since the band is always a subset of it")
 
     band_heights = sorted(heights[r][c] for r in range(row_start, row_end)
                           for c in range(col_start, col_end) if heights[r][c] is not None)
@@ -220,7 +235,7 @@ def compute_band_and_planes(bbox_min: tuple, bbox_max: tuple,
     z_bot = band_heights[percentile_index]
     if z_bot >= z_top:
         z_bot = z_top - MIN_SLAB_THICKNESS_M
-    return band, z_top, z_bot
+    return band, z_top, z_bot, occupancy_extent
 
 
 def compute_mean_surface_colour(bbox_min: tuple, bbox_max: tuple,
@@ -286,17 +301,22 @@ def compute_mean_surface_colour(bbox_min: tuple, bbox_max: tuple,
 
 def add_backdrop_plane(band: tuple, z_top: float, z_bot: float, mean_colour: tuple) -> "bpy.types.Object":
     """Adds a flat plane, emitting `mean_colour`, at z_bot minus BACKDROP_BELOW_Z_BOT_M, covering
-    `band` expanded by BAND_BACKDROP_MARGIN_M on every side: a real hole inside the band (the mesh
-    itself has a gap this module's own heightfield happened to sample through, despite the
-    morphological closing) reads as reef-coloured background instead of black (Lauren,
-    T20261104-171356, round 9). `z_top` is accepted for symmetry with the rest of this module's
-    own band-and-planes API, even though only z_bot governs the plane's own height."""
+    `band` exactly, with no margin past it: a real hole inside the band (the mesh itself has a gap
+    this module's own heightfield happened to sample through, despite the morphological closing)
+    reads as reef-coloured background instead of black (Lauren, T20261104-171356, round 9).
+    `z_top` is accepted for symmetry with the rest of this module's own band-and-planes API, even
+    though only z_bot governs the plane's own height.
+
+    Sized to the band exactly, never past it (Lauren, round 10: "size the backdrop plane to the
+    band exactly, with no 10 cm extension. A band edge always touches empty cells, so an extended
+    backdrop would show as a flat coloured strip beside the ragged outline in the full view"): the
+    new whole-model hold and end-on-view frames (flyover3d_path's own exempt frame family) see
+    past the band's own edge on purpose, where the world's own black (never this plane) is what
+    should show; every frame still bound by the provably-full rule stays inside the band by
+    construction, so it never reaches this plane's own edge regardless of size.
+    """
     del z_top  # documented above: kept for a consistent (band, z_top, z_bot) call shape only
     x_min, x_max, y_min, y_max = band
-    x_min -= BAND_BACKDROP_MARGIN_M
-    x_max += BAND_BACKDROP_MARGIN_M
-    y_min -= BAND_BACKDROP_MARGIN_M
-    y_max += BAND_BACKDROP_MARGIN_M
     z = z_bot - BACKDROP_BELOW_Z_BOT_M
 
     mesh = bpy.data.meshes.new("flyover_backdrop_mesh")
@@ -415,27 +435,44 @@ def frame_coverage(bvh_trees: list, pose: "flyover3d_path.CameraPose3D",
     return hits == len(directions), hits / len(directions)
 
 
-def raycast_coverage_check(bvh_trees: list, band: tuple, z_top: float, z_bot: float) -> dict:
+def raycast_coverage_check(bvh_trees: list, band: tuple, z_top: float, z_bot: float,
+                           occupancy_extent: tuple) -> dict:
     """Every one of flyover3d_path.TOTAL_FRAMES frames' own pose (flyover3d_path.camera_pose_at),
     checked for full coverage by ray casting against the real mesh and backdrop (frame_coverage),
     never by rendering: the independent final verification (see this module's own docstring),
     meant to run after every code change, not only before a render.
 
+    Round 10's own whole-model frame family (flyover3d_path.frame_is_exempt_from_full_frame_rule)
+    is deliberately not full (background shows outside the model's own outline there by design)
+    and is reported separately, in `exempt_frames_checked`, never counted toward `misses`: this
+    function's own TODO, held by the coordinator's own instruction ("hold the ray check... until
+    Lauren has reviewed the simulation") until that review lands, is building that family's own
+    real check (that every exempt frame satisfies end_on_view_is_fit or the hold's own contain
+    fit against the REAL mesh, not only the pure-math version flyover3d_path.py already proves);
+    today it is skipped outright, not checked at all.
+
     Returns:
-        {"frames_checked": int, "misses": [{"frame": int, "hit_fraction": float}],
-        "worst_hit_fraction": float}: `misses` is empty exactly when every frame is full.
+        {"frames_checked": int, "exempt_frames_checked": int,
+        "misses": [{"frame": int, "hit_fraction": float}], "worst_hit_fraction": float}: `misses`
+        is empty exactly when every NON-exempt frame is full; `worst_hit_fraction` covers non-exempt
+        frames only, for the same reason.
     """
     misses = []
     worst_hit_fraction = 1.0
+    frames_checked = exempt_frames_checked = 0
     for frame_index in range(flyover3d_path.TOTAL_FRAMES):
         t_s = frame_index / flyover3d_path.FPS
-        pose = flyover3d_path.camera_pose_at(t_s, band, z_top, z_bot)
+        if flyover3d_path.frame_is_exempt_from_full_frame_rule(t_s):
+            exempt_frames_checked += 1
+            continue
+        frames_checked += 1
+        pose = flyover3d_path.camera_pose_at(t_s, band, z_top, z_bot, occupancy_extent)
         full, hit_fraction = frame_coverage(bvh_trees, pose)
         worst_hit_fraction = min(worst_hit_fraction, hit_fraction)
         if not full:
             misses.append({"frame": frame_index, "hit_fraction": hit_fraction})
-    return {"frames_checked": flyover3d_path.TOTAL_FRAMES, "misses": misses,
-           "worst_hit_fraction": worst_hit_fraction}
+    return {"frames_checked": frames_checked, "exempt_frames_checked": exempt_frames_checked,
+           "misses": misses, "worst_hit_fraction": worst_hit_fraction}
 
 
 def _make_unlit_emission(obj) -> None:
@@ -480,8 +517,8 @@ def _apply_pose(camera, pose: "flyover3d_path.CameraPose3D") -> None:
     bpy.context.view_layer.update()
 
 
-def render_frames(band: tuple, z_top: float, z_bot: float, frames_dir: Path, width: int,
-                  height: int, samples: int, frame_indices) -> None:
+def render_frames(band: tuple, z_top: float, z_bot: float, occupancy_extent: tuple, frames_dir: Path,
+                  width: int, height: int, samples: int, frame_indices) -> None:
     """Render `frame_indices` (each a flyover3d_path frame index) into `frames_dir`.
 
     Every frame is a complete, independent Cycles CPU render; a camera and
@@ -512,7 +549,8 @@ def render_frames(band: tuple, z_top: float, z_bot: float, frames_dir: Path, wid
     scene.camera = camera
 
     for frame_index in frame_indices:
-        pose = flyover3d_path.camera_pose_at(frame_index / flyover3d_path.FPS, band, z_top, z_bot)
+        pose = flyover3d_path.camera_pose_at(frame_index / flyover3d_path.FPS, band, z_top, z_bot,
+                                             occupancy_extent)
         _apply_pose(camera, pose)
         scene.render.filepath = str(frames_dir / f"{frame_index:06d}.png")
         started = time.monotonic()
@@ -529,13 +567,20 @@ COVERAGE_CHECK_BACKGROUND_ALPHA = 0.5  # a transparent-film pixel below this alp
                                        # anti-aliased reef edge pixel is close to 1
 
 
-def measure_background_coverage(band: tuple, z_top: float, z_bot: float,
+def measure_background_coverage(band: tuple, z_top: float, z_bot: float, occupancy_extent: tuple,
                                 frame_step: int = 6) -> tuple:
     """(worst_fraction, worst_frame_index): a transparent-film render of every `frame_step`'th
     frame across the whole path, at COVERAGE_CHECK_WIDTH_PX by COVERAGE_CHECK_HEIGHT_PX and
     COVERAGE_CHECK_SAMPLES sample, reporting the largest fraction of background (a miss ray,
     alpha 0) pixels found in any one frame: direct, per-pixel evidence for "no black anywhere",
     not an inference from the camera path's own geometry.
+
+    Round 10's own whole-model frame family (flyover3d_path.frame_is_exempt_from_full_frame_rule)
+    is deliberately not full there, so its own background fraction is expected, not a defect; this
+    function still sweeps every frame, exempt or not (the coordinator's own ray-check TODO on
+    raycast_coverage_check applies here too, held until Lauren's review of the simulation lands),
+    so its own worst_fraction today reports the exempt family's own expected background alongside
+    any genuine defect elsewhere, not only the latter.
     """
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
@@ -565,7 +610,8 @@ def measure_background_coverage(band: tuple, z_top: float, z_bot: float,
         scratch_path = str(Path(scratch) / "frame.png")
         worst_fraction, worst_frame = 0.0, None
         for frame_index in range(0, flyover3d_path.TOTAL_FRAMES, frame_step):
-            pose = flyover3d_path.camera_pose_at(frame_index / flyover3d_path.FPS, band, z_top, z_bot)
+            pose = flyover3d_path.camera_pose_at(frame_index / flyover3d_path.FPS, band, z_top, z_bot,
+                                                 occupancy_extent)
             _apply_pose(camera, pose)
             scene.render.filepath = scratch_path
             bpy.ops.render.render(write_still=True)
@@ -629,25 +675,28 @@ def main() -> None:
     bbox_min, bbox_max = import_and_prepare(args.obj, args.decimate_target_faces)
     reef_objects = [obj for obj in bpy.context.scene.objects if obj.type == "MESH"]
 
-    band, z_top, z_bot = compute_band_and_planes(bbox_min, bbox_max)
+    band, z_top, z_bot, occupancy_extent = compute_band_and_planes(bbox_min, bbox_max)
     mean_colour = compute_mean_surface_colour(bbox_min, bbox_max)
     backdrop = add_backdrop_plane(band, z_top, z_bot, mean_colour)
     bvh_trees = build_bvh_trees(reef_objects + [backdrop])
 
     if args.coverage_check:
         worst_fraction, worst_frame = measure_background_coverage(
-            band, z_top, z_bot, frame_step=args.coverage_check_frame_step)
+            band, z_top, z_bot, occupancy_extent, frame_step=args.coverage_check_frame_step)
         print("RESULT " + json.dumps({"bbox_min": list(bbox_min), "bbox_max": list(bbox_max),
                                       "band": list(band), "z_top": z_top, "z_bot": z_bot,
+                                      "occupancy_extent": list(occupancy_extent),
                                       "worst_background_fraction": worst_fraction,
                                       "worst_background_frame": worst_frame}), flush=True)
         return
 
     if args.raycast_check:
-        result = raycast_coverage_check(bvh_trees, band, z_top, z_bot)
+        result = raycast_coverage_check(bvh_trees, band, z_top, z_bot, occupancy_extent)
         print("RESULT " + json.dumps({"bbox_min": list(bbox_min), "bbox_max": list(bbox_max),
                                       "band": list(band), "z_top": z_top, "z_bot": z_bot,
+                                      "occupancy_extent": list(occupancy_extent),
                                       "frames_checked": result["frames_checked"],
+                                      "exempt_frames_checked": result["exempt_frames_checked"],
                                       "miss_count": len(result["misses"]),
                                       "misses": result["misses"][:20],
                                       "worst_hit_fraction": result["worst_hit_fraction"]}),
@@ -658,12 +707,13 @@ def main() -> None:
         frame_indices = [int(token) for token in args.frame_list.split(",") if token.strip()]
     else:
         frame_indices = list(range(args.frame_start, args.frame_end, args.frame_step))
-    render_frames(band, z_top, z_bot, frames_dir, args.width, args.height, args.samples,
-                 frame_indices)
+    render_frames(band, z_top, z_bot, occupancy_extent, frames_dir, args.width, args.height,
+                 args.samples, frame_indices)
     # One final, machine-readable line the caller parses instead of screen-scraping Blender's own
     # log output (which freely mixes in its own banners and warnings on the same stream).
     print("RESULT " + json.dumps({"bbox_min": list(bbox_min), "bbox_max": list(bbox_max),
                                   "band": list(band), "z_top": z_top, "z_bot": z_bot,
+                                  "occupancy_extent": list(occupancy_extent),
                                   "frames_rendered": len(frame_indices)}), flush=True)
 
 

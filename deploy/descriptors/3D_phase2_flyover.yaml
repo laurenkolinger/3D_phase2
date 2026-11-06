@@ -12,10 +12,13 @@ description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Me
   Path: flyover/{readable_id}_flyover.mp4. A looping 1920 by 1080 H.264 MP4 of about 80 seconds (Lauren''s
   ruling, T20261104-171356), rendered from the survey''s delivered textured model (dataset
   3D_phase2_hipoly_models, already colour corrected when colour_correction.enabled is true, since the
-  flyover step runs after it), decimated for a fast render, never the native mesh: an oblique diver''s dive
-  onto one end of the transect, a slow glide along it low and close with a few immersive passes, a rise into
-  a slow top-down pass favouring the top of the frame, and an eased return to the start pose so the file
-  loops. The camera is always above the reef; the model''s underside and back are never seen. When the
+  flyover step runs after it), decimated for a fast render, never the native mesh. Seven beats: start
+  top-down on the whole model; orbit down to reef eye level, a descending spiral, the reef always in view;
+  traverse the model''s full length at reef eye level, looking along and down onto it, always from the
+  model''s own lower long-axis world coordinate toward the higher one; fly back up; a second top-down pass
+  along the length; one full orbit around the whole model at an oblique angle, looking down; zoom out and
+  ease back to the exact start pose so the file loops. The camera is always above the reef; the model''s
+  underside and back are never seen. When the
   model cannot be read, the DEM (3D_phase2_dem_rasters) draped with the orthomosaic (3D_phase2_orthomosaics)
   stands in instead (ADR 0006), and the survey still gets a flyover with the same camera motion, never only
   a still frame; "source" on the schema records which happened. Every frame carries a label bar: the site''s

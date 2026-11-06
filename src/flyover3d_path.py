@@ -44,7 +44,7 @@ from __future__ import annotations
 import bisect
 import functools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Sequence, Tuple
 
 # -- the timeline: seven beats, named and summed close to "60 to 90 seconds", slow throughout -----
@@ -1025,3 +1025,45 @@ def smooth_safety_bound(values: Sequence[float], extreme_window_frames: int,
                          "can smooth a value back past the bound the extreme step just established")
     extremes = _running_extreme(values, extreme_window_frames, take_min)
     return _moving_average(extremes, average_window_frames)
+
+
+def dolly_toward_look_at(pose: CameraPose3D, look_at_world: Tuple[float, float, float],
+                         dolly_factor: float) -> CameraPose3D:
+    """`pose`, moved `dolly_factor` of the way from `look_at_world` (the real point, on the real
+    mesh, this pose's own forward ray hits: blender_flyover_render.find_look_at_point) back to
+    `pose`'s own original position: 1.0 leaves it unchanged, toward 0.0 moves the camera
+    arbitrarily close to look_at_world itself. yaw_deg, pitch_deg and shift_y are untouched, so
+    this never changes WHAT the frame is centred on, only how much of it fills the frame: the
+    camera slides along its own existing view ray, it does not turn.
+
+    This is the "guaranteed by construction" half of T20261104-171356 round 7's correction
+    mechanism (the other half is blender_flyover_render.find_dolly_factor, which measures, by
+    real raycasting against the actual mesh, the largest dolly_factor at which every ray this
+    pose's own frame casts still lands on the model): rather than one more hand-tuned margin
+    constant, guessed and then checked against two real surveys, the correction is measured
+    directly against whichever survey is actually running, so it holds for a shape this module's
+    own constants were never tuned against.
+
+    height_above_top_m is kept consistent with the new z (CameraPose3D's own documented
+    `z minus top_z`), recovering top_z from `pose` itself (`pose.z - pose.height_above_top_m`)
+    rather than taking it as a second argument: every pose camera_pose_at produces already
+    satisfies that identity exactly, so there is nothing a caller could get wrong by passing a
+    mismatched top_z separately.
+
+    Raises:
+        ValueError: for a dolly_factor outside (0, 1].
+
+    Example:
+        >>> p = CameraPose3D(x=10.0, y=0.0, z=5.0, yaw_deg=0.0, pitch_deg=90.0, shift_y=0.0,
+        ...                  height_above_top_m=4.0)
+        >>> dolly_toward_look_at(p, (0.0, 0.0, 1.0), 0.5)
+        CameraPose3D(x=5.0, y=0.0, z=3.0, yaw_deg=0.0, pitch_deg=90.0, shift_y=0.0, height_above_top_m=2.0)
+    """
+    if not (0.0 < dolly_factor <= 1.0):
+        raise ValueError(f"a dolly factor must be in (0, 1], got {dolly_factor!r}")
+    top_z = pose.z - pose.height_above_top_m
+    look_x, look_y, look_z = look_at_world
+    new_x = look_x + (pose.x - look_x) * dolly_factor
+    new_y = look_y + (pose.y - look_y) * dolly_factor
+    new_z = look_z + (pose.z - look_z) * dolly_factor
+    return replace(pose, x=new_x, y=new_y, z=new_z, height_above_top_m=new_z - top_z)

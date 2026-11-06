@@ -646,3 +646,52 @@ class TestSmoothSafetyBound:
 
     def test_empty_input_returns_empty(self):
         assert fp.smooth_safety_bound([], 4, 4, take_min=True) == []
+
+
+class TestDollyTowardLookAt:
+    """The pure-math half of the dolly correction: moving a pose toward its own look-at point.
+    blender_flyover_render.find_look_at_point and find_dolly_factor (bpy, untestable outside
+    Blender) supply the look_at_world point and the dolly_factor this function only applies."""
+
+    POSE = fp.CameraPose3D(x=10.0, y=0.0, z=5.0, yaw_deg=12.0, pitch_deg=38.0, shift_y=0.0,
+                           height_above_top_m=4.0)
+
+    def test_a_dolly_factor_of_one_leaves_the_pose_unchanged(self):
+        unchanged = fp.dolly_toward_look_at(self.POSE, (0.0, 0.0, 1.0), 1.0)
+        assert unchanged.x == pytest.approx(self.POSE.x)
+        assert unchanged.y == pytest.approx(self.POSE.y)
+        assert unchanged.z == pytest.approx(self.POSE.z)
+        assert unchanged.height_above_top_m == pytest.approx(self.POSE.height_above_top_m)
+
+    def test_yaw_pitch_and_shift_never_change_only_position_does(self):
+        """Dollying slides the camera along its own existing view ray; it never turns it."""
+        dollied = fp.dolly_toward_look_at(self.POSE, (0.0, 0.0, 1.0), 0.3)
+        assert dollied.yaw_deg == self.POSE.yaw_deg
+        assert dollied.pitch_deg == self.POSE.pitch_deg
+        assert dollied.shift_y == self.POSE.shift_y
+
+    def test_a_small_dolly_factor_moves_close_to_the_look_at_point(self):
+        look_at = (0.0, 0.0, 1.0)
+        dollied = fp.dolly_toward_look_at(self.POSE, look_at, 0.01)
+        assert math.dist((dollied.x, dollied.y, dollied.z), look_at) == pytest.approx(
+            0.01 * math.dist((self.POSE.x, self.POSE.y, self.POSE.z), look_at))
+
+    def test_height_above_top_m_stays_consistent_with_the_new_z(self):
+        """top_z is recovered from the pose itself (z minus height_above_top_m), so it never
+        drifts out of sync with the dollied z, whatever look_at_world or dolly_factor is passed."""
+        top_z = self.POSE.z - self.POSE.height_above_top_m
+        for factor in (1.0, 0.6, 0.1):
+            dollied = fp.dolly_toward_look_at(self.POSE, (2.0, -3.0, 0.4), factor)
+            assert dollied.height_above_top_m == pytest.approx(dollied.z - top_z)
+
+    def test_the_exact_worked_example_in_the_function_docstring(self):
+        pose = fp.CameraPose3D(x=10.0, y=0.0, z=5.0, yaw_deg=0.0, pitch_deg=90.0, shift_y=0.0,
+                               height_above_top_m=4.0)
+        dollied = fp.dolly_toward_look_at(pose, (0.0, 0.0, 1.0), 0.5)
+        assert (dollied.x, dollied.y, dollied.z) == pytest.approx((5.0, 0.0, 3.0))
+        assert dollied.height_above_top_m == pytest.approx(2.0)
+
+    @pytest.mark.parametrize("bad_factor", [0.0, -0.1, 1.1, float("nan")])
+    def test_rejects_a_dolly_factor_outside_the_open_closed_unit_interval(self, bad_factor):
+        with pytest.raises(ValueError):
+            fp.dolly_toward_look_at(self.POSE, (0.0, 0.0, 0.0), bad_factor)

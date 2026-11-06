@@ -166,3 +166,54 @@ def test_nice_scale_cm_falls_back_to_the_largest_candidate_when_every_one_is_too
 # The 3D camera path itself (ease_in_out, the beat schedule, always-above/never-behind/loop-closes)
 # is tests/test_flyover3d_path.py, against src/flyover3d_path.py, which this module's render_video
 # calls; the DEM/orthomosaic fallback mesh is tests/test_flyover3d_fallback.py.
+
+
+# -- picking the model: the cheap, local check before ever handing anything to Blender -----------
+
+def test_why_model_unreadable_accepts_a_real_looking_obj(tmp_path):
+    obj = tmp_path / "model.obj"
+    obj.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+    assert flyover._why_model_unreadable(str(obj)) is None
+
+
+def test_why_model_unreadable_for_none():
+    assert "no model path" in flyover._why_model_unreadable(None)
+
+
+def test_why_model_unreadable_for_an_empty_string():
+    assert "no model path" in flyover._why_model_unreadable("")
+
+
+def test_why_model_unreadable_for_a_missing_file(tmp_path):
+    missing = str(tmp_path / "no_such_model.obj")
+    assert "does not exist" in flyover._why_model_unreadable(missing)
+
+
+def test_why_model_unreadable_for_an_empty_file(tmp_path):
+    obj = tmp_path / "model.obj"
+    obj.write_bytes(b"")
+    assert "is empty" in flyover._why_model_unreadable(str(obj))
+
+
+def test_why_model_unreadable_for_a_file_with_no_vertex_line(tmp_path):
+    obj = tmp_path / "model.obj"
+    obj.write_text("f 1 2 3\n", encoding="utf-8")
+    assert "no vertex or no face" in flyover._why_model_unreadable(str(obj))
+
+
+def test_why_model_unreadable_for_a_file_with_no_face_line(tmp_path):
+    obj = tmp_path / "model.obj"
+    obj.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\n", encoding="utf-8")
+    assert "no vertex or no face" in flyover._why_model_unreadable(str(obj))
+
+
+def test_why_model_unreadable_for_a_hostile_non_obj_file(tmp_path):
+    obj = tmp_path / "model.obj"
+    obj.write_bytes(b"\x00\x01\xff\xfe not an obj at all")
+    assert "no vertex or no face" in flyover._why_model_unreadable(str(obj))
+
+
+def test_why_model_unreadable_for_a_directory_instead_of_a_file(tmp_path):
+    directory = tmp_path / "model.obj"
+    directory.mkdir()
+    assert "does not exist" in flyover._why_model_unreadable(str(directory))

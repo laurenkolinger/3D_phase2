@@ -327,25 +327,32 @@ def find_look_at_point(bvh_trees: list, pose: "flyover3d_path.CameraPose3D") -> 
 
 
 def find_dolly_factor(bvh_trees: list, pose: "flyover3d_path.CameraPose3D",
-                      look_at_world: tuple) -> float:
-    """The largest dolly factor in [DOLLY_FACTOR_FLOOR, 1.0] at which `pose`, dollied toward
-    `look_at_world` (flyover3d_path.dolly_toward_look_at), has every ray in its own frame hit the
-    real mesh (frame_coverage), found by bisection: dollying in only ever shrinks the frame's own
-    footprint on the ground around the same look-at point, so a dolly factor already found full
-    stays full at every smaller one tried after it (every value this bisection accepts as `lo` is
-    one frame_coverage itself called full, never an untested midpoint; this package's own
-    raycast_coverage_check independently re-checks every frame's actual coverage at the smoothed
-    factor it finally settles on, which would catch it directly if some real mesh shape ever
-    broke that assumption).
+                      look_at_world: tuple, upper_bound: float = 1.0) -> float:
+    """The largest dolly factor in [DOLLY_FACTOR_FLOOR, `upper_bound`] at which `pose`, dollied
+    toward `look_at_world` (flyover3d_path.dolly_toward_look_at), has every ray in its own frame
+    hit the real mesh (frame_coverage), found by bisection: dollying in only ever shrinks the
+    frame's own footprint on the ground around the same look-at point, so a dolly factor already
+    found full stays full at every smaller one tried after it (every value this bisection accepts
+    as `lo` is one frame_coverage itself called full, never an untested midpoint).
 
-    Returns 1.0 immediately when `pose` is already full unchanged (the common case away from a
-    ragged edge), and DOLLY_FACTOR_FLOOR when even the closest dolly this package ever applies is
-    not enough (a sign the raw pose's own look-at point is not well placed, which more dollying
-    cannot fix on its own)."""
-    full_at_one, _ = frame_coverage(bvh_trees, pose)
-    if full_at_one:
-        return 1.0
-    lo, hi = DOLLY_FACTOR_FLOOR, 1.0
+    `upper_bound` (1.0, the default) lets a caller re-tighten a factor a later step already
+    lowered once, rather than re-opening the search above a bound already accepted: see
+    compute_dolly_correction's own second pass, which exists because dollying in is not, in fact,
+    a perfect guarantee of monotonic coverage on every real, ragged mesh shape (confirmed
+    directly, not merely a theoretical worry: T20261104-171356 round 7's own first raycast-check
+    on a real survey found 27 of 2182 frames one or two rays short of full at the smoothed factor
+    their own neighbours' numbers alone would suggest was safe).
+
+    Returns `upper_bound` immediately when `pose` dollied to it is already full (the common case
+    away from a ragged edge), and DOLLY_FACTOR_FLOOR when even the closest dolly this package
+    ever applies is not enough (a sign the raw pose's own look-at point is not well placed, which
+    more dollying cannot fix on its own)."""
+    pose_at_upper = pose if upper_bound >= 1.0 else flyover3d_path.dolly_toward_look_at(
+        pose, look_at_world, upper_bound)
+    full_at_upper, _ = frame_coverage(bvh_trees, pose_at_upper)
+    if full_at_upper:
+        return upper_bound
+    lo, hi = DOLLY_FACTOR_FLOOR, upper_bound
     floor_pose = flyover3d_path.dolly_toward_look_at(pose, look_at_world, lo)
     full_at_floor, _ = frame_coverage(bvh_trees, floor_pose)
     if not full_at_floor:
@@ -369,12 +376,22 @@ def compute_dolly_correction(bvh_trees: list, bbox_min: tuple, bbox_max: tuple, 
     instead of snapping frame to frame, without ever asking for less dolly-in than any individual
     frame's own real requirement (smoothed[i] <= raw[i] always, by that function's own proof).
 
+    A second pass then re-measures every frame's actual coverage at its own smoothed factor,
+    directly against the real mesh, and tightens (never loosens) any frame found short: smoothing
+    only guarantees smoothed[i] <= raw[i], and raw[i] was only ever verified full AT raw[i]
+    itself, not at every smaller value smoothing might ask for, which assumes dollying in is a
+    perfect, universal guarantee of improving coverage; T20261104-171356 round 7's own first
+    raycast-check on a real survey found that assumption false for a small minority of frames
+    (27 of 2182, each missing one or two of 149 rays, never a large area), always right beside a
+    real, ragged edge in the footprint, not spread generally across the whole path.
+
     Returns:
         {"smoothed_factors": [float] * TOTAL_FRAMES, "look_at_points": [tuple or None] *
-        TOTAL_FRAMES, "frames_without_a_look_at_point": [int]}: the last key lists any frame
-        whose own forward ray missed the mesh entirely (find_look_at_point), which no amount of
-        dollying can fix; raycast_coverage_check and this module's own main() surface it
-        directly rather than silently leaving that frame uncorrected.
+        TOTAL_FRAMES, "frames_without_a_look_at_point": [int], "frames_tightened_in_second_pass":
+        [int]}: the second-to-last key lists any frame whose own forward ray missed the mesh
+        entirely (find_look_at_point), which no amount of dollying can fix; raycast_coverage_check
+        and this module's own main() surface it directly rather than silently leaving that frame
+        uncorrected. The last key lists every frame the second pass above actually had to tighten.
     """
     raw_factors, look_at_points, frames_without_look_at = [], [], []
     for frame_index in range(flyover3d_path.TOTAL_FRAMES):
@@ -391,8 +408,24 @@ def compute_dolly_correction(bvh_trees: list, bbox_min: tuple, bbox_max: tuple, 
         raw_factors.append(find_dolly_factor(bvh_trees, pose, look_at))
     smoothed_factors = flyover3d_path.smooth_safety_bound(
         raw_factors, DOLLY_SMOOTH_WINDOW_FRAMES, DOLLY_SMOOTH_WINDOW_FRAMES, take_min=True)
+
+    frames_tightened = []
+    for frame_index, look_at in enumerate(look_at_points):
+        if look_at is None:
+            continue
+        t_s = frame_index / flyover3d_path.FPS
+        pose = flyover3d_path.camera_pose_at(t_s, bbox_min, bbox_max, footprint_band=footprint_band,
+                                             terrain_profile=terrain_profile)
+        candidate = flyover3d_path.dolly_toward_look_at(pose, look_at, smoothed_factors[frame_index])
+        full, _ = frame_coverage(bvh_trees, candidate)
+        if not full:
+            smoothed_factors[frame_index] = find_dolly_factor(
+                bvh_trees, pose, look_at, upper_bound=smoothed_factors[frame_index])
+            frames_tightened.append(frame_index)
+
     return {"smoothed_factors": smoothed_factors, "look_at_points": look_at_points,
-           "frames_without_a_look_at_point": frames_without_look_at}
+           "frames_without_a_look_at_point": frames_without_look_at,
+           "frames_tightened_in_second_pass": frames_tightened}
 
 
 def _corrected_pose_at(frame_index: int, bbox_min: tuple, bbox_max: tuple, footprint_band,
@@ -674,6 +707,11 @@ def main() -> None:
         if missing:
             print(f"WARNING: {len(missing)} frame(s) had no forward-ray hit at all, so dolly "
                  f"correction could not run on them (first few frame indices: {missing[:10]})",
+                 flush=True)
+        tightened = dolly_correction["frames_tightened_in_second_pass"]
+        if tightened:
+            print(f"NOTE: {len(tightened)} frame(s) needed a second-pass tightening beyond what "
+                 f"smoothing alone gave them (first few frame indices: {tightened[:10]})",
                  flush=True)
 
     if args.coverage_check:

@@ -107,6 +107,22 @@ MIN_PHASE_TIMEOUT_S = 15.0
 # Blender never touches a GPU (platform rule): CUDA_VISIBLE_DEVICES is cleared on its own
 # environment, and scene.cycles.device is always "CPU" (blender_flyover_render.py).
 BLENDER_SUBPROCESS_ENV_OVERRIDES = {"CUDA_VISIBLE_DEVICES": ""}
+# Every Blender render shares this box with whatever else is running there (a Voyager 2 batch, a
+# student's own manual-edit Metashape window): niced down and capped to half the machine's own
+# CPU cores by default, so a flyover render never competes for the whole box (Lauren,
+# T20261104-171356, round 7: "flyover.py starts Blender at nice 19 with --threads set to half the
+# machine's cores... unless a setting says otherwise"). Both are still real parameters
+# (render_video's own `nice`/`threads`), so a caller that genuinely needs the whole box, or a
+# different niceness, overrides either one explicitly; this is only the default when neither is given.
+BLENDER_NICE_DEFAULT = 19
+NICE_BIN_DEFAULT = "/usr/bin/nice"
+
+
+def _default_blender_threads() -> int:
+    """Half this machine's own CPU core count, at least 1: the thread cap a Blender render uses
+    unless a caller passes an explicit `threads` value of its own."""
+    cores = os.cpu_count() or 2
+    return max(1, cores // 2)
 
 # -- ffmpeg --------------------------------------------------------------------------------------
 
@@ -521,7 +537,8 @@ def _pick_render_source(model_path: Optional[str], dem_path: Optional[str], orth
 def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int, height: int,
                         timeout_s: float, decimate_target_faces: Optional[int] = None,
                         samples: Optional[int] = None, frame_step: int = 1,
-                        threads: Optional[int] = None) -> tuple:
+                        threads: Optional[int] = None, nice: Optional[int] = BLENDER_NICE_DEFAULT,
+                        nice_bin: str = NICE_BIN_DEFAULT) -> tuple:
     """Run blender_flyover_render.py over `obj_path`, writing PNG frames into `frames_dir`.
 
     Launched with start_new_session=True, its own process group, so a
@@ -536,6 +553,16 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
             the default, renders the full, real flyover; a caller asking
             for a quick preview trades smoothness for a render that
             finishes sooner over the same real-world 80 seconds).
+        threads: Cycles' own CPU thread cap; None (the default) resolves
+            to _default_blender_threads() (half this machine's own cores),
+            never an uncapped render, so a flyover never competes for the
+            whole box against whatever else is running there. A caller
+            that genuinely needs every core passes that count explicitly.
+        nice, nice_bin: `nice_bin -n nice` is prepended to the command
+            (BLENDER_NICE_DEFAULT, 19, unless overridden); `nice=None`
+            skips the wrapper entirely (every test's own fake blender
+            uses this, since niceness is not something a unit test can
+            usefully assert on a shared CI box).
 
     Returns:
         (bbox_min, bbox_max): the rendered model's world bounding box,
@@ -546,6 +573,8 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
             finish within `timeout_s`, or its last line of stdout is not
             the expected machine-readable RESULT record.
     """
+    if threads is None:
+        threads = _default_blender_threads()
     command = [blender, "--background", "--factory-startup", "-noaudio", "--python",
               BLENDER_RENDER_SCRIPT, "--", "--obj", obj_path, "--frames-dir", frames_dir,
               "--width", str(width), "--height", str(height)]
@@ -555,8 +584,9 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
         command += ["--samples", str(samples)]
     if frame_step != 1:
         command += ["--frame-step", str(frame_step)]
-    if threads is not None:
-        command += ["--threads", str(threads)]
+    command += ["--threads", str(threads)]
+    if nice is not None:
+        command = [nice_bin, "-n", str(nice)] + command
     env = dict(os.environ, **BLENDER_SUBPROCESS_ENV_OVERRIDES)
     try:
         proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,

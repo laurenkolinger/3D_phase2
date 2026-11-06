@@ -31,6 +31,7 @@ import argparse
 import json
 import math
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -53,6 +54,13 @@ EMISSION_STRENGTH = 1.0
 OCCUPANCY_GRID_COLS = 240  # columns along the long axis: fine enough that solid_long_axis_band's
                           # own trim lands within about long_extent / 240 of the real edge
 OCCUPANCY_GRID_ROWS = 48   # rows across the short axis
+OCCUPANCY_ROW_SPAN_FRACTION = 0.35  # the centred fraction of short_extent a column must be solid
+                                    # across to count (see build_occupancy_grid's own docstring)
+MIN_USABLE_BAND_FRACTION = 0.5  # if solid_long_axis_band's own trim keeps less than this fraction
+                               # of the long axis, treat it as too ragged to usefully trim (the
+                               # same conservative call FootprintTooRaggedError already makes when
+                               # no column at all is solid) rather than recentre the whole path on
+                               # a small, possibly off-centre sliver
 TERRAIN_PROFILE_SAMPLES = 60  # points along the traverse the eye-level glide's own height follows
 RAYCAST_CLEARANCE_M = 5.0  # how far above top_z every downward raycast starts, comfortably above
                            # the decimated mesh's own highest point on every real survey measured
@@ -114,18 +122,33 @@ def _raycast_down(depsgraph, x: float, y: float, start_z: float) -> "float | Non
     return location.z if hit else None
 
 
-def build_occupancy_grid(bbox_min: tuple, bbox_max: tuple, n_cols: int, n_rows: int) -> list:
+def build_occupancy_grid(bbox_min: tuple, bbox_max: tuple, n_cols: int, n_rows: int,
+                         row_span_fraction: float = OCCUPANCY_ROW_SPAN_FRACTION) -> list:
     """A `flyover3d_footprint.solid_long_axis_band`-ready occupancy grid: `n_rows` by `n_cols`
     booleans, True where a straight-down raycast from well above `bbox_max`'s own top finds the
-    real decimated mesh, sampled across the bounding box's own full horizontal extent (long axis
-    along the columns, short along the rows, matching whichever of X or Y is actually longer)."""
+    real decimated mesh, sampled along the bounding box's own full long axis (the columns) but
+    only the centred `row_span_fraction` of its short axis (the rows): requiring every row of the
+    bounding box's own FULL cross-track width to be solid is far stricter than any beat's own
+    camera actually needs (REEF_EYE_HEIGHT_FRACTION frames a window far narrower than short_extent
+    itself; even TOPDOWN_HEIGHT_SHORT_FRACTION's own margin is built against raggedness, not
+    against every row of the box being literally occupied), and on a real, irregularly-shaped
+    reef (never a perfect rectangle) it left almost nothing solid (confirmed directly: a real
+    check render against MRS_T1_2023ann found a band covering under 10 percent of the survey's
+    own length, T20261104-171356 round 7, which recentred the whole path onto an arbitrary, badly
+    off-centre sliver and put real black back in six of seven check frames). A narrower, centred
+    row span is both the geometrically honest criterion (what the tightest camera position in
+    this path actually needs to see) and the one that is not so strict a ragged real shape fails
+    it almost everywhere."""
+    bpy.context.view_layer.update()  # the decimate modifier was just applied; make sure the
+                                     # depsgraph below evaluates the resulting mesh, not a stale one
     depsgraph = bpy.context.evaluated_depsgraph_get()
     start_z = bbox_max[2] + RAYCAST_CLEARANCE_M
     long_axis_is_x = (bbox_max[0] - bbox_min[0]) >= (bbox_max[1] - bbox_min[1])
+    row_margin = (1.0 - row_span_fraction) / 2.0
     grid = []
     for row in range(n_rows):
         row_values = []
-        row_frac = (row + 0.5) / n_rows
+        row_frac = row_margin + row_span_fraction * (row + 0.5) / n_rows
         for col in range(n_cols):
             col_frac = (col + 0.5) / n_cols
             if long_axis_is_x:
@@ -244,6 +267,70 @@ def render_frames(bbox_min: tuple, bbox_max: tuple, frames_dir: Path, width: int
         print(f"FRAME {frame_index} {time.monotonic() - started:.3f}", flush=True)
 
 
+COVERAGE_CHECK_WIDTH_PX = 160  # the coordinator's own named size for this check: small enough
+COVERAGE_CHECK_HEIGHT_PX = 90  # that a dense sweep of the whole path finishes in minutes, not hours
+COVERAGE_CHECK_SAMPLES = 1    # "1 sample is enough": this measures geometry (did any ray miss
+                              # the mesh), not render quality, so noise does not matter
+COVERAGE_CHECK_BACKGROUND_ALPHA = 0.5  # a transparent-film pixel below this alpha counts as
+                                       # background: a miss ray's own alpha is exactly 0, any real
+                                       # anti-aliased reef edge pixel is close to 1
+
+
+def measure_background_coverage(bbox_min: tuple, bbox_max: tuple, footprint_band=None,
+                                terrain_profile=None, frame_step: int = 4) -> tuple:
+    """(worst_fraction, worst_frame_index): a transparent-film render of every `frame_step`'th
+    frame across the whole path, at COVERAGE_CHECK_WIDTH_PX by COVERAGE_CHECK_HEIGHT_PX and
+    COVERAGE_CHECK_SAMPLES sample, reporting the largest fraction of background (a miss ray,
+    alpha 0) pixels found in any one frame: direct, per-pixel evidence for "no black anywhere"
+    (T20261104-171356, round 7), not an inference from the camera path's own geometry.
+    """
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.use_denoising = False
+    scene.cycles.samples = COVERAGE_CHECK_SAMPLES
+    scene.render.resolution_x = COVERAGE_CHECK_WIDTH_PX
+    scene.render.resolution_y = COVERAGE_CHECK_HEIGHT_PX
+    scene.render.resolution_percentage = 100
+    scene.render.film_transparent = True
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGBA"
+    scene.world = bpy.data.worlds.new("flyover_coverage_check")
+    background = scene.world.node_tree.nodes["Background"]
+    background.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+    background.inputs["Strength"].default_value = 0.0
+
+    camera_data = bpy.data.cameras.new("flyover_coverage_camera")
+    camera_data.lens_unit = "FOV"
+    camera_data.angle = math.radians(flyover3d_path.CAMERA_FOV_DEG)
+    camera = bpy.data.objects.new("flyover_coverage_camera", camera_data)
+    bpy.context.collection.objects.link(camera)
+    scene.camera = camera
+
+    with tempfile.TemporaryDirectory(prefix="flyover3d_coverage_") as scratch:
+        scratch_path = str(Path(scratch) / "frame.png")
+        worst_fraction, worst_frame = 0.0, None
+        for frame_index in range(0, flyover3d_path.TOTAL_FRAMES, frame_step):
+            t_s = frame_index / flyover3d_path.FPS
+            pose = flyover3d_path.camera_pose_at(t_s, bbox_min, bbox_max,
+                                                 footprint_band=footprint_band,
+                                                 terrain_profile=terrain_profile)
+            _apply_pose(camera, pose)
+            scene.render.filepath = scratch_path
+            bpy.ops.render.render(write_still=True)
+            image = bpy.data.images.load(scratch_path)
+            try:
+                pixels = image.pixels[:]
+            finally:
+                bpy.data.images.remove(image)
+            alpha_channel = pixels[3::4]
+            background_fraction = sum(1 for a in alpha_channel
+                                      if a < COVERAGE_CHECK_BACKGROUND_ALPHA) / len(alpha_channel)
+            if background_fraction > worst_fraction:
+                worst_fraction, worst_frame = background_fraction, frame_index
+    return worst_fraction, worst_frame
+
+
 def build_parser() -> argparse.ArgumentParser:
     """This driver's own argument parser (argv is everything after Blender's own "--")."""
     parser = argparse.ArgumentParser(description="Render one survey's 3D flyover frames.")
@@ -267,6 +354,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "terrain-profile sampling (the raw bounding box's own full extent, no "
                         "terrain-following): for a fast debug or check-frame render where the "
                         "extra raycast pass is not worth its own cost.")
+    parser.add_argument("--coverage-check", action="store_true", help="Instead of rendering real "
+                        "frames, sweep the whole path at a tiny transparent-film resolution and "
+                        "report the worst frame's own background fraction (see "
+                        "measure_background_coverage); --coverage-check-frame-step controls how "
+                        "dense the sweep is.")
+    parser.add_argument("--coverage-check-frame-step", type=int, default=4, help="Check every "
+                        "Nth frame during --coverage-check (4, the default, covers the whole "
+                        "path in well under the time a real render takes).")
     return parser
 
 
@@ -283,17 +378,35 @@ def main() -> None:
 
     footprint_band = None
     terrain_profile = None
-    worst_background_fraction = None
     if not args.no_footprint:
         grid = build_occupancy_grid(bbox_min, bbox_max, OCCUPANCY_GRID_COLS, OCCUPANCY_GRID_ROWS)
         try:
-            footprint_band = flyover3d_footprint.solid_long_axis_band(grid)
+            candidate_band = flyover3d_footprint.solid_long_axis_band(grid)
+            band_fraction = candidate_band[1] - candidate_band[0]
+            if band_fraction < MIN_USABLE_BAND_FRACTION:
+                print(f"WARNING: the solid band {candidate_band} covers only "
+                     f"{band_fraction:.2f} of the long axis, under MIN_USABLE_BAND_FRACTION "
+                     f"({MIN_USABLE_BAND_FRACTION}); framing from the full bounding box instead "
+                     "rather than recentring the path on a small, possibly off-centre sliver",
+                     flush=True)
+            else:
+                footprint_band = candidate_band
         except flyover3d_footprint.FootprintTooRaggedError as exc:
             print(f"WARNING: {exc}; framing from the full bounding box instead", flush=True)
         traverse_start, traverse_end = flyover3d_path.traverse_ends_for(bbox_min, bbox_max,
                                                                         footprint_band)
         terrain_profile = sample_terrain_profile(traverse_start, traverse_end, bbox_max[2],
                                                  TERRAIN_PROFILE_SAMPLES)
+
+    if args.coverage_check:
+        worst_fraction, worst_frame = measure_background_coverage(
+            bbox_min, bbox_max, footprint_band=footprint_band, terrain_profile=terrain_profile,
+            frame_step=args.coverage_check_frame_step)
+        print("RESULT " + json.dumps({"bbox_min": list(bbox_min), "bbox_max": list(bbox_max),
+                                      "footprint_band": list(footprint_band) if footprint_band else None,
+                                      "worst_background_fraction": worst_fraction,
+                                      "worst_background_frame": worst_frame}), flush=True)
+        return
 
     if args.frame_list:
         frame_indices = [int(token) for token in args.frame_list.split(",") if token.strip()]

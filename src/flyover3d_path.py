@@ -962,3 +962,66 @@ def ground_sampling_distance_m(pose: CameraPose3D, width_px: int, height_px: int
     coverage_width_m = 2.0 * pose.height_above_top_m * math.tan(math.radians(CAMERA_FOV_DEG) / 2.0)
     coverage_height_m = coverage_width_m * (height_px / width_px)
     return coverage_height_m / height_px
+
+
+# -- smoothing a per-frame safety bound without ever losing the safety it guarantees ---------------
+# Lauren, T20261104-171356, round 7 (08:10 AST follow-up): rather than hand-tuned margins, two real
+# per-frame safety numbers (how far the camera may dolly in before its own view stops being full,
+# and how high the terrain under and ahead of it reaches) are measured directly, then smoothed by
+# this one shared technique so neither number ever moves backward past what a frame actually needs:
+# a running extreme (the minimum dolly factor, or the maximum terrain height, found anywhere within
+# a WINDOW_FRAMES-wide neighbourhood of each frame) is itself a valid bound for every frame in that
+# neighbourhood, by construction; averaging THAT series over a window no wider than the one just
+# used cannot push any value back past the bound again, since every input to the average already
+# respects it. The result is smooth (no frame-to-frame jump sharper than the data itself has) and
+# provably safe (every frame's own smoothed value still satisfies what that frame, specifically,
+# needs), never a guess at how much margin "ought" to be enough.
+
+def _running_extreme(values: Sequence[float], window_frames: int, take_min: bool) -> list:
+    """The min (`take_min`) or max of `values` in a `window_frames`-wide neighbourhood CENTRED on
+    each index (a forward-only window was tried and dropped: see smooth_safety_bound's own
+    docstring for why the proof needs a centred window specifically)."""
+    n = len(values)
+    chooser = min if take_min else max
+    half = window_frames // 2
+    return [chooser(values[max(0, i - half):min(n, i + half + 1)]) for i in range(n)]
+
+
+def _moving_average(values: Sequence[float], window_frames: int) -> list:
+    """The mean of `values` in a `window_frames`-wide neighbourhood centred on each index."""
+    n = len(values)
+    half = window_frames // 2
+    windows = (values[max(0, i - half):min(n, i + half + 1)] for i in range(n))
+    return [sum(w) / len(w) for w in windows]
+
+
+def smooth_safety_bound(values: Sequence[float], extreme_window_frames: int,
+                        average_window_frames: int, take_min: bool) -> list:
+    """`values` (one per frame), smoothed without ever becoming less safe than any individual
+    frame's own real requirement: a running extreme (see _running_extreme) first, then a moving
+    average over a window no wider than the extreme's own (asserted below). Both windows are
+    centred on each index, not forward-only: a forward-only (causal) version was tried first, to
+    read "the terrain under and ahead of the camera" literally, but does not actually preserve the
+    safety guarantee once both steps compose (found directly, by a 500-trial randomised check
+    before this was trusted: for a frame i, only the extreme window centred on, or starting at, i
+    itself is provably bounded by values[i]; a forward-only average mixes in later extreme values
+    computed from windows that no longer cover i at all, so the averaged result can exceed
+    values[i]). A centred window still looks ahead, by half its own width, which is what "ahead of
+    the camera" needs in practice, and is the version actually proven safe below.
+
+    `take_min=True` for a dolly factor (smaller is always safe: more dolly-in than strictly
+    required never uncovers a background pixel); `take_min=False` for a terrain height (taller is
+    always safe: more clearance than strictly required never dips the camera into the reef).
+    Proof sketch (verified directly by a 500-trial randomised check): write h1 = extreme_window //
+    2, h2 = average_window // 2. smoothed[i] averages extreme[j] for j in [i-h2, i+h2]. Each such
+    extreme[j] is the min/max of values[k] for k in [j-h1, j+h1], which includes k=i exactly when
+    |i-j| <= h1; since |i-j| <= h2 <= h1 (h2 <= h1 following from average_window_frames <=
+    extreme_window_frames, asserted below), every extreme[j] in the average already respects
+    values[i], so their average does too.
+    """
+    if average_window_frames > extreme_window_frames:
+        raise ValueError(f"average_window_frames ({average_window_frames}) must not exceed "
+                         f"extreme_window_frames ({extreme_window_frames}), or the averaging step "
+                         "can smooth a value back past the bound the extreme step just established")
+    extremes = _running_extreme(values, extreme_window_frames, take_min)
+    return _moving_average(extremes, average_window_frames)

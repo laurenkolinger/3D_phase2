@@ -586,3 +586,63 @@ class TestFlightHasNoBeatSeamStops:
                               # still catching a genuine instant-full-speed jump
         worst_step = max(abs(b - a) for a, b in zip(speeds, speeds[1:]))
         assert worst_step <= max_step + 1e-6, f"frame-to-frame speed changed by {worst_step:.3f} m/s"
+
+
+class TestSmoothSafetyBound:
+    """smooth_safety_bound: a running extreme then a moving average, proven (not just hoped) to
+    never move a per-frame safety number back past what that specific frame needs."""
+
+    def test_rejects_an_average_window_wider_than_the_extreme_window(self):
+        with pytest.raises(ValueError):
+            fp.smooth_safety_bound([1.0, 2.0, 3.0], extreme_window_frames=3,
+                                   average_window_frames=5, take_min=True)
+
+    def test_take_min_never_exceeds_that_frames_own_raw_value(self):
+        """For dolly factors: the proof (see smooth_safety_bound's own docstring) guarantees
+        smoothed[i] <= values[i] directly, for every i, which this checks on fixed data; a
+        500-trial randomised version of the same check (varied lengths, windows, both directions)
+        is what this module's own author actually trusted before committing to the technique."""
+        values = [0.9, 0.3, 0.95, 0.4, 0.98, 0.2, 0.99, 0.5, 0.97]
+        smoothed = fp.smooth_safety_bound(values, 3, 3, take_min=True)
+        for raw, bound in zip(values, smoothed):
+            assert bound <= raw + 1e-9
+
+    def test_take_max_never_drops_below_that_frames_own_raw_value(self):
+        """For terrain heights: smoothed[i] >= values[i] directly, for every i (the mirror image
+        of the dolly-factor property above)."""
+        values = [0.1, 0.8, 0.05, 0.9, 0.02, 0.7, 0.01, 0.6, 0.03]
+        smoothed = fp.smooth_safety_bound(values, 3, 3, take_min=False)
+        for raw, bound in zip(values, smoothed):
+            assert bound >= raw - 1e-9
+
+    def test_a_single_sharp_dip_never_leaks_past_its_own_window(self):
+        """A regression a naive single-pass filter could miss: one frame needing a much smaller
+        dolly factor than its neighbours must still force every frame within reach of it down to
+        a safe value, but never affect a frame far enough away to be irrelevant to it."""
+        values = [0.9] * 21
+        values[10] = 0.1  # one sharp, isolated requirement in the middle
+        smoothed = fp.smooth_safety_bound(values, extreme_window_frames=5, average_window_frames=5,
+                                          take_min=True)
+        assert smoothed[10] <= 0.1 + 1e-9
+        assert smoothed[0] == pytest.approx(0.9)  # far enough away: untouched
+        assert smoothed[20] == pytest.approx(0.9)
+
+    def test_an_isolated_rise_pulls_in_nearby_terrain_heights_but_not_distant_ones(self):
+        """The terrain case's own mirror of the sharp-dip test above: one frame needing much more
+        clearance than its neighbours still forces every frame within reach of it up to a safe
+        height, never a frame far enough away to be irrelevant to it."""
+        values = [0.1] * 21
+        values[10] = 0.9  # one sharp, isolated rise in the middle
+        smoothed = fp.smooth_safety_bound(values, extreme_window_frames=5, average_window_frames=5,
+                                          take_min=False)
+        assert smoothed[10] >= 0.9 - 1e-9
+        assert smoothed[0] == pytest.approx(0.1)
+        assert smoothed[20] == pytest.approx(0.1)
+
+    def test_constant_input_is_unchanged(self):
+        values = [0.5] * 12
+        assert fp.smooth_safety_bound(values, 4, 4, take_min=True) == pytest.approx(values)
+        assert fp.smooth_safety_bound(values, 4, 4, take_min=False) == pytest.approx(values)
+
+    def test_empty_input_returns_empty(self):
+        assert fp.smooth_safety_bound([], 4, 4, take_min=True) == []

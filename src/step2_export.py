@@ -241,15 +241,25 @@ def bundle_bytes(bundle: str, skip_rasters: bool) -> int:
     return total
 
 
-def raster_assets(chunk) -> list:
-    """Every orthomosaic and DEM asset of a chunk: Metashape 2's asset lists, else the single default assets."""
+def _assets(chunk, attributes) -> list:
+    """The chunk's assets named by (plural, single) attribute pairs: Metashape 2's lists, else the single defaults."""
     assets = []
-    for plural, single in RASTER_ATTRIBUTES:
+    for plural, single in attributes:
         items = getattr(chunk, plural, None)
         if items is None:
             items = [getattr(chunk, single, None)]
         assets.extend(a for a in items if a is not None)
     return assets
+
+
+def raster_assets(chunk) -> list:
+    """Every orthomosaic and DEM asset of a chunk."""
+    return _assets(chunk, RASTER_ATTRIBUTES)
+
+
+def orthomosaic_assets(chunk) -> list:
+    """Every orthomosaic asset of a chunk."""
+    return _assets(chunk, RASTER_ATTRIBUTES[:1])
 
 
 def progress_callback(readable_id: str, index: int, count: int, stage: str,
@@ -1271,6 +1281,8 @@ class Exporter:
                 # video. With the setting off a turn must be indistinguishable from one that never
                 # had this step (survey T20261104-171356, review defect 1).
                 self.run_step(result, "flyover", readable_id, lambda: self.step_flyover(readable_id, ortho), mode)
+        if ortho and not self.params["psx"]["keep_ortho_and_dem"]:
+            self.drop_orthomosaic(readable_id, chunk, result)
         self.save_working_copy()
         result["complete"] = ortho is not None
         self.save_result(result)
@@ -1305,14 +1317,43 @@ class Exporter:
         gc.collect()
         return holding
 
+    def drop_orthomosaic(self, readable_id: str, chunk, result: dict) -> None:
+        """Remove a chunk's built orthomosaic once every step that reads it is done.
+
+        Metashape's internal orthomosaic is 30 to 40 times the exported GeoTIFF (394 GB against about
+        12 GB for MRS T1 2025_pbl), and by now the GeoTIFF is exported, checked and colour corrected
+        and the markers, reports, preview and flyover are written, so the working copy does not keep
+        it: the save that follows writes the removal into the working copy and frees the space while
+        the run goes on (Lauren, 2026-11-06). A resumed run reuses this chunk's recorded products and
+        never needs the asset again; a later step left unfinished rebuilds it. A removal that fails
+        leaves a note and the run goes on with the asset kept.
+        """
+        try:
+            assets = orthomosaic_assets(chunk)
+            if assets:
+                chunk.remove(assets)
+        except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+            note = f"the built orthomosaic of {readable_id} could not be removed from the working copy: {exc}"
+        else:
+            note = (None if not orthomosaic_assets(chunk) else
+                    f"the built orthomosaic of {readable_id} was still in the working copy after its removal")
+        built = self.state.get("ortho_built")
+        if isinstance(built, dict):
+            built.pop(readable_id, None)
+        result["orthomosaic_removed"] = note is None
+        if note:
+            result["notes"].append(note)
+            events.emit("note", id=readable_id, text=note)
+
     def drop_rasters(self):
         """Remove every orthomosaic and DEM asset from every chunk before the psx save.
 
-        The removal is not saved into the working copy (the save that follows
-        writes the output folder's psx), so a resume still finds the built
-        assets there. Every chunk is read again afterwards, so a removal
-        that returns without removing is caught as surely as one that
-        raises.
+        Each chunk's internal orthomosaic is already gone from the working
+        copy (drop_orthomosaic, once its last reader finished); this removal
+        takes the DEMs out of the saved psx only and is not saved into the
+        working copy, so a resume still finds the DEMs there. Every chunk is
+        read again afterwards, so a removal that returns without removing is
+        caught as surely as one that raises.
 
         Returns:
             None, or the note when an asset could not be removed.

@@ -63,7 +63,9 @@ def test_a_failed_removal_is_a_note_and_the_psx_keeps_the_assets(world, monkeypa
 
 def test_the_space_check_runs_again_after_a_failed_removal(real, monkeypatch):
     monkeypatch.setenv("FAKE_MS_REMOVE", "raise")
-    monkeypatch.setenv("FAKE_MS_DISK_SHORT", "remove:1")
+    # Each of the two surveys first tries to shed its internal orthomosaic (remove calls 1 and 2, both
+    # refused here); the psx save's removal is the third call, from which the disk reads full.
+    monkeypatch.setenv("FAKE_MS_DISK_SHORT", "remove:3")
     assert fake_project.run_real(real) == 1
     assert not (real.output / "psx" / PSX_OUT).exists()
     registry = real.registry()

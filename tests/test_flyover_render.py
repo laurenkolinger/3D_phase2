@@ -80,16 +80,19 @@ def make_ortho(path: Path, width: int = 20, height: int = 10) -> None:
 
 def fake_blender(tmp_path: Path, name: str = "fake_blender.py", frames_rendered: int = None,
                  exit_code: int = 0, write_result: bool = True, sleep_s: float = 0.0,
-                 bbox_min=(0.0, 0.0, 0.0), bbox_max=(1.0, 1.0, 0.2)) -> str:
-    """A stand-in for /snap/bin/blender: parses --frames-dir/--width/--height out of its own argv
-    (everything blender_flyover_render.py would otherwise read after Blender's own "--"), writes
-    `frames_rendered` (default: flyover3d_path.TOTAL_FRAMES, patched down to FAST_FRAMES by the
-    fast_render fixture) tiny solid PNGs there, and prints the same "RESULT {json}" line the real
-    script's main() does.
+                 bbox_min=(0.0, 0.0, 0.0), bbox_max=(1.0, 1.0, 0.2), frame_step: int = 1) -> str:
+    """A stand-in for /snap/bin/blender: parses --frames-dir/--width/--height/--frame-step out of
+    its own argv (everything blender_flyover_render.py would otherwise read after Blender's own
+    "--"), writes `frames_rendered` (default: however many indices a full-length, `frame_step`-
+    strided render would produce, patched down to FAST_FRAMES by the fast_render fixture) tiny
+    solid PNGs there, each named by its real flyover3d_path frame index (0, frame_step,
+    2*frame_step, ...), the same convention the real blender_flyover_render.py uses, and prints
+    the same "RESULT {json}" line the real script's main() does.
     """
     from PIL import Image
     path = tmp_path / name
-    expected = flyover3d_path.TOTAL_FRAMES if frames_rendered is None else frames_rendered
+    expected = (len(range(0, flyover3d_path.TOTAL_FRAMES, frame_step)) if frames_rendered is None
+               else frames_rendered)
     body = (
         "import json, sys, time\n"
         "from pathlib import Path\n"
@@ -100,8 +103,10 @@ def fake_blender(tmp_path: Path, name: str = "fake_blender.py", frames_rendered:
         f"frames_dir = Path(opt('--frames-dir'))\n"
         "frames_dir.mkdir(parents=True, exist_ok=True)\n"
         "width, height = int(opt('--width')), int(opt('--height'))\n"
+        f"step = int(opt('--frame-step', '1'))\n"
         "from PIL import Image\n"
-        f"for i in range({expected}):\n"
+        f"for n in range({expected}):\n"
+        "    i = n * step\n"
         "    Image.new('RGB', (width, height), (10, 120, 90)).save(frames_dir / f'{i:06d}.png')\n"
     )
     if write_result:
@@ -152,6 +157,40 @@ def test_render_video_with_a_real_model_produces_a_real_mp4(tmp_path, fast_rende
     assert stream["codec_name"] == "h264"
     assert int(stream["width"]) == FAST_WIDTH and int(stream["height"]) == FAST_HEIGHT
     assert int(stream["nb_frames"]) == FAST_FRAMES
+
+
+def test_a_frame_step_renders_fewer_frames_at_a_proportionally_lower_fps(tmp_path, fast_render):
+    """A quick preview's own lever: a real 2026-11-05 trial measured Blender's own per-frame cost
+    as overhead-dominated (far less than proportional to a resolution or sample-count cut), so
+    frame_step is the one reliable way to bound wall-clock time. The delivered file's own frame
+    rate drops with it, so playback still spans the full real-world duration, not sped up."""
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    step = 4
+    blender = fake_blender(tmp_path, frame_step=step)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+
+    result = flyover.render_video(str(model_path), None, None, out_path, "x", blender, FFMPEG,
+                                  timeout_s=30, frame_step=step)
+
+    expected_frames = len(range(0, FAST_FRAMES, step))
+    expected_fps = flyover3d_path.FPS / step
+    assert result["frames"] == expected_frames
+    assert result["fps"] == pytest.approx(expected_fps)
+    stream = ffprobe_stream(out_path)
+    assert int(stream["nb_frames"]) == expected_frames
+    numerator, denominator = stream["r_frame_rate"].split("/")  # ffprobe's own "num/den" form
+    assert float(numerator) / float(denominator) == pytest.approx(expected_fps, rel=0.01)
+
+
+def test_a_bad_frame_step_raises_flyover_error(tmp_path, fast_render):
+    model_path = tmp_path / "model.obj"
+    make_obj(model_path)
+    blender = fake_blender(tmp_path)
+    out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
+    with pytest.raises(flyover.FlyoverError, match="frame_step"):
+        flyover.render_video(str(model_path), None, None, out_path, "x", blender, FFMPEG, timeout_s=30,
+                             frame_step=0)
 
 
 def test_render_video_cleans_up_its_working_directory(tmp_path, fast_render, monkeypatch):

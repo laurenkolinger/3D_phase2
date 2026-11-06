@@ -376,12 +376,14 @@ def _draw_label(canvas, text: str, scale: Optional[tuple], font) -> None:
     draw.text((bar_left + (px - caption_w) / 2.0, bar_top + 2), caption, font=font, fill=LABEL_TEXT_RGB)
 
 
-def _ffmpeg_command(ffmpeg: str, out_path, width: int, height: int) -> list:
-    """The ffmpeg argv that reads `width` by `height` raw RGB24 frames from stdin at
-    flyover3d_path.FPS and writes `out_path` as H.264 in an MP4 ready to stream before it finishes
-    downloading (faststart)."""
+def _ffmpeg_command(ffmpeg: str, out_path, width: int, height: int, fps) -> list:
+    """The ffmpeg argv that reads `width` by `height` raw RGB24 frames from stdin at `fps` and
+    writes `out_path` as H.264 in an MP4 ready to stream before it finishes downloading
+    (faststart). `fps` is flyover3d_path.FPS divided by a preview's own frame step when one was
+    used (so the file's own real-world duration still matches the full 80-second path, however
+    many frames actually depict it), never a hardcoded constant."""
     return [ffmpeg, "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{width}x{height}", "-r", str(flyover3d_path.FPS), "-i", "-", "-an",
+           "-s", f"{width}x{height}", "-r", str(fps), "-i", "-", "-an",
            "-c:v", "libx264", "-preset", FFMPEG_PRESET, "-crf", str(FFMPEG_CRF),
            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-loglevel", "error", str(out_path)]
 
@@ -410,9 +412,10 @@ def _write_frames(stdin, frames) -> None:
             pass
 
 
-def _run_ffmpeg_over_frames(ffmpeg: str, out_path, frames, timeout_s: float, width: int, height: int) -> None:
+def _run_ffmpeg_over_frames(ffmpeg: str, out_path, frames, timeout_s: float, width: int, height: int,
+                            fps) -> None:
     """Pipe every raw RGB24 frame `frames` yields (each exactly `width` by `height` pixels, raw
-    RGB24) into ffmpeg, writing `out_path`.
+    RGB24) into ffmpeg at `fps`, writing `out_path`.
 
     ffmpeg's stderr goes to a temporary file, never a pipe, so a message
     there can never block the frame writes the way an unread stderr pipe
@@ -434,7 +437,7 @@ def _run_ffmpeg_over_frames(ffmpeg: str, out_path, frames, timeout_s: float, wid
         raise FlyoverError(f"a temporary file for ffmpeg's log could not be opened: {exc}") from exc
     with log_file:
         try:
-            proc = subprocess.Popen(_ffmpeg_command(ffmpeg, out_path, width, height), stdin=subprocess.PIPE,
+            proc = subprocess.Popen(_ffmpeg_command(ffmpeg, out_path, width, height, fps), stdin=subprocess.PIPE,
                                     stderr=log_file)
         except OSError as exc:
             raise FlyoverError(f"ffmpeg ({ffmpeg}) could not be started: {exc}") from exc
@@ -517,7 +520,7 @@ def _pick_render_source(model_path: Optional[str], dem_path: Optional[str], orth
 
 def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int, height: int,
                         timeout_s: float, decimate_target_faces: Optional[int] = None,
-                        samples: Optional[int] = None) -> tuple:
+                        samples: Optional[int] = None, frame_step: int = 1) -> tuple:
     """Run blender_flyover_render.py over `obj_path`, writing PNG frames into `frames_dir`.
 
     Launched with start_new_session=True, its own process group, so a
@@ -526,6 +529,12 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
     launches this whole script, and how _run_ffmpeg_over_frames launches
     ffmpeg: the same "kill the group, not just the one pid" shape
     throughout this feature).
+
+    Parameters:
+        frame_step: render every Nth frame index instead of every one (1,
+            the default, renders the full, real flyover; a caller asking
+            for a quick preview trades smoothness for a render that
+            finishes sooner over the same real-world 80 seconds).
 
     Returns:
         (bbox_min, bbox_max): the rendered model's world bounding box,
@@ -543,6 +552,8 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
         command += ["--decimate-target-faces", str(decimate_target_faces)]
     if samples is not None:
         command += ["--samples", str(samples)]
+    if frame_step != 1:
+        command += ["--frame-step", str(frame_step)]
     env = dict(os.environ, **BLENDER_SUBPROCESS_ENV_OVERRIDES)
     try:
         proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -566,9 +577,10 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
         record = json.loads(result_line[len("RESULT "):])
     except json.JSONDecodeError as exc:
         raise FlyoverError(f"blender's RESULT line could not be parsed: {exc}") from exc
-    if record.get("frames_rendered") != flyover3d_path.TOTAL_FRAMES:
+    expected = len(range(0, flyover3d_path.TOTAL_FRAMES, frame_step))
+    if record.get("frames_rendered") != expected:
         raise FlyoverError(f"blender reported {record.get('frames_rendered')} frame(s) rendered, "
-                          f"expected {flyover3d_path.TOTAL_FRAMES}")
+                          f"expected {expected}")
     return tuple(record["bbox_min"]), tuple(record["bbox_max"])
 
 
@@ -585,27 +597,39 @@ def _kill_process_group(proc) -> None:
         proc.kill()
 
 
-def _labelled_frames(frames_dir: str, bbox_min: tuple, bbox_max: tuple, label_text: str, font):
+def _labelled_frames(frames_dir: str, bbox_min: tuple, bbox_max: tuple, label_text: str, font,
+                     expected_count: int):
     """Yield one raw RGB24 frame per rendered PNG in `frames_dir`, in frame order, each with the
     label bar (and, while the camera is top-down, the scale bar) drawn on.
 
+    Each PNG's own filename (blender_flyover_render.py names every frame by its real
+    flyover3d_path frame index, zero-padded) is parsed for the index camera_pose_at needs, never
+    assumed from this loop's own position: a preview rendered with a frame step skips indices, so
+    the Nth file on disk is not frame N. The scale bar's own ground-sampling-distance math reads
+    each canvas's actual pixel size, never a hardcoded constant, so a smaller preview resolution
+    gets a correctly-scaled bar, not production's own.
+
     Raises:
         FlyoverError: when `frames_dir` holds a different number of PNGs
-            than flyover3d_path.TOTAL_FRAMES (Blender's own RESULT count
-            already checked this once; this is the second, independent
-            check against what is actually on disk).
+            than `expected_count` (Blender's own RESULT count already
+            checked this once; this is the second, independent check
+            against what is actually on disk), or a filename that is not
+            a bare frame index.
     """
     image, _draw, _font_mod = _pil()
     paths = sorted(Path(frames_dir).glob("*.png"))
-    if len(paths) != flyover3d_path.TOTAL_FRAMES:
-        raise FlyoverError(f"{frames_dir} holds {len(paths)} rendered frame(s), "
-                          f"expected {flyover3d_path.TOTAL_FRAMES}")
-    for frame_index, path in enumerate(paths):
+    if len(paths) != expected_count:
+        raise FlyoverError(f"{frames_dir} holds {len(paths)} rendered frame(s), expected {expected_count}")
+    for path in paths:
+        try:
+            frame_index = int(path.stem)
+        except ValueError as exc:
+            raise FlyoverError(f"{path} is not named by a bare frame index") from exc
         t_s = frame_index / flyover3d_path.FPS
         pose = flyover3d_path.camera_pose_at(t_s, bbox_min, bbox_max)
-        gsd = flyover3d_path.ground_sampling_distance_m(pose, OUTPUT_WIDTH_PX, OUTPUT_HEIGHT_PX)
-        scale = nice_scale_cm(gsd) if gsd is not None else None
         canvas = image.open(path).convert("RGB")
+        gsd = flyover3d_path.ground_sampling_distance_m(pose, canvas.width, canvas.height)
+        scale = nice_scale_cm(gsd) if gsd is not None else None
         _draw_label(canvas, label_text, scale, font)
         yield canvas.tobytes()
 
@@ -614,7 +638,7 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
                  label_text: str, blender: str, ffmpeg: str, timeout_s: float,
                  work_root: Optional[str] = None, width: Optional[int] = None,
                  height: Optional[int] = None, decimate_target_faces: Optional[int] = None,
-                 samples: Optional[int] = None) -> dict:
+                 samples: Optional[int] = None, frame_step: int = 1) -> dict:
     """Render `label_text`'s looping 3D flyover of `model_path` (or its DEM/ortho fallback) to `out_path`.
 
     Two phases share `timeout_s` from one deadline clock: Blender's
@@ -647,6 +671,16 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
         decimate_target_faces, samples: forwarded to
             blender_flyover_render.py when given, overriding its own
             defaults (a faster, lower-quality preview render).
+        frame_step: render and deliver every Nth frame of the full
+            80-second path instead of every one (1, the default, is the
+            real production flyover); the delivered video's own frame
+            rate is reduced by the same factor, so a quick preview still
+            plays back over the real 80 seconds, just less smoothly, not
+            sped up. Per-frame Blender cost at this resolution is
+            overhead-dominated (confirmed directly: a 2.25x reduction in
+            samples and triangle count together cut per-frame time by
+            well under 2.25x), so this is the only lever that reliably
+            trades smoothness for a bounded wall-clock render time.
 
     Returns:
         {"frames", "fps", "width_px", "height_px", "seconds", "source"}.
@@ -657,6 +691,10 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
     """
     width = OUTPUT_WIDTH_PX if width is None else width
     height = OUTPUT_HEIGHT_PX if height is None else height
+    if not isinstance(frame_step, int) or frame_step < 1:
+        raise FlyoverError(f"frame_step must be a whole number of 1 or more, got {frame_step!r}")
+    expected_frames = len(range(0, flyover3d_path.TOTAL_FRAMES, frame_step))
+    output_fps = flyover3d_path.FPS / frame_step
     started = time.monotonic()
     deadline = started + timeout_s
     work_dir = tempfile.mkdtemp(prefix="flyover3d_", dir=work_root)
@@ -668,7 +706,7 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
 
         blender_timeout = max(MIN_PHASE_TIMEOUT_S, deadline - time.monotonic())
         bbox_min, bbox_max = _run_blender_render(blender, source_obj, frames_dir, width, height,
-                                                 blender_timeout, decimate_target_faces, samples)
+                                                 blender_timeout, decimate_target_faces, samples, frame_step)
 
         out_path = Path(out_path)
         try:
@@ -682,16 +720,16 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
         except OSError as exc:
             raise FlyoverError(f"a stale partial render {partial} could not be removed: {exc}") from exc
 
-        frames = _labelled_frames(frames_dir, bbox_min, bbox_max, label_text, font)
+        frames = _labelled_frames(frames_dir, bbox_min, bbox_max, label_text, font, expected_frames)
         ffmpeg_timeout = max(MIN_PHASE_TIMEOUT_S, deadline - time.monotonic())
-        _run_ffmpeg_over_frames(ffmpeg, partial, frames, ffmpeg_timeout, width, height)
+        _run_ffmpeg_over_frames(ffmpeg, partial, frames, ffmpeg_timeout, width, height, output_fps)
         try:
             os.replace(partial, out_path)
         except OSError as exc:
             raise FlyoverError(f"the finished render {partial} could not be moved to {out_path}: {exc}") from exc
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
-    result = {"frames": flyover3d_path.TOTAL_FRAMES, "fps": flyover3d_path.FPS, "width_px": width,
+    result = {"frames": expected_frames, "fps": output_fps, "width_px": width,
              "height_px": height, "seconds": round(time.monotonic() - started, 1),
              "source": "fallback_dem_ortho" if note else "model"}
     if note:
@@ -703,10 +741,10 @@ def build_flyover(model: Optional[str], dem: Optional[str], ortho: Optional[str]
                   site_table: str, manifest: Optional[str], blender: str, ffmpeg: str, timeout_s: float,
                   work_root: Optional[str] = None, width: Optional[int] = None,
                   height: Optional[int] = None, decimate_target_faces: Optional[int] = None,
-                  samples: Optional[int] = None) -> dict:
+                  samples: Optional[int] = None, frame_step: int = 1) -> dict:
     """Render one survey's flyover; never raises, so its caller is always a subprocess this script
-    controls to the end. `work_root`, `width`, `height`, `decimate_target_faces` and `samples` are
-    passed straight through to render_video (see its own docstring).
+    controls to the end. `work_root`, `width`, `height`, `decimate_target_faces`, `samples` and
+    `frame_step` are passed straight through to render_video (see its own docstring).
 
     Returns:
         {"path", "frames", "fps", "width_px", "height_px", "seconds",
@@ -719,7 +757,7 @@ def build_flyover(model: Optional[str], dem: Optional[str], ortho: Optional[str]
         manifest_path = Path(manifest) if manifest else None
         text = label_line(readable_id, site_names, manifest_path)
         stats = render_video(model, dem, ortho, out, text, blender, ffmpeg, timeout_s, work_root, width,
-                             height, decimate_target_faces, samples)
+                             height, decimate_target_faces, samples, frame_step)
         return {"path": str(out), **stats}
     except FlyoverError as exc:
         return {"error": str(exc)}
@@ -758,6 +796,10 @@ def build_parser() -> argparse.ArgumentParser:
                                                                               "blender_flyover_render.py's own decimation target (a quick preview asks for fewer).")
     parser.add_argument("--samples", type=int, default=None, help="Overrides blender_flyover_render.py's "
                                                                  "own Cycles sample count (a quick preview asks for fewer).")
+    parser.add_argument("--frame-step", type=int, default=1, help="Render and deliver every Nth frame of "
+                                                                "the full 80-second path (1, the default, is the real flyover); the delivered "
+                                                                "video's own frame rate drops by the same factor, so it still plays back over "
+                                                                "the real 80 seconds, just less smoothly.")
     return parser
 
 
@@ -766,7 +808,7 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     result = build_flyover(args.model, args.dem, args.ortho, args.out, args.readable_id, args.site_table,
                            args.manifest, args.blender, args.ffmpeg, args.timeout_s, args.work_root,
-                           args.width, args.height, args.decimate_target_faces, args.samples)
+                           args.width, args.height, args.decimate_target_faces, args.samples, args.frame_step)
     result_path = Path(args.result_json)
     try:
         result_path.parent.mkdir(parents=True, exist_ok=True)

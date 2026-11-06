@@ -6,9 +6,9 @@ Purpose: Render one survey's looping 3D flyover video of its delivered
     oblique angle, glides along it close and low with a few immersive
     passes, rises into a slow top-down pass favouring the top of the
     frame, and eases back to the start pose so the file loops, with a
-    label bar on every frame (site, transect, survey date, the TCRMP
-    period in words) and a scale bar in centimetres while the camera is
-    top-down. This is step2_export.py's step_flyover, called as a
+    label composited onto every frame (site, transect, survey date, the
+    TCRMP period in words) and a scale bar in centimetres while the
+    camera is top-down. This is step2_export.py's step_flyover, called as a
     subprocess the same way that file already calls
     tools/texture_tone_apply.py under colour_correction.interpreter (see
     that file's module docstring): Metashape's own Python 3.9 never
@@ -28,7 +28,7 @@ Outputs: the MP4 at --out, written only on success; --result-json always,
     the caller in step2_export.py never raises on either outcome (a
     flyover failure is logged as a note, never a ChunkFailed).
 Environment: needs rasterio, numpy and Pillow (only for the DEM/ortho
-    fallback and the label bar), which Metashape's own Python and the
+    fallback and the label), which Metashape's own Python and the
     default test interpreter (vicarius_ui_os/.venv) do not carry; see
     flyover.interpreter's default, the vicarius-tagfab conda environment.
     The 3D render itself happens in a separate Blender subprocess
@@ -69,21 +69,33 @@ import flyover3d_path
 OUTPUT_WIDTH_PX = 1920
 OUTPUT_HEIGHT_PX = 1080
 
-# -- the label bar -----------------------------------------------------------------------------
+# -- the label: composited straight onto each frame, no background band or box (Lauren, --------
+# T20261104-171356: "the site, transect and season text, plus the scale bar, go straight onto the
+# picture with a soft dark shadow. No band and no box. Text goes bottom-left and the scale bar
+# bottom-right as now"). Every size below is a fraction of the canvas's own width, not a fixed
+# pixel count, so the same relative design reads the same at any resolution ("sized to read at
+# 960 px wide and still look clean at 480 px"): each fraction reproduces this package's own
+# previously-tuned pixel size exactly at a 960 px wide canvas, so round 9's own preview changes
+# only its background, never its size.
 
-LABEL_BAR_RGB = (14, 14, 16)
-LABEL_TEXT_RGB = (235, 235, 235)
-LABEL_BAR_HEIGHT_PX = 72
-LABEL_MARGIN_PX = 28
-LABEL_FONT_PX = 28
+LABEL_TEXT_RGB = (242, 242, 242)
+LABEL_SHADOW_RGB = (0, 0, 0)
+LABEL_SHADOW_ALPHA = 150  # out of 255: dark enough to read over bright coral, soft enough (with
+                         # the blur below) not to read as a hard-edged box
+LABEL_FONT_WIDTH_FRACTION = 28.0 / 960.0
+LABEL_MARGIN_WIDTH_FRACTION = 28.0 / 960.0
+LABEL_SHADOW_OFFSET_WIDTH_FRACTION = 2.0 / 960.0
+LABEL_SHADOW_BLUR_WIDTH_FRACTION = 3.0 / 960.0
+LABEL_MIN_FONT_PX = 12  # a floor so an unusually small render never asks for illegible text
 LABEL_SEPARATOR = "  |  "
 FONT_BOLD_PATH = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 
 SCALE_BAR_NICE_CM = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000)
 SCALE_BAR_TARGET_PX = 150.0
 SCALE_BAR_MIN_VISIBLE_PX = 4.0
-SCALE_BAR_THICKNESS_PX = 3
-SCALE_BAR_TICK_PX = 9
+SCALE_BAR_THICKNESS_WIDTH_FRACTION = 3.0 / 960.0
+SCALE_BAR_TICK_WIDTH_FRACTION = 9.0 / 960.0
+SCALE_BAR_MIN_THICKNESS_PX = 1  # a floor so an unusually small render never draws a vanishing line
 CM_PER_M = 100.0
 
 # -- identifying a survey -----------------------------------------------------------------------
@@ -243,7 +255,7 @@ def read_survey_date(manifest_path: Path, readable_id: str) -> Optional[date]:
 
 
 def label_line(readable_id: str, site_names: dict, manifest_path: Optional[Path]) -> str:
-    """The label bar's one line of text for `readable_id`.
+    """The label's one line of text for `readable_id`.
 
     For example "Meri Shoal (MRS)  |  transect 1  |  7 December 2023  |  2023 Annual" when
     every part is known. The survey date is left out when `manifest_path` is None or the
@@ -311,9 +323,10 @@ def _numpy():
 
 
 def _pil():
-    """(PIL.Image, PIL.ImageDraw, PIL.ImageFont), imported on first use (see the module docstring)."""
-    from PIL import Image, ImageDraw, ImageFont
-    return Image, ImageDraw, ImageFont
+    """(PIL.Image, PIL.ImageDraw, PIL.ImageFont, PIL.ImageFilter), imported on first use (see the
+    module docstring)."""
+    from PIL import Image, ImageDraw, ImageFont, ImageFilter
+    return Image, ImageDraw, ImageFont, ImageFilter
 
 
 def to_display_uint8(arr):
@@ -346,50 +359,95 @@ def to_display_uint8(arr):
 
 
 def _font(size_px: int):
-    """The label bar's font at `size_px`: the platform's DejaVu Sans Bold.
+    """The label's font at `size_px`: the platform's DejaVu Sans Bold.
 
     Raises:
         FlyoverError: when the font file is not installed on this box.
     """
-    _image, _draw, image_font = _pil()
+    _image, _draw, image_font, _filter = _pil()
     try:
         return image_font.truetype(str(FONT_BOLD_PATH), size_px)
     except OSError as exc:
         raise FlyoverError(f"the label font {FONT_BOLD_PATH} is not installed: {exc}") from exc
 
 
-def _draw_label(canvas, text: str, scale: Optional[tuple], font) -> None:
-    """Draw the label bar onto `canvas` in place: `text` left, `scale` (cm, output px) right.
+def _label_font_px(width_px: int) -> int:
+    """The label's own font size for a canvas `width_px` wide.
 
-    Reads `canvas`'s own size (never the module's OUTPUT_WIDTH_PX/OUTPUT_HEIGHT_PX constants
-    directly), so this function always matches whatever resolution Blender actually rendered,
-    including a quick preview's own lower resolution.
-
-    `scale` is None outside the top-down beat (flyover3d_path.ground_sampling_distance_m), or
-    when the ground sampling distance it returns maps to no SCALE_BAR_NICE_CM candidate at all;
-    the bar then carries the text alone, never a drawn bar with no meaning.
+    LABEL_FONT_WIDTH_FRACTION of `width_px`, floored at LABEL_MIN_FONT_PX so an unusually small
+    render (for example a quick preview) never asks for illegible text.
     """
-    _image, image_draw, _font_mod = _pil()
-    width, height = canvas.size
-    draw = image_draw.Draw(canvas)
-    bar_top = height - LABEL_BAR_HEIGHT_PX
-    draw.rectangle([0, bar_top, width, height], fill=LABEL_BAR_RGB)
+    return max(LABEL_MIN_FONT_PX, round(width_px * LABEL_FONT_WIDTH_FRACTION))
+
+
+def _paint_label_content(draw, width: int, height: int, text: str, scale: Optional[tuple], font,
+                         margin: int, fill: tuple, offset: int) -> None:
+    """Paint `text` bottom-left and `scale`'s bar and caption bottom-right onto `draw`, every
+    position shifted `offset` pixels down and right of its own true position.
+
+    _draw_label calls this twice from the same layout math: once with a dark, part-transparent
+    `fill` and `offset` greater than zero for the blurred shadow pass, once with LABEL_TEXT_RGB
+    and `offset` zero for the crisp pass on top, so the two passes always agree, pixel for pixel,
+    on where everything sits.
+    """
     _left, top_t, _right, bottom_t = draw.textbbox((0, 0), text, font=font)
-    text_y = bar_top + (LABEL_BAR_HEIGHT_PX - (bottom_t - top_t)) // 2 - top_t
-    draw.text((LABEL_MARGIN_PX, text_y), text, font=font, fill=LABEL_TEXT_RGB)
+    text_bottom = height - margin
+    draw.text((margin + offset, text_bottom - (bottom_t - top_t) - top_t + offset), text,
+              font=font, fill=fill)
     if scale is None:
         return
     cm, px = scale
     caption = f"{cm} cm"
-    bar_right = width - LABEL_MARGIN_PX
-    bar_y = bar_top + LABEL_BAR_HEIGHT_PX * 2 // 3
+    thickness = max(SCALE_BAR_MIN_THICKNESS_PX, round(width * SCALE_BAR_THICKNESS_WIDTH_FRACTION))
+    tick = max(SCALE_BAR_MIN_THICKNESS_PX, round(width * SCALE_BAR_TICK_WIDTH_FRACTION))
+    bar_right = width - margin
     bar_left = bar_right - px
-    draw.line([(bar_left, bar_y), (bar_right, bar_y)], fill=LABEL_TEXT_RGB, width=SCALE_BAR_THICKNESS_PX)
+    bar_y = height - margin - tick
+    draw.line([(bar_left + offset, bar_y + offset), (bar_right + offset, bar_y + offset)],
+             fill=fill, width=thickness)
     for end_x in (bar_left, bar_right):
-        draw.line([(end_x, bar_y - SCALE_BAR_TICK_PX), (end_x, bar_y + SCALE_BAR_TICK_PX)],
-                 fill=LABEL_TEXT_RGB, width=SCALE_BAR_THICKNESS_PX)
+        draw.line([(end_x + offset, bar_y - tick + offset), (end_x + offset, bar_y + tick + offset)],
+                 fill=fill, width=thickness)
     caption_w = draw.textlength(caption, font=font)
-    draw.text((bar_left + (px - caption_w) / 2.0, bar_top + 2), caption, font=font, fill=LABEL_TEXT_RGB)
+    _left, cap_top, _right, cap_bottom = draw.textbbox((0, 0), caption, font=font)
+    caption_bottom = bar_y - tick - max(1, margin // 3)
+    draw.text((bar_left + (px - caption_w) / 2.0 + offset,
+              caption_bottom - (cap_bottom - cap_top) - cap_top + offset),
+             caption, font=font, fill=fill)
+
+
+def _draw_label(canvas, text: str, scale: Optional[tuple], font) -> None:
+    """Composite `text` (bottom-left) and `scale` (cm, output px; bottom-right) straight onto
+    `canvas` in place, each with a soft dark shadow and no background band or box.
+
+    Lauren approved this design over the earlier opaque bar (T20261104-171356): "the site,
+    transect and season text, plus the scale bar, go straight onto the picture with a soft dark
+    shadow. No band and no box."
+
+    Reads `canvas`'s own size (never a hardcoded constant), so every size here (text, margin,
+    shadow offset and blur, scale bar thickness and ticks) scales with whatever resolution was
+    actually rendered, including a quick preview's own lower resolution (see this module's "the
+    label" comment above LABEL_TEXT_RGB).
+
+    `scale` is None outside the top-down beat (flyover3d_path.ground_sampling_distance_m), or
+    when the ground sampling distance it returns maps to no SCALE_BAR_NICE_CM candidate at all;
+    the scale bar is skipped entirely then, never drawn with no meaning.
+    """
+    image, image_draw, _font_mod, image_filter = _pil()
+    width, height = canvas.size
+    margin = max(1, round(width * LABEL_MARGIN_WIDTH_FRACTION))
+    offset = max(1, round(width * LABEL_SHADOW_OFFSET_WIDTH_FRACTION))
+    blur_radius = max(1.0, width * LABEL_SHADOW_BLUR_WIDTH_FRACTION)
+
+    shadow_layer = image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    _paint_label_content(image_draw.Draw(shadow_layer), width, height, text, scale, font, margin,
+                        (*LABEL_SHADOW_RGB, LABEL_SHADOW_ALPHA), offset)
+    shadow_layer = shadow_layer.filter(image_filter.GaussianBlur(radius=blur_radius))
+
+    composited = image.alpha_composite(canvas.convert("RGBA"), shadow_layer)
+    _paint_label_content(image_draw.Draw(composited), width, height, text, scale, font, margin,
+                        (*LABEL_TEXT_RGB, 255), 0)
+    canvas.paste(composited.convert("RGB"), (0, 0))
 
 
 def _ffmpeg_command(ffmpeg: str, out_path, width: int, height: int, fps) -> list:
@@ -635,7 +693,7 @@ def _kill_process_group(proc) -> None:
 def _labelled_frames(frames_dir: str, band: tuple, z_top: float, z_bot: float, label_text: str,
                      font, expected_count: int):
     """Yield one raw RGB24 frame per rendered PNG in `frames_dir`, in frame order, each with the
-    label bar (and, while the camera is top-down, the scale bar) drawn on.
+    label (and, while the camera is top-down, the scale bar) composited onto it.
 
     Each PNG's own filename (blender_flyover_render.py names every frame by its real
     flyover3d_path frame index, zero-padded) is parsed for the index camera_pose_at needs, never
@@ -651,7 +709,7 @@ def _labelled_frames(frames_dir: str, band: tuple, z_top: float, z_bot: float, l
             against what is actually on disk), or a filename that is not
             a bare frame index.
     """
-    image, _draw, _font_mod = _pil()
+    image, _draw, _font_mod, _filter = _pil()
     paths = sorted(Path(frames_dir).glob("*.png"))
     if len(paths) != expected_count:
         raise FlyoverError(f"{frames_dir} holds {len(paths)} rendered frame(s), expected {expected_count}")
@@ -739,7 +797,7 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
     os.makedirs(frames_dir, exist_ok=True)
     try:
         source_obj, note = _pick_render_source(model_path, dem_path, ortho_path, work_dir)
-        font = _font(LABEL_FONT_PX)
+        font = _font(_label_font_px(width))
 
         blender_timeout = max(MIN_PHASE_TIMEOUT_S, deadline - time.monotonic())
         band, z_top, z_bot = _run_blender_render(blender, source_obj, frames_dir, width, height,

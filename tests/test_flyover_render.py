@@ -377,12 +377,23 @@ def test_a_read_only_output_folder_raises_flyover_error(tmp_path, fast_render):
         read_only.chmod(0o755)  # tmp_path's own cleanup needs write access back
 
 
-# -- the label bar and scale bar actually land on the frame --------------------------------------
+# -- the see-through label and scale bar appear on the frame, with no band or box ----------------
+# (Lauren approved this design over the earlier opaque bar, T20261104-171356: "the site, transect
+# and season text, plus the scale bar, go straight onto the picture with a soft dark shadow. No
+# band and no box.")
 
-def test_the_label_bar_pixels_are_present_in_the_rendered_video(tmp_path, fast_render):
-    """A crude but real check: the label bar's own background colour appears in the bottom rows of
-    the first decoded frame, proving _draw_label really ran against the fake-blender frame, not
-    just that ffmpeg produced *a* video."""
+CHANGED_PIXEL_DELTA_THRESHOLD = 15  # sum of per-channel abs difference from the fake frame's own
+                                    # pure fill colour; comfortably above H.264 noise on a flat
+                                    # region (the old bar-pixel check tolerated <=2 per channel,
+                                    # so <=6 summed) and comfortably below a genuinely labelled
+                                    # pixel's own delta (500 or more, confirmed by hand against
+                                    # the fill colour used here and in fast_render)
+
+
+def test_the_label_composites_onto_the_frame_with_no_band_or_box(tmp_path, fast_render):
+    """The real pipeline, fake blender through a real ffmpeg encode: the label disturbs the fake
+    frame's own solid fill colour only where the text sits, bottom-left, never across a band or
+    box that would also disturb the top of the frame."""
     model_path = tmp_path / "model.obj"
     make_obj(model_path)
     blender = fake_blender(tmp_path)
@@ -393,10 +404,38 @@ def test_the_label_bar_pixels_are_present_in_the_rendered_video(tmp_path, fast_r
     subprocess.run([FFMPEG, "-y", "-i", str(out_path), "-frames:v", "1", str(frame_png)],
                    capture_output=True, timeout=30, check=True)
     from PIL import Image
-    pixels = np.array(Image.open(frame_png).convert("RGB"))
-    bottom_row = pixels[-1]
-    label_bar_rgb = np.array(flyover.LABEL_BAR_RGB)
-    assert np.any(np.all(np.abs(bottom_row.astype(int) - label_bar_rgb) <= 2, axis=-1))
+    pixels = np.array(Image.open(frame_png).convert("RGB")).astype(int)
+    fake_fill_rgb = np.array((10, 120, 90))  # fake_blender's own solid PNG fill, see make_obj's
+                                             # neighbour fake_blender() above
+    changed = np.abs(pixels - fake_fill_rgb).sum(axis=-1) > CHANGED_PIXEL_DELTA_THRESHOLD
+    height, width = changed.shape
+
+    assert not changed[: height // 2, :].any(), "no band or box: the top half must stay untouched"
+    assert changed[height * 2 // 3 :, : max(1, width // 8)].any(), "text must disturb bottom-left"
+
+
+def test_the_scale_bar_draws_more_than_the_text_alone():
+    """_draw_label's own scale bar adds pixels beyond the site/transect/season text: a direct,
+    isolated check (no render_video, no ffmpeg) of the one promise the end-to-end test above
+    cannot easily isolate, since the fake pipeline's own short preview never reaches a frame past
+    the top-down hold where ground_sampling_distance_m stops returning one."""
+    from PIL import Image
+    width, height = 200, 120
+    fill = (10, 120, 90)
+    font = flyover._font(flyover._label_font_px(width))
+
+    text_only = Image.new("RGB", (width, height), fill)
+    flyover._draw_label(text_only, "Meri Shoal (MRS)", None, font)
+
+    text_and_scale = Image.new("RGB", (width, height), fill)
+    flyover._draw_label(text_and_scale, "Meri Shoal (MRS)", (50, 60.0), font)
+
+    fill_arr = np.array(fill)
+    changed_text_only = (np.abs(np.array(text_only).astype(int) - fill_arr).sum(axis=-1)
+                        > CHANGED_PIXEL_DELTA_THRESHOLD).sum()
+    changed_text_and_scale = (np.abs(np.array(text_and_scale).astype(int) - fill_arr).sum(axis=-1)
+                             > CHANGED_PIXEL_DELTA_THRESHOLD).sum()
+    assert changed_text_and_scale > changed_text_only
 
 
 # -- every Blender render shares this box politely (T20261104-171356, round 7) -------------------

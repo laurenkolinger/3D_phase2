@@ -1,0 +1,466 @@
+"""
+Module: src/flyover3d_simulate.py
+Purpose: A pure-Python drawn simulation of the 3D flyover's camera choreography (round 10), for
+    Lauren to review before any real Blender render: "simulate this with a drawing of a 10x(1-2)
+    square. I will review that simulation." Feeds flyover3d_path.camera_pose_at the exact inputs
+    the real renderer (blender_flyover_render.py) would derive for a synthetic flat strip 10 m
+    long and 1.5 m wide: a band, two height planes, and an occupancy extent, found the same way
+    (shrink the full extent by BAND_SHRINK_M for the band; a thin slab between z_top and z_bot),
+    then draws each frame with Pillow, never with bpy: no Blender needed to review the
+    choreography itself, only the real mesh's own exact footprint later needs one.
+Inputs: none (the strip's own shape is this module's own STRIP_LONG_M / STRIP_SHORT_M).
+Outputs: one MP4 at the path main() is given, two panels per frame (the simulated camera view,
+    left; a top-down map of the strip with the camera's own position, heading and field of view,
+    right) over a caption naming the current part of the flight and the time.
+Environment: needs numpy and Pillow (never bpy, never rasterio): this is reviewed by eye, long
+    before any real survey's own mesh is involved.
+"""
+from __future__ import annotations
+
+import math
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+from typing import Optional, Tuple
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+import flyover3d_path
+
+# -- the synthetic strip: a flat 10 x 1.5 m rectangle, lying at z = 0 --------------------------
+STRIP_LONG_M = 10.0
+STRIP_SHORT_M = 1.5
+STRIP_Z_TOP = 0.0
+STRIP_Z_BOT = -0.05  # a thin slab: this strip is flat, so z_top and z_bot are not meaningfully
+                     # different real surfaces, but camera_pose_at requires z_bot strictly below
+                     # z_top (flyover3d_path.MIN_SLAB_THICKNESS_M-sized, matching
+                     # blender_flyover_render.compute_band_and_planes's own degenerate-band
+                     # fallback for a real, genuinely flat patch of reef)
+BAND_SHRINK_M = 0.03  # mirrors blender_flyover_render.BAND_SHRINK_M exactly (that module needs
+                      # bpy and cannot be imported here; the value is copied, never the function,
+                      # since one module's code is never imported across another's clone, the
+                      # same rule flyover.py's own module docstring states for to_display_uint8)
+
+# -- the strip's own markings: light grey, a centre line, a cross line and number at every ------
+# metre, a green band at the start end (0 m), a red band at the far end (10 m)
+STRIP_RGB = (165, 168, 162)
+LINE_RGB = (90, 93, 88)
+LINE_HALF_WIDTH_M = 0.015
+START_BAND_RGB = (60, 150, 70)
+END_BAND_RGB = (170, 60, 55)
+END_BAND_WIDTH_M = 0.3
+BACKGROUND_RGB = (0, 0, 0)
+
+# -- the left panel: the simulated camera view, the same lens, aspect, fps and duration as the --
+# real video; drawn at a lower internal resolution for speed, then scaled up to the real one, so
+# a 2182-frame simulation finishes in minutes, not hours (a per-pixel Python raytrace at the full
+# resolution would not)
+CAMERA_VIEW_WIDTH_PX = 960
+CAMERA_VIEW_HEIGHT_PX = 540
+RAYTRACE_WIDTH_PX = 240
+RAYTRACE_HEIGHT_PX = 135
+CAMERA_CLIP_START_M = 0.02  # matches blender_flyover_render.CAMERA_CLIP_START_M (copied for the
+                           # same reason BAND_SHRINK_M is, above): a ray's own real 3D distance to
+                           # its hit point closer than this reads as a miss, the same near-clip
+                           # behaviour the real render's own camera has
+
+# -- the right panel: a fixed top-down map of the whole strip -----------------------------------
+MAP_WIDTH_PX = 480
+MAP_HEIGHT_PX = 540
+MAP_MARGIN_PX = 40
+CAMERA_MARKER_RADIUS_PX = 6
+CAMERA_HEADING_LENGTH_PX = 30
+CAMERA_MARKER_RGB = (235, 200, 60)
+FRUSTUM_OUTLINE_RGB = (235, 200, 60)
+MAP_BACKGROUND_RGB = (25, 25, 28)
+
+CAPTION_HEIGHT_PX = 56
+CAPTION_RGB = (235, 235, 235)
+PANEL_GAP_PX = 12
+FONT_PATH = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+METRE_LABEL_FONT_PX = 14
+CAPTION_FONT_PX = 22
+
+
+class FlyoverSimulateError(RuntimeError):
+    """Raised when this module cannot produce the simulation (a missing font, a failed ffmpeg)."""
+
+
+def strip_band_and_occupancy_extent() -> Tuple[tuple, float, float, tuple]:
+    """(band, z_top, z_bot, occupancy_extent): the synthetic strip's own four values, found the
+    same way blender_flyover_render.compute_band_and_planes would for a real, perfectly solid,
+    perfectly flat rectangular patch of reef (the occupancy extent is the strip's own full
+    extent; the band is that extent shrunk by BAND_SHRINK_M on every side, same as a real,
+    perfectly solid heightfield's own largest occupied rectangle would be)."""
+    occupancy_extent = (0.0, STRIP_LONG_M, 0.0, STRIP_SHORT_M)
+    band = (BAND_SHRINK_M, STRIP_LONG_M - BAND_SHRINK_M,
+           BAND_SHRINK_M, STRIP_SHORT_M - BAND_SHRINK_M)
+    return band, STRIP_Z_TOP, STRIP_Z_BOT, occupancy_extent
+
+
+def beat_name_at(t_s: float) -> str:
+    """The current part of the flight's own plain-language name at `t_s` seconds into the loop,
+    for the caption line: the same beat boundaries flyover3d_path.camera_pose_at and
+    frame_is_exempt_from_full_frame_rule use, named for a person reading the simulation rather
+    than for the module's own internal variables.
+    """
+    fp = flyover3d_path
+    if t_s <= fp.TOPDOWN_START_S or t_s >= fp.TOTAL_DURATION_S:
+        return "hold: the whole transect, top down"
+    offset = t_s - fp.TOPDOWN_START_S
+    f1 = fp.ORBIT_DOWN_S
+    f1b = fp.EARLY_EXEMPT_END_S
+    f2 = f1 + fp.TRAVERSE_S
+    f3 = f2 + fp.FLY_UP_S
+    f4 = f3 + fp.TOPDOWN_PASS_S
+    f4b = f4 + fp.ORBIT_EASE_FRACTION * fp.ORBIT_AROUND_S
+    f5 = f4 + fp.ORBIT_AROUND_S
+    f5b = fp.LATE_EXEMPT_START_S
+    if offset < f1:
+        return "descending to the end-on view"
+    if offset < f1b:
+        return "early traverse: easing down to reef eye level"
+    if offset < f2:
+        return "traverse: gliding the full length at reef eye level"
+    if offset < f3:
+        return "climbing back to top down"
+    if offset < f4:
+        return "second top-down pass"
+    if offset < f4b:
+        return "easing into the orbit"
+    if offset < f5:
+        return "orbit: one full turn, oblique"
+    if offset < f5b:
+        return "zoom return: easing back toward top down"
+    return "zoom return: arriving at the hold"
+
+
+# -- the left panel: a per-pixel raytrace of the camera's own view of the flat strip -------------
+
+def _frame_ray_grid(pose: "flyover3d_path.CameraPose3D", width_px: int, height_px: int
+                    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(dx, dy, dz): width_px by height_px arrays, the world-space ray direction (unnormalised,
+    matching blender_flyover_render._frame_ray_directions's own "unit forward progress" shape:
+    forward plus a right and an up term) for every pixel of `pose`'s own view, the same lens
+    (flyover3d_path.CAMERA_FOV_DEG) and aspect (flyover3d_path.ASPECT_HEIGHT_OVER_WIDTH) every
+    real frame uses."""
+    forward = flyover3d_path._forward_vector(pose.yaw_deg, pose.pitch_deg)
+    right = flyover3d_path._right_vector(pose.yaw_deg)
+    up = flyover3d_path._up_vector(pose.yaw_deg, pose.pitch_deg)
+    half_h_tan = math.tan(math.radians(flyover3d_path.CAMERA_FOV_DEG) / 2.0)
+    half_v_tan = half_h_tan * flyover3d_path.ASPECT_HEIGHT_OVER_WIDTH
+    u = np.linspace(-half_h_tan, half_h_tan, width_px, dtype=np.float64)
+    v = np.linspace(half_v_tan, -half_v_tan, height_px, dtype=np.float64)  # row 0 is the TOP
+    u_grid, v_grid = np.meshgrid(u, v)
+    dx = forward[0] + right[0] * u_grid + up[0] * v_grid
+    dy = forward[1] + right[1] * u_grid + up[1] * v_grid
+    dz = forward[2] + right[2] * u_grid + up[2] * v_grid
+    return dx, dy, dz
+
+
+def _classify_strip_colours(x: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """(rgb, visible): `rgb` is x's own shape plus a trailing 3 (uint8), the strip's own colour
+    at every (x, y) world point; `visible` is True where (x, y) falls on the strip at all
+    (0 <= x <= STRIP_LONG_M, 0 <= y <= STRIP_SHORT_M), False elsewhere (background, drawn by the
+    caller, never by this function). On the strip: a cross line at every integer metre, the
+    centre line, a green band at the start end, a red band at the far end, light grey otherwise;
+    checked in that priority order, each one drawn over whatever came before it.
+    """
+    visible = (x >= 0.0) & (x <= STRIP_LONG_M) & (y >= 0.0) & (y <= STRIP_SHORT_M)
+    rgb = np.empty(x.shape + (3,), dtype=np.uint8)
+    rgb[..., :] = STRIP_RGB
+    centre_line = np.abs(y - STRIP_SHORT_M / 2.0) <= LINE_HALF_WIDTH_M
+    rgb[centre_line] = LINE_RGB
+    distance_to_metre = np.abs(x - np.round(x))
+    cross_line = distance_to_metre <= LINE_HALF_WIDTH_M
+    rgb[cross_line] = LINE_RGB
+    start_band = x <= END_BAND_WIDTH_M
+    rgb[start_band] = START_BAND_RGB
+    end_band = x >= STRIP_LONG_M - END_BAND_WIDTH_M
+    rgb[end_band] = END_BAND_RGB
+    return rgb, visible
+
+
+def render_camera_view(pose: "flyover3d_path.CameraPose3D", width_px: int = RAYTRACE_WIDTH_PX,
+                       height_px: int = RAYTRACE_HEIGHT_PX) -> np.ndarray:
+    """A height_px by width_px by 3 uint8 array, `pose`'s own simulated view of the synthetic
+    strip: the same flat-plane raytrace blender_flyover_render's own real renderer draws over a
+    real, textured mesh, simplified to one plane (the strip's own flat z = 0) since this module's
+    whole point is the camera's own choreography, not a photoreal render. A ray that points above
+    the horizon, misses the strip, or hits closer than CAMERA_CLIP_START_M reads as
+    BACKGROUND_RGB, the same "no mesh here" the real render's own black world background means.
+    """
+    dx, dy, dz = _frame_ray_grid(pose, width_px, height_px)
+    image = np.empty((height_px, width_px, 3), dtype=np.uint8)
+    image[..., :] = BACKGROUND_RGB
+    downward = dz < 0.0
+    # t: how far along each (unnormalised) ray direction the strip's own z = STRIP_Z_TOP plane
+    # is; only meaningful where the ray points down at all (downward), else left at a harmless
+    # placeholder (1.0) that the downward mask excludes from every later step anyway.
+    t = np.where(downward, (STRIP_Z_TOP - pose.z) / np.where(downward, dz, -1.0), 1.0)
+    ray_length = np.sqrt(dx * dx + dy * dy + dz * dz)
+    real_distance = t * ray_length
+    hit_x = pose.x + t * dx
+    hit_y = pose.y + t * dy
+    strip_rgb, on_strip = _classify_strip_colours(hit_x, hit_y)
+    hits = downward & (t > 0.0) & (real_distance >= CAMERA_CLIP_START_M) & on_strip
+    image[hits] = strip_rgb[hits]
+    return image
+
+
+def _metre_mark_label_positions(pose: "flyover3d_path.CameraPose3D", width_px: int, height_px: int
+                                ) -> list:
+    """[(metre, x_px, y_px), ...]: every integer metre mark (0 to STRIP_LONG_M) that projects
+    inside `pose`'s own frame, at pixel coordinates in a `width_px` by `height_px` image (origin
+    top-left, matching Pillow's own convention: u=-1 is x_px=0, v=1 (top) is y_px=0)."""
+    positions = []
+    for metre in range(int(STRIP_LONG_M) + 1):
+        world_point = (metre, STRIP_SHORT_M / 2.0, STRIP_Z_TOP)
+        try:
+            u, v = flyover3d_path._project_to_screen((pose.x, pose.y, pose.z), pose.yaw_deg,
+                                                      pose.pitch_deg, world_point)
+        except ValueError:
+            continue  # behind the camera's own forward plane
+        if abs(u) > 1.0 or abs(v) > 1.0:
+            continue
+        x_px = (u + 1.0) / 2.0 * width_px
+        y_px = (1.0 - v) / 2.0 * height_px
+        positions.append((metre, x_px, y_px))
+    return positions
+
+
+# -- the right panel: a fixed top-down map of the whole strip -----------------------------------
+
+def _map_scale(width_px: int, height_px: int, margin_px: int) -> float:
+    """Pixels per metre for the top-down map: the larger of what STRIP_LONG_M and STRIP_SHORT_M
+    each independently need to fit the available width and height, so the whole strip is always
+    visible (an orthographic contain fit, the map's own equivalent of the hold's own one)."""
+    available_w, available_h = width_px - 2 * margin_px, height_px - 2 * margin_px
+    return min(available_w / STRIP_LONG_M, available_h / STRIP_SHORT_M)
+
+
+def _map_xy(world_x: float, world_y: float, scale: float, width_px: int, height_px: int) -> Tuple[float, float]:
+    """(x_px, y_px): `(world_x, world_y)` on the top-down map, centred, Y flipped (world +Y is
+    drawn upward, matching how a map is read, not Pillow's own default downward +Y)."""
+    strip_centre_x, strip_centre_y = STRIP_LONG_M / 2.0, STRIP_SHORT_M / 2.0
+    x_px = width_px / 2.0 + (world_x - strip_centre_x) * scale
+    y_px = height_px / 2.0 - (world_y - strip_centre_y) * scale
+    return x_px, y_px
+
+
+def frustum_ground_outline(pose: "flyover3d_path.CameraPose3D") -> list:
+    """[(x, y), ...]: the world (x, y) points where `pose`'s own four frame-corner rays cross the
+    strip's own z = STRIP_Z_TOP plane (the same corners flyover3d_path.frame_is_provably_full
+    tests, here drawn rather than only checked), in the four-corner order
+    (bottom-left, bottom-right, top-right, top-left) that traces the frustum's own outline as a
+    closed quadrilateral. A corner ray that does not point downward at all, or that crosses the
+    plane behind the camera, is left out (an unusual, oblique pose looking past the horizon),
+    leaving a shorter, honestly incomplete outline rather than a fabricated point.
+    """
+    forward = flyover3d_path._forward_vector(pose.yaw_deg, pose.pitch_deg)
+    right = flyover3d_path._right_vector(pose.yaw_deg)
+    up = flyover3d_path._up_vector(pose.yaw_deg, pose.pitch_deg)
+    half_h_tan = flyover3d_path._HALF_H_FOV_TAN
+    half_v_tan = flyover3d_path._HALF_V_FOV_TAN
+    outline = []
+    for u, v in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
+        dx = forward[0] + right[0] * u * half_h_tan + up[0] * v * half_v_tan
+        dy = forward[1] + right[1] * u * half_h_tan + up[1] * v * half_v_tan
+        dz = forward[2] + right[2] * u * half_h_tan + up[2] * v * half_v_tan
+        if dz >= 0.0:
+            continue
+        t = (STRIP_Z_TOP - pose.z) / dz
+        if t <= 0.0:
+            continue
+        outline.append((pose.x + t * dx, pose.y + t * dy))
+    return outline
+
+
+def _map_box(world_x0: float, world_y0: float, world_x1: float, world_y1: float, scale: float,
+            width_px: int, height_px: int) -> list:
+    """[left, top, right, bottom] in map pixels for the world box (world_x0, world_y0) to
+    (world_x1, world_y1), correctly ordered for ImageDraw.rectangle regardless of corner order:
+    _map_xy flips Y (world +Y draws upward), so a world box's own "low" Y corner is NOT
+    necessarily the box's own smaller pixel-Y corner, and PIL's own rectangle refuses a box
+    whose second point is not the larger one on both axes."""
+    x0_px, y0_px = _map_xy(world_x0, world_y0, scale, width_px, height_px)
+    x1_px, y1_px = _map_xy(world_x1, world_y1, scale, width_px, height_px)
+    return [min(x0_px, x1_px), min(y0_px, y1_px), max(x0_px, x1_px), max(y0_px, y1_px)]
+
+
+def draw_top_down_map(pose: "flyover3d_path.CameraPose3D", font, width_px: int = MAP_WIDTH_PX,
+                      height_px: int = MAP_HEIGHT_PX) -> Image.Image:
+    """A `width_px` by `height_px` top-down map: the whole strip (markings included), `pose`'s
+    own position (a dot), heading (a short line from it), and the outline of what it sees on the
+    strip (frustum_ground_outline, a filled, translucent quadrilateral)."""
+    image = Image.new("RGB", (width_px, height_px), MAP_BACKGROUND_RGB)
+    draw = ImageDraw.Draw(image, "RGBA")
+    scale = _map_scale(width_px, height_px, MAP_MARGIN_PX)
+
+    draw.rectangle(_map_box(0.0, 0.0, STRIP_LONG_M, STRIP_SHORT_M, scale, width_px, height_px),
+                   fill=(*STRIP_RGB, 255))
+    for metre in range(int(STRIP_LONG_M) + 1):
+        top = _map_xy(metre, STRIP_SHORT_M, scale, width_px, height_px)
+        bottom = _map_xy(metre, 0.0, scale, width_px, height_px)
+        draw.line([top, bottom], fill=(*LINE_RGB, 255), width=1)
+    draw.rectangle(_map_box(0.0, 0.0, END_BAND_WIDTH_M, STRIP_SHORT_M, scale, width_px, height_px),
+                   fill=(*START_BAND_RGB, 255))
+    draw.rectangle(_map_box(STRIP_LONG_M - END_BAND_WIDTH_M, 0.0, STRIP_LONG_M, STRIP_SHORT_M,
+                           scale, width_px, height_px), fill=(*END_BAND_RGB, 255))
+
+    outline = frustum_ground_outline(pose)
+    if len(outline) >= 3:
+        pixel_outline = [_map_xy(x, y, scale, width_px, height_px) for x, y in outline]
+        draw.polygon(pixel_outline, fill=(*FRUSTUM_OUTLINE_RGB, 70), outline=(*FRUSTUM_OUTLINE_RGB, 220))
+
+    camera_px = _map_xy(pose.x, pose.y, scale, width_px, height_px)
+    heading = flyover3d_path._forward_vector(pose.yaw_deg, 0.0)  # the camera's own horizontal
+                                                                 # facing, pitch flattened out, so
+                                                                 # the heading arrow is readable
+                                                                 # from directly above even when
+                                                                 # the real camera looks steeply down
+    heading_length = math.hypot(heading[0], heading[1])
+    if heading_length > 1e-9:
+        heading_end = (camera_px[0] + heading[0] / heading_length * CAMERA_HEADING_LENGTH_PX,
+                      camera_px[1] - heading[1] / heading_length * CAMERA_HEADING_LENGTH_PX)
+        draw.line([camera_px, heading_end], fill=(*CAMERA_MARKER_RGB, 255), width=3)
+    draw.ellipse([camera_px[0] - CAMERA_MARKER_RADIUS_PX, camera_px[1] - CAMERA_MARKER_RADIUS_PX,
+                 camera_px[0] + CAMERA_MARKER_RADIUS_PX, camera_px[1] + CAMERA_MARKER_RADIUS_PX],
+                fill=(*CAMERA_MARKER_RGB, 255))
+
+    height_label = f"{pose.z - STRIP_Z_TOP:.2f} m above the strip"
+    draw.text((MAP_MARGIN_PX // 2, height_px - MAP_MARGIN_PX // 2 - CAPTION_FONT_PX), height_label,
+             font=font, fill=(*CAPTION_RGB, 255))
+    return image
+
+
+# -- one full frame: the two panels, side by side, with the caption below -----------------------
+
+def build_frame(pose: "flyover3d_path.CameraPose3D", t_s: float, metre_font, caption_font) -> Image.Image:
+    """One full simulation frame: the simulated camera view (left, CAMERA_VIEW_WIDTH_PX by
+    CAMERA_VIEW_HEIGHT_PX), the top-down map (right), and a caption naming the current part of
+    the flight and the time, below both."""
+    raytraced = render_camera_view(pose)
+    left = Image.fromarray(raytraced, mode="RGB").resize(
+        (CAMERA_VIEW_WIDTH_PX, CAMERA_VIEW_HEIGHT_PX), Image.NEAREST)
+    left_draw = ImageDraw.Draw(left)
+    for metre, x_px, y_px in _metre_mark_label_positions(pose, CAMERA_VIEW_WIDTH_PX, CAMERA_VIEW_HEIGHT_PX):
+        label = str(metre)
+        text_w = left_draw.textlength(label, font=metre_font)
+        left_draw.text((x_px - text_w / 2.0, y_px - METRE_LABEL_FONT_PX / 2.0), label,
+                       font=metre_font, fill=CAPTION_RGB)
+
+    right = draw_top_down_map(pose, metre_font)
+
+    total_width = CAMERA_VIEW_WIDTH_PX + PANEL_GAP_PX + MAP_WIDTH_PX
+    total_height = max(CAMERA_VIEW_HEIGHT_PX, MAP_HEIGHT_PX) + CAPTION_HEIGHT_PX
+    frame = Image.new("RGB", (total_width, total_height), BACKGROUND_RGB)
+    frame.paste(left, (0, 0))
+    frame.paste(right, (CAMERA_VIEW_WIDTH_PX + PANEL_GAP_PX, 0))
+
+    draw = ImageDraw.Draw(frame)
+    caption = f"{beat_name_at(t_s)}   |   t = {t_s:5.2f} s"
+    draw.text((PANEL_GAP_PX, max(CAMERA_VIEW_HEIGHT_PX, MAP_HEIGHT_PX) + (CAPTION_HEIGHT_PX - CAPTION_FONT_PX) // 2),
+             caption, font=caption_font, fill=CAPTION_RGB)
+    return frame
+
+
+def _font(size_px: int):
+    """A DejaVu Sans Bold font at `size_px`.
+
+    Raises:
+        FlyoverSimulateError: the font file is not installed on this box.
+    """
+    try:
+        return ImageFont.truetype(str(FONT_PATH), size_px)
+    except OSError as exc:
+        raise FlyoverSimulateError(f"the font {FONT_PATH} is not installed: {exc}") from exc
+
+
+def simulate_frames():
+    """Yield one raw RGB24 frame (bytes) per flyover3d_path.TOTAL_FRAMES, in order, the
+    synthetic strip's own full simulation."""
+    band, z_top, z_bot, occupancy_extent = strip_band_and_occupancy_extent()
+    metre_font = _font(METRE_LABEL_FONT_PX)
+    caption_font = _font(CAPTION_FONT_PX)
+    for frame_index in range(flyover3d_path.TOTAL_FRAMES):
+        t_s = frame_index / flyover3d_path.FPS
+        pose = flyover3d_path.camera_pose_at(t_s, band, z_top, z_bot, occupancy_extent)
+        frame = build_frame(pose, t_s, metre_font, caption_font)
+        yield frame.tobytes()
+
+
+def _frame_size() -> Tuple[int, int]:
+    """(width, height) of every frame build_frame produces: the two panels side by side, plus
+    the caption's own height below the taller one."""
+    return (CAMERA_VIEW_WIDTH_PX + PANEL_GAP_PX + MAP_WIDTH_PX,
+           max(CAMERA_VIEW_HEIGHT_PX, MAP_HEIGHT_PX) + CAPTION_HEIGHT_PX)
+
+
+def _write_frames(stdin, frames) -> None:
+    """Write every raw RGB24 frame `frames` yields to `stdin`, then close it (mirrors flyover.
+    py's own _write_frames exactly, for the same reason: a pipe's kernel buffer is far smaller
+    than one frame, so this runs on its own thread while the caller waits with a timeout)."""
+    try:
+        for frame in frames:
+            stdin.write(frame)
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        try:
+            stdin.close()
+        except OSError:
+            pass
+
+
+def render_simulation(out_path, ffmpeg: str = "/usr/bin/ffmpeg", timeout_s: float = 1800.0) -> None:
+    """Render every simulate_frames() frame to `out_path` as an H.264 MP4, at
+    flyover3d_path.FPS, faststart (playable before fully downloaded).
+
+    Raises:
+        FlyoverSimulateError: ffmpeg cannot be started, exits non-zero, or does not finish
+            within `timeout_s`.
+    """
+    width, height = _frame_size()
+    out_path = Path(out_path)
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise FlyoverSimulateError(f"the output folder {out_path.parent} could not be created: {exc}") from exc
+    command = [ffmpeg, "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
+              "-r", str(flyover3d_path.FPS), "-i", "-", "-an", "-c:v", "libx264", "-preset", "medium",
+              "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-loglevel", "error",
+              str(out_path)]
+    try:
+        log_file = tempfile.TemporaryFile()
+    except OSError as exc:
+        raise FlyoverSimulateError(f"a temporary file for ffmpeg's log could not be opened: {exc}") from exc
+    with log_file:
+        try:
+            proc = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=log_file)
+        except OSError as exc:
+            raise FlyoverSimulateError(f"ffmpeg ({ffmpeg}) could not be started: {exc}") from exc
+        writer = threading.Thread(target=_write_frames, args=(proc.stdin, simulate_frames()), daemon=True)
+        writer.start()
+        try:
+            proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.wait()
+            writer.join(timeout=timeout_s)
+            raise FlyoverSimulateError(f"ffmpeg did not finish within {timeout_s} seconds") from exc
+        writer.join(timeout=timeout_s)
+        if proc.returncode != 0:
+            log_file.seek(0)
+            raise FlyoverSimulateError(f"ffmpeg exited {proc.returncode}: {log_file.read().decode(errors='replace')}")
+    if not out_path.exists() or out_path.stat().st_size == 0:
+        raise FlyoverSimulateError(f"ffmpeg exited 0 but {out_path} is missing or empty")
+
+
+if __name__ == "__main__":
+    import sys
+    DEFAULT_OUT = "/mnt/rip/chain_build/nov05/trials/flyover3d/flyover3d_simulation_10x1.5m.mp4"
+    render_simulation(sys.argv[1] if len(sys.argv) > 1 else DEFAULT_OUT)
+    print(f"wrote {sys.argv[1] if len(sys.argv) > 1 else DEFAULT_OUT}")

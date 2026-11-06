@@ -1,0 +1,262 @@
+"""
+Module: tests/test_flyover3d_simulate.py
+Purpose: Unit tests for src/flyover3d_simulate.py, the pure-Python drawn simulation Lauren asked
+    for before any real Blender render ("simulate this with a drawing of a 10x(1-2) square. I
+    will review that simulation"). Covers the synthetic strip's own band/planes/extent, the beat
+    naming, the raytrace's own colour classification and clipping, the frustum ground outline,
+    and a real end-to-end render of a handful of frames. No bpy: this module never imports it.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+import flyover3d_path as fp
+import flyover3d_simulate as sim
+
+
+class TestStripBandAndOccupancyExtent:
+    """strip_band_and_occupancy_extent: the synthetic strip's own four values, shaped exactly
+    like blender_flyover_render.compute_band_and_planes's own real RESULT."""
+
+    def test_occupancy_extent_is_the_strips_own_full_size(self):
+        _band, _z_top, _z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        assert occupancy_extent == (0.0, sim.STRIP_LONG_M, 0.0, sim.STRIP_SHORT_M)
+
+    def test_band_is_the_occupancy_extent_shrunk_by_band_shrink_m(self):
+        band, _z_top, _z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        assert band == pytest.approx((occupancy_extent[0] + sim.BAND_SHRINK_M,
+                                      occupancy_extent[1] - sim.BAND_SHRINK_M,
+                                      occupancy_extent[2] + sim.BAND_SHRINK_M,
+                                      occupancy_extent[3] - sim.BAND_SHRINK_M))
+
+    def test_z_bot_is_strictly_below_z_top(self):
+        _band, z_top, z_bot, _occupancy_extent = sim.strip_band_and_occupancy_extent()
+        assert z_bot < z_top
+
+    def test_camera_pose_at_accepts_the_strips_own_values_without_raising(self):
+        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        for frame_index in (0, 500, 1000, 1500, fp.TOTAL_FRAMES - 1):
+            fp.camera_pose_at(frame_index / fp.FPS, band, z_top, z_bot, occupancy_extent)
+
+
+class TestBeatNameAt:
+    """beat_name_at: a plain-language name for every part of the flight, covering the whole
+    loop with no gap (every t_s in [0, TOTAL_DURATION_S] gets some non-empty name)."""
+
+    def test_the_hold_is_named_at_both_ends_of_its_own_range(self):
+        assert "hold" in sim.beat_name_at(0.0)
+        assert "hold" in sim.beat_name_at(fp.TOPDOWN_START_S)
+        assert "hold" in sim.beat_name_at(fp.TOTAL_DURATION_S)
+
+    def test_the_end_on_view_moment_is_named_descending(self):
+        t_s = fp.TOPDOWN_START_S + fp.ORBIT_DOWN_S
+        assert "end-on" in sim.beat_name_at(t_s)
+
+    def test_every_sampled_frame_across_the_whole_loop_gets_a_non_empty_name(self):
+        for frame_index in range(0, fp.TOTAL_FRAMES, 7):  # every 7th frame: fast, still thorough
+            name = sim.beat_name_at(frame_index / fp.FPS)
+            assert isinstance(name, str) and name != ""
+
+    def test_the_name_changes_monotonically_from_hold_through_the_beats_and_back(self):
+        """A coarse ordering check: the name at t=0 (hold) differs from mid-traverse, which
+        differs from the orbit, which differs from the final zoom-return-arriving name."""
+        names = [sim.beat_name_at(t) for t in (0.0, 25.0, 60.0, fp.TOTAL_DURATION_S - 1.0)]
+        assert len(set(names)) == len(names)  # every one of these four moments reads differently
+
+
+class TestClassifyStripColours:
+    """_classify_strip_colours: the strip's own light grey, its markings, and the green/red end
+    bands, vectorised over numpy arrays of world (x, y)."""
+
+    def test_a_point_off_the_strip_is_not_visible(self):
+        x = np.array([-0.5, sim.STRIP_LONG_M + 0.5, 5.0, 5.0])
+        y = np.array([0.5, 0.5, -0.1, sim.STRIP_SHORT_M + 0.1])
+        _rgb, visible = sim._classify_strip_colours(x, y)
+        assert not visible.any()
+
+    def test_a_point_well_inside_the_strip_away_from_any_marking_is_plain_grey(self):
+        x = np.array([2.3])
+        y = np.array([0.2])  # off the centre line, not near an integer metre
+        rgb, visible = sim._classify_strip_colours(x, y)
+        assert visible[0]
+        assert tuple(rgb[0]) == sim.STRIP_RGB
+
+    def test_the_centre_line_reads_as_the_line_colour(self):
+        x = np.array([4.5])
+        y = np.array([sim.STRIP_SHORT_M / 2.0])
+        rgb, visible = sim._classify_strip_colours(x, y)
+        assert visible[0]
+        assert tuple(rgb[0]) == sim.LINE_RGB
+
+    def test_an_integer_metre_mark_reads_as_the_line_colour(self):
+        x = np.array([3.0])
+        y = np.array([0.2])
+        rgb, _visible = sim._classify_strip_colours(x, y)
+        assert tuple(rgb[0]) == sim.LINE_RGB
+
+    def test_the_start_end_is_green_and_the_far_end_is_red(self):
+        x = np.array([0.05, sim.STRIP_LONG_M - 0.05])
+        y = np.array([0.2, 0.2])
+        rgb, visible = sim._classify_strip_colours(x, y)
+        assert visible.all()
+        assert tuple(rgb[0]) == sim.START_BAND_RGB
+        assert tuple(rgb[1]) == sim.END_BAND_RGB
+
+
+class TestRenderCameraView:
+    """render_camera_view: the left panel's own raytrace, clipping and background included."""
+
+    def test_output_shape_and_dtype(self):
+        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        pose = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        image = sim.render_camera_view(pose, width_px=40, height_px=22)
+        assert image.shape == (22, 40, 3)
+        assert image.dtype == np.uint8
+
+    def test_the_hold_shows_background_above_and_below_but_none_down_the_centre_row(self):
+        """The hold's own contain fit (round 10) is driven by the LONG axis on a 10 x 1.5 m strip
+        (confirmed directly: the long axis alone needs about 8.5 m of height, the short axis only
+        about 2.3 m), so the frame's own CENTRE row (straight across the middle, where the whole
+        10 m length is visible) must be entirely strip, while the frame as a whole still shows
+        real background (the short axis's own large spare vertical room: "there can be black
+        space on top and bottom", Lauren's own words)."""
+        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        pose = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        image = sim.render_camera_view(pose, width_px=80, height_px=45)
+        background = np.all(image == sim.BACKGROUND_RGB, axis=-1)
+        # columns 1:-1: the outermost column on each side samples u = +/-1 exactly, the frame's
+        # own true edge, which the hold's own 2 percent margin deliberately keeps just past the
+        # strip (so even the hold's own tightest axis never touches the frame's own edge exactly);
+        # every column inside that single-pixel margin must be entirely strip.
+        centre_row_interior = background[22, 1:-1]
+        assert not centre_row_interior.any(), "the centre row's own interior must be entirely strip"
+        assert background.any(), "the hold must still show real background (top and bottom)"
+
+    def test_a_normal_mid_traverse_frame_has_no_background_at_all(self):
+        """Reef-eye level, well inside the traverse: this frame is outside the whole-model
+        family, so flyover3d_path's own provably-full guarantee says every ray hits the strip
+        (this synthetic strip has no backdrop plane the way a real survey's holes would, but it
+        is also perfectly solid, so a ray that reaches the z_top plane anywhere inside the band
+        always lands on the strip)."""
+        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        t_s = fp.TOPDOWN_START_S + fp.ORBIT_DOWN_S + fp.TRAVERSE_S / 2.0
+        assert not fp.frame_is_exempt_from_full_frame_rule(t_s)
+        pose = fp.camera_pose_at(t_s, band, z_top, z_bot, occupancy_extent)
+        image = sim.render_camera_view(pose, width_px=80, height_px=45)
+        background = np.all(image == sim.BACKGROUND_RGB, axis=-1)
+        assert not background.any(), f"{background.sum()} background pixel(s) on a normal frame"
+
+
+class TestFrustumGroundOutline:
+    """frustum_ground_outline: the four frame-corner rays, drawn as world points."""
+
+    def test_a_nadir_view_gives_four_points_forming_a_rectangle_around_the_look_at_point(self):
+        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        pose = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        outline = sim.frustum_ground_outline(pose)
+        assert len(outline) == 4
+        xs = [p[0] for p in outline]
+        ys = [p[1] for p in outline]
+        assert min(xs) < pose.x < max(xs)
+        assert min(ys) < pose.y < max(ys)
+
+    def test_the_outline_contains_the_whole_strip_at_the_hold(self):
+        """The hold's own contain fit means the strip's own four corners should all fall at or
+        just inside the frustum's own outline on the ground."""
+        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        pose = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        outline = sim.frustum_ground_outline(pose)
+        xs = [p[0] for p in outline]
+        ys = [p[1] for p in outline]
+        margin = 0.01  # a hair of floating-point slack, not a loosened requirement
+        assert min(xs) <= 0.0 + margin and max(xs) >= sim.STRIP_LONG_M - margin
+        assert min(ys) <= 0.0 + margin and max(ys) >= sim.STRIP_SHORT_M - margin
+
+
+class TestMapHelpers:
+    """_map_scale, _map_xy, _map_box: the top-down map's own pure coordinate math."""
+
+    def test_map_scale_is_the_tighter_of_the_two_axes(self):
+        scale = sim._map_scale(480, 540, margin_px=40)
+        by_long = (480 - 80) / sim.STRIP_LONG_M
+        by_short = (540 - 80) / sim.STRIP_SHORT_M
+        assert scale == pytest.approx(min(by_long, by_short))
+
+    def test_map_xy_flips_y_so_higher_world_y_draws_higher_on_screen(self):
+        scale = 10.0
+        _x0, y0 = sim._map_xy(0.0, 0.0, scale, 480, 540)
+        _x1, y1 = sim._map_xy(0.0, 1.0, scale, 480, 540)
+        assert y1 < y0  # a larger world Y lands at a SMALLER pixel Y (higher on screen)
+
+    def test_map_box_always_orders_left_top_right_bottom_correctly(self):
+        box = sim._map_box(0.0, 0.0, sim.STRIP_LONG_M, sim.STRIP_SHORT_M, 10.0, 480, 540)
+        left, top, right, bottom = box
+        assert left <= right
+        assert top <= bottom
+
+
+class TestMetreMarkLabelPositions:
+    """_metre_mark_label_positions: only metre marks actually inside the frame are returned."""
+
+    def test_the_hold_sees_all_eleven_marks(self):
+        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        pose = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        positions = sim._metre_mark_label_positions(pose, sim.CAMERA_VIEW_WIDTH_PX, sim.CAMERA_VIEW_HEIGHT_PX)
+        assert {p[0] for p in positions} == set(range(int(sim.STRIP_LONG_M) + 1))
+
+    def test_every_returned_position_is_inside_the_pixel_bounds(self):
+        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        pose = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        width, height = sim.CAMERA_VIEW_WIDTH_PX, sim.CAMERA_VIEW_HEIGHT_PX
+        for _metre, x_px, y_px in sim._metre_mark_label_positions(pose, width, height):
+            assert 0.0 <= x_px <= width
+            assert 0.0 <= y_px <= height
+
+
+class TestBuildFrameEndToEnd:
+    """build_frame: a real Pillow image, the right size, for a handful of representative moments
+    across the loop (not all TOTAL_FRAMES: this is a unit test, not the real render)."""
+
+    @pytest.mark.parametrize("t_s", [0.0, 5.0, 16.36, 25.0, 40.0, 55.0, 69.7, 72.0])
+    def test_builds_a_frame_of_the_expected_size_at_several_points_in_the_loop(self, t_s):
+        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        pose = fp.camera_pose_at(t_s, band, z_top, z_bot, occupancy_extent)
+        metre_font = sim._font(sim.METRE_LABEL_FONT_PX)
+        caption_font = sim._font(sim.CAPTION_FONT_PX)
+        frame = sim.build_frame(pose, t_s, metre_font, caption_font)
+        assert frame.size == sim._frame_size()
+        assert frame.mode == "RGB"
+
+    def test_the_loop_closing_frame_matches_the_opening_one_exactly(self):
+        """camera_pose_at's own loop closure (round 9) means the hold's own rendered pixels at
+        t=0 and t=TOTAL_DURATION_S must be bit-identical."""
+        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        metre_font = sim._font(sim.METRE_LABEL_FONT_PX)
+        caption_font = sim._font(sim.CAPTION_FONT_PX)
+        pose_start = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        pose_end = fp.camera_pose_at(fp.TOTAL_DURATION_S, band, z_top, z_bot, occupancy_extent)
+        assert pose_start == pose_end
+        frame_start = sim.render_camera_view(pose_start)
+        frame_end = sim.render_camera_view(pose_end)
+        assert np.array_equal(frame_start, frame_end)
+
+
+class TestRenderSimulationAdversarial:
+    """render_simulation: a bad ffmpeg path raises FlyoverSimulateError, never crashes raw."""
+
+    def test_a_missing_ffmpeg_raises(self, tmp_path):
+        with pytest.raises(sim.FlyoverSimulateError):
+            sim.render_simulation(tmp_path / "out.mp4", ffmpeg=str(tmp_path / "no-such-ffmpeg"),
+                                  timeout_s=10.0)
+
+    def test_an_unwritable_output_folder_raises(self, tmp_path):
+        read_only = tmp_path / "ro"
+        read_only.mkdir(mode=0o555)
+        try:
+            with pytest.raises(sim.FlyoverSimulateError):
+                sim.render_simulation(read_only / "nested" / "out.mp4", timeout_s=10.0)
+        finally:
+            read_only.chmod(0o755)

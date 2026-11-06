@@ -18,7 +18,7 @@ Inputs: --model (the delivered textured OBJ Voyager 2 exported), --out
     script's own outcome is recorded), --blender (the Blender executable
     that renders the 3D frames), and optionally --dem and --ortho (the
     DEM and the orthomosaic, read only when --model cannot be read: ADR
-    0005's camera path reused on a heightfield grid draped with the
+    0006's camera path reused on a heightfield grid draped with the
     orthomosaic, so a survey the model export failed on still gets a
     flyover and camera motion, never only a still frame), --site-table,
     --manifest, --ffmpeg and --timeout-s.

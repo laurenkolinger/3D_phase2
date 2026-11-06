@@ -50,16 +50,17 @@ voyager2:
   preview:
     max_side_px: 2048                # longest side of the coarse export the preview is cut from; the preview keeps the part the model covers
   # Lauren's ruling of 2026-10-31: a looping flyover video per survey, with a label bar (site,
-  # transect, survey date, the TCRMP period in words, a scale bar), trial first, then approved
-  # before it ships live. Default false until she approves the trial's look (T20261104-171356,
-  # docs/adr/0005). src/flyover.py runs as a subprocess under this interpreter, the same pattern
-  # as colour_correction above; it needs rasterio, numpy and Pillow, which Metashape's own Python
-  # does not carry.
+  # transect, survey date, the TCRMP period in words, a scale bar). A Blender 3D render of the
+  # delivered textured model (docs/adr/0006), trial first, then approved before it ships live.
+  # Default false until she approves the trial's look (T20261104-171356). src/flyover.py runs as
+  # a subprocess under this interpreter, the same pattern as colour_correction above; it needs
+  # rasterio, numpy and Pillow (the DEM/orthomosaic fallback and the label bar), which Metashape's
+  # own Python does not carry.
   flyover:
     enabled: false                     # true renders flyover/<readable_id>_flyover.mp4 after the preview step; false (default) skips it with a note, never failing the chunk
     interpreter: /home/bizon/anaconda3/envs/vicarius-tagfab/bin/python  # has rasterio, numpy and Pillow; a run logs a note and skips rendering if this is not installed
     blender: /snap/bin/blender         # renders the 3D frames on the processors (Cycles, device CPU); a run logs a note and skips rendering if this is not installed
-    timeout_s: 3600                    # longest Blender and ffmpeg together may run for one survey before the survey's flyover is skipped with a note (1 hour; never fails the chunk)
+    timeout_s: 10800                   # longest Blender and ffmpeg together may run for one survey before the survey's flyover is skipped with a note (3 hours, with margin above the trial's own measured time; never fails the chunk)
   psx:
     save: true                       # write the Voyager 2 psx into psx/ of the output folder
     keep_ortho_and_dem: false        # true keeps every orthomosaic and DEM asset in the saved psx (939 GB for MRS_T1)

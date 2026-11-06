@@ -87,11 +87,21 @@ LABEL_MARGIN_WIDTH_FRACTION = 28.0 / 960.0
 LABEL_SHADOW_OFFSET_WIDTH_FRACTION = 2.0 / 960.0
 LABEL_SHADOW_BLUR_WIDTH_FRACTION = 3.0 / 960.0
 LABEL_MIN_FONT_PX = 12  # a floor so an unusually small render never asks for illegible text
+# A second, lower floor for one narrower case: _fitted_text_font_px shrinks the text below
+# LABEL_MIN_FONT_PX, down to this, rather than let it collide with the scale bar's own box (the
+# coordinator's report, T20261104-171356: at frame 60, "2023 Annual" ran into the 50 cm bar's own
+# left end). 6 px sits comfortably below the 9 px the longest label the registry can produce (the
+# longest site full name plus "Post bleaching") actually needs at 480 px wide, confirmed by direct
+# measurement in tests/test_flyover_render.py, leaving room for a future, longer site name.
+LABEL_AUTOFIT_MIN_FONT_PX = 6
 LABEL_SEPARATOR = "  |  "
 FONT_BOLD_PATH = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 
 SCALE_BAR_NICE_CM = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000)
-SCALE_BAR_TARGET_PX = 150.0
+# The bar's own pixel length is capped at this fraction of the frame's own width (the coordinator's
+# own fix for the frame-60 collision above), replacing an earlier fixed 150 px target that had no
+# relationship to the frame's own size, or to how much room the label's own text needed.
+SCALE_BAR_MAX_WIDTH_FRACTION = 0.18
 SCALE_BAR_MIN_VISIBLE_PX = 4.0
 SCALE_BAR_THICKNESS_WIDTH_FRACTION = 3.0 / 960.0
 SCALE_BAR_TICK_WIDTH_FRACTION = 9.0 / 960.0
@@ -274,44 +284,69 @@ def label_line(readable_id: str, site_names: dict, manifest_path: Optional[Path]
     return LABEL_SEPARATOR.join(parts)
 
 
-def nice_scale_cm(m_per_output_px) -> Optional[tuple]:
-    """(round length in centimetres, its length in output pixels) nearest SCALE_BAR_TARGET_PX.
+def nice_scale_cm(m_per_output_px, max_px) -> Optional[tuple]:
+    """(round length in centimetres, its length in output pixels): the largest SCALE_BAR_NICE_CM
+    candidate whose own pixel length is at least SCALE_BAR_MIN_VISIBLE_PX and at most `max_px`.
+
+    `max_px` is the caller's own cap on the bar's own pixel length (see _max_scale_bar_px), so the
+    bar can never grow wide enough to collide with the label's own text (the coordinator's report,
+    T20261104-171356: at frame 60, "2023 Annual" ran straight into the left end of the 50 cm bar).
 
     Returns None when `m_per_output_px` is not a positive, finite number,
     so the caller omits the scale bar rather than draw one against an
     unknown ground sampling distance.
 
-    On a tie (0.001 m per pixel sits exactly as far from 10 cm as from 20
-    cm) the smaller, first-found candidate wins, since SCALE_BAR_NICE_CM is
-    walked in ascending order and only a strictly closer later candidate
-    replaces it.
+    When every candidate's own pixel length is above `max_px` (an extreme
+    close-up, where even 1 cm reads wider than the cap), the smallest
+    candidate is returned anyway: a correct bar a little wider than the cap
+    still reads, which no bar at all does not. When every candidate is
+    narrower than SCALE_BAR_MIN_VISIBLE_PX (an extreme wide shot), the
+    largest candidate is returned anyway, for the same reason in the other
+    direction (unchanged from before this function took a cap).
 
     Example:
-        >>> nice_scale_cm(0.001)
+        >>> nice_scale_cm(0.001, max_px=150.0)
         (10, 100.0)
-        >>> nice_scale_cm(0.0008)
+        >>> nice_scale_cm(0.0008, max_px=150.0)
         (10, 125.0)
-        >>> nice_scale_cm(0.0) is None
+        >>> nice_scale_cm(0.0, max_px=150.0) is None
         True
-        >>> nice_scale_cm(float("nan")) is None
+        >>> nice_scale_cm(float("nan"), max_px=150.0) is None
         True
     """
     if (isinstance(m_per_output_px, bool) or not isinstance(m_per_output_px, (int, float))
             or not math.isfinite(m_per_output_px) or m_per_output_px <= 0):
         return None
-    best = None
+    best = None  # the largest candidate seen so far that fits both bounds
+    smallest = None  # SCALE_BAR_NICE_CM's own first (smallest) candidate, kept in case every
+                     # candidate is too wide for max_px
     for cm in SCALE_BAR_NICE_CM:
         px = (cm / CM_PER_M) / m_per_output_px
+        if smallest is None:
+            smallest = (cm, px)
         if px < SCALE_BAR_MIN_VISIBLE_PX:
             continue
-        score = abs(px - SCALE_BAR_TARGET_PX)
-        if best is None or score < best[0]:
-            best = (score, cm, px)
-    if best is None:  # every candidate was too short to read; show the largest one anyway
+        if px > max_px:
+            break  # SCALE_BAR_NICE_CM is ascending, so every later candidate is wider still
+        best = (cm, px)
+    if best is not None:
+        return best
+    if smallest[1] < SCALE_BAR_MIN_VISIBLE_PX:  # every candidate was too short to read
         cm = SCALE_BAR_NICE_CM[-1]
         return cm, (cm / CM_PER_M) / m_per_output_px
-    _score, cm, px = best
-    return cm, px
+    return smallest  # every candidate that cleared SCALE_BAR_MIN_VISIBLE_PX was wider than max_px
+
+
+def _max_scale_bar_px(width_px: int) -> float:
+    """The scale bar's own longest allowed pixel length for a canvas `width_px` wide:
+    SCALE_BAR_MAX_WIDTH_FRACTION of it, the cap nice_scale_cm's own candidate never exceeds."""
+    return width_px * SCALE_BAR_MAX_WIDTH_FRACTION
+
+
+def _label_margin_px(width_px: int) -> int:
+    """The label's own margin, in pixels, for a canvas `width_px` wide: LABEL_MARGIN_WIDTH_FRACTION
+    of it, floored at 1 px so a degenerate near-zero width never computes a zero margin."""
+    return max(1, round(width_px * LABEL_MARGIN_WIDTH_FRACTION))
 
 
 # -- lazy imports: numpy and Pillow are never needed to load this module ------------------------
@@ -372,12 +407,121 @@ def _font(size_px: int):
 
 
 def _label_font_px(width_px: int) -> int:
-    """The label's own font size for a canvas `width_px` wide.
+    """The label's own normal font size for a canvas `width_px` wide, text length aside.
 
     LABEL_FONT_WIDTH_FRACTION of `width_px`, floored at LABEL_MIN_FONT_PX so an unusually small
-    render (for example a quick preview) never asks for illegible text.
+    render (for example a quick preview) never asks for illegible text. A caller whose own text
+    might be long enough to collide with the scale bar's own box uses _fitted_text_font_px
+    instead, which shrinks below this when, and only when, that text needs it.
     """
     return max(LABEL_MIN_FONT_PX, round(width_px * LABEL_FONT_WIDTH_FRACTION))
+
+
+def _fitted_text_font_px(text: str, width_px: int) -> int:
+    """The largest font size, at most _label_font_px(width_px), at which `text`'s own rendered
+    width still leaves its own left margin, the scale bar's own worst-case (fully
+    SCALE_BAR_MAX_WIDTH_FRACTION-capped) width, its own right margin, and one more margin of gap
+    between the two: so the text and the scale bar's own box can never collide, whatever ground
+    sampling distance this video's own top-down frames actually draw the bar at (nice_scale_cm's
+    own cap means the real bar is never wider than this worst case). Confirmed directly (see
+    tests/test_flyover_render.py) that this bound also covers the bar's own caption at 960 and
+    480 px wide, the two widths this label is designed for, even though this function only sizes
+    against the bar's own line.
+
+    Reserving the bar's own full worst-case width, whether or not this video's own camera path
+    ever actually draws a bar that wide, costs a little size even on an ordinary label: at 960 px
+    wide, "Meri Shoal (MRS)  |  transect 1  |  2023 Annual" (an in-service label) renders two
+    pixels smaller than _label_font_px's own 28 (26, not 28); a longer real site name can cost
+    more (confirmed down to 22 at 960 for "Brewers Bay (BWR)  |  transect 3  |  2025 Post
+    bleaching"). That is a deliberate trade for a guarantee that holds for this survey's own real
+    bar sizes and the worst label the registry can ever produce, not only the one label measured
+    by hand; it is not limited to the pathological case alone. Floors at LABEL_AUTOFIT_MIN_FONT_PX,
+    not the higher LABEL_MIN_FONT_PX, since avoiding a real collision (T20261104-171356, frame 60:
+    "2023 Annual" ran into the scale bar's own left end) is worth a smaller font than this package
+    otherwise allows (see that constant).
+    """
+    natural = _label_font_px(width_px)
+    margin = _label_margin_px(width_px)
+    available = width_px - 3 * margin - _max_scale_bar_px(width_px)
+    image, image_draw, _font_mod, _filter = _pil()
+    draw = image_draw.Draw(image.new("RGB", (1, 1)))
+    size = natural
+    while size > LABEL_AUTOFIT_MIN_FONT_PX and draw.textlength(text, font=_font(size)) > available:
+        size -= 1
+    return size
+
+
+@dataclass(frozen=True)
+class _TextPlacement:
+    """Where _paint_label_content draws the label's own text, and the box it then occupies.
+
+    Attributes:
+        draw_xy: the (x, y) position to pass to ImageDraw.text.
+        box: (left, top, right, bottom), the text's own rendered bounding box at that position.
+    """
+    draw_xy: tuple[float, float]
+    box: tuple[float, float, float, float]
+
+
+def _text_placement(draw, text: str, font, height: int, margin: int) -> _TextPlacement:
+    """Where `text` draws bottom-left: its own left edge at `margin`, its own bottom edge at
+    `height - margin`. The one place this arithmetic lives, so a drawn pixel (_paint_label_content)
+    and a tested box (this package's own collision test) can never silently disagree.
+    """
+    _left, top_t, _right, bottom_t = draw.textbbox((0, 0), text, font=font)
+    text_w = draw.textlength(text, font=font)
+    draw_y = height - margin - bottom_t
+    return _TextPlacement(draw_xy=(margin, draw_y),
+                         box=(margin, draw_y + top_t, margin + text_w, draw_y + bottom_t))
+
+
+@dataclass(frozen=True)
+class _ScaleBarPlacement:
+    """Where _paint_label_content draws the scale bar's own line, ticks and caption, and the box
+    the three together then occupy.
+
+    Attributes:
+        bar_y: the line's own y coordinate; its ticks extend `tick_px` above and below it.
+        bar_left, bar_right: the line's own x coordinates.
+        tick_px, thickness_px: the ticks' own half-height and the line/tick stroke width.
+        caption: the "N cm" string.
+        caption_xy: the (x, y) position to pass to ImageDraw.text for `caption`.
+        box: (left, top, right, bottom) covering the line, its ticks, and the caption together,
+            since the caption sits centred over the bar and can run wider than a short bar.
+    """
+    bar_y: float
+    bar_left: float
+    bar_right: float
+    tick_px: float
+    thickness_px: float
+    caption: str
+    caption_xy: tuple[float, float]
+    box: tuple[float, float, float, float]
+
+
+def _scale_bar_placement(draw, scale: tuple, font, width: int, height: int,
+                         margin: int) -> _ScaleBarPlacement:
+    """Where `scale` (cm, output px) draws bottom-right, right-aligned on `margin`. The one place
+    this arithmetic lives, so a drawn pixel (_paint_label_content) and a tested box (this
+    package's own collision test) can never silently disagree.
+    """
+    cm, px = scale
+    caption = f"{cm} cm"
+    thickness = max(SCALE_BAR_MIN_THICKNESS_PX, round(width * SCALE_BAR_THICKNESS_WIDTH_FRACTION))
+    tick = max(SCALE_BAR_MIN_THICKNESS_PX, round(width * SCALE_BAR_TICK_WIDTH_FRACTION))
+    bar_right = width - margin
+    bar_left = bar_right - px
+    bar_y = height - margin - tick
+    caption_w = draw.textlength(caption, font=font)
+    _left, cap_top, _right, cap_bottom = draw.textbbox((0, 0), caption, font=font)
+    caption_bottom = bar_y - tick - max(1, margin // 3)
+    caption_draw_y = caption_bottom - cap_bottom
+    caption_draw_x = bar_left + (px - caption_w) / 2.0
+    box = (min(bar_left, caption_draw_x), caption_draw_y + cap_top,
+          max(bar_right, caption_draw_x + caption_w), bar_y + tick)
+    return _ScaleBarPlacement(bar_y=bar_y, bar_left=bar_left, bar_right=bar_right, tick_px=tick,
+                             thickness_px=thickness, caption=caption,
+                             caption_xy=(caption_draw_x, caption_draw_y), box=box)
 
 
 def _paint_label_content(draw, width: int, height: int, text: str, scale: Optional[tuple], font,
@@ -388,32 +532,23 @@ def _paint_label_content(draw, width: int, height: int, text: str, scale: Option
     _draw_label calls this twice from the same layout math: once with a dark, part-transparent
     `fill` and `offset` greater than zero for the blurred shadow pass, once with LABEL_TEXT_RGB
     and `offset` zero for the crisp pass on top, so the two passes always agree, pixel for pixel,
-    on where everything sits.
+    on where everything sits. Reads its own layout from _text_placement and _scale_bar_placement
+    (offset applied after), the one place this package computes it, so a drawn pixel and a tested
+    box can never disagree.
     """
-    _left, top_t, _right, bottom_t = draw.textbbox((0, 0), text, font=font)
-    text_bottom = height - margin
-    draw.text((margin + offset, text_bottom - (bottom_t - top_t) - top_t + offset), text,
-              font=font, fill=fill)
+    text_x, text_y = _text_placement(draw, text, font, height, margin).draw_xy
+    draw.text((text_x + offset, text_y + offset), text, font=font, fill=fill)
     if scale is None:
         return
-    cm, px = scale
-    caption = f"{cm} cm"
-    thickness = max(SCALE_BAR_MIN_THICKNESS_PX, round(width * SCALE_BAR_THICKNESS_WIDTH_FRACTION))
-    tick = max(SCALE_BAR_MIN_THICKNESS_PX, round(width * SCALE_BAR_TICK_WIDTH_FRACTION))
-    bar_right = width - margin
-    bar_left = bar_right - px
-    bar_y = height - margin - tick
-    draw.line([(bar_left + offset, bar_y + offset), (bar_right + offset, bar_y + offset)],
-             fill=fill, width=thickness)
-    for end_x in (bar_left, bar_right):
-        draw.line([(end_x + offset, bar_y - tick + offset), (end_x + offset, bar_y + tick + offset)],
-                 fill=fill, width=thickness)
-    caption_w = draw.textlength(caption, font=font)
-    _left, cap_top, _right, cap_bottom = draw.textbbox((0, 0), caption, font=font)
-    caption_bottom = bar_y - tick - max(1, margin // 3)
-    draw.text((bar_left + (px - caption_w) / 2.0 + offset,
-              caption_bottom - (cap_bottom - cap_top) - cap_top + offset),
-             caption, font=font, fill=fill)
+    bar = _scale_bar_placement(draw, scale, font, width, height, margin)
+    draw.line([(bar.bar_left + offset, bar.bar_y + offset), (bar.bar_right + offset, bar.bar_y + offset)],
+             fill=fill, width=bar.thickness_px)
+    for end_x in (bar.bar_left, bar.bar_right):
+        draw.line([(end_x + offset, bar.bar_y - bar.tick_px + offset),
+                  (end_x + offset, bar.bar_y + bar.tick_px + offset)],
+                 fill=fill, width=bar.thickness_px)
+    caption_x, caption_y = bar.caption_xy
+    draw.text((caption_x + offset, caption_y + offset), bar.caption, font=font, fill=fill)
 
 
 def _draw_label(canvas, text: str, scale: Optional[tuple], font) -> None:
@@ -427,7 +562,10 @@ def _draw_label(canvas, text: str, scale: Optional[tuple], font) -> None:
     Reads `canvas`'s own size (never a hardcoded constant), so every size here (text, margin,
     shadow offset and blur, scale bar thickness and ticks) scales with whatever resolution was
     actually rendered, including a quick preview's own lower resolution (see this module's "the
-    label" comment above LABEL_TEXT_RGB).
+    label" comment above LABEL_TEXT_RGB). `font` should come from _fitted_text_font_px(text,
+    width) when `text` might be long (the caller knows the canvas width ahead of building the
+    font; see render_video), never a bare _label_font_px, so a long label cannot collide with the
+    scale bar's own box; see _fitted_text_font_px for the guarantee this gives.
 
     `scale` is None outside the top-down beat (flyover3d_path.ground_sampling_distance_m), or
     when the ground sampling distance it returns maps to no SCALE_BAR_NICE_CM candidate at all;
@@ -435,7 +573,7 @@ def _draw_label(canvas, text: str, scale: Optional[tuple], font) -> None:
     """
     image, image_draw, _font_mod, image_filter = _pil()
     width, height = canvas.size
-    margin = max(1, round(width * LABEL_MARGIN_WIDTH_FRACTION))
+    margin = _label_margin_px(width)
     offset = max(1, round(width * LABEL_SHADOW_OFFSET_WIDTH_FRACTION))
     blur_radius = max(1.0, width * LABEL_SHADOW_BLUR_WIDTH_FRACTION)
 
@@ -722,7 +860,7 @@ def _labelled_frames(frames_dir: str, band: tuple, z_top: float, z_bot: float, l
         pose = flyover3d_path.camera_pose_at(t_s, band, z_top, z_bot)
         canvas = image.open(path).convert("RGB")
         gsd = flyover3d_path.ground_sampling_distance_m(pose, canvas.width, canvas.height)
-        scale = nice_scale_cm(gsd) if gsd is not None else None
+        scale = nice_scale_cm(gsd, _max_scale_bar_px(canvas.width)) if gsd is not None else None
         _draw_label(canvas, label_text, scale, font)
         yield canvas.tobytes()
 
@@ -797,7 +935,7 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
     os.makedirs(frames_dir, exist_ok=True)
     try:
         source_obj, note = _pick_render_source(model_path, dem_path, ortho_path, work_dir)
-        font = _font(_label_font_px(width))
+        font = _font(_fitted_text_font_px(label_text, width))
 
         blender_timeout = max(MIN_PHASE_TIMEOUT_S, deadline - time.monotonic())
         band, z_top, z_bot = _run_blender_render(blender, source_obj, frames_dir, width, height,

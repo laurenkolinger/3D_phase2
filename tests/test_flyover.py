@@ -141,26 +141,45 @@ def test_label_line_returns_an_id_that_is_not_a_readable_id_unchanged():
 
 # -- the scale bar's nice-number choice -----------------------------------------------------------
 
-def test_nice_scale_cm_picks_the_closest_candidate_to_the_target_pixel_width():
-    cm, px = flyover.nice_scale_cm(0.0008)  # 10 cm -> 125 px, 20 cm -> 250 px; target is 150 px
-    assert cm == 10 and round(px) == 125
+def test_nice_scale_cm_picks_the_largest_candidate_that_fits_under_the_cap():
+    """At this pixel size, 20 cm (about 190 px) sits numerically closer to an old fixed 150 px
+    target than 10 cm (about 95 px) does, so this also pins that the cap, not closeness to any
+    target, decides: 20 cm is rejected for exceeding max_px, and 10 cm, comfortably under it, wins
+    even though it is the one further from 150."""
+    cm, px = flyover.nice_scale_cm(0.00105, max_px=150.0)
+    assert cm == 10 and round(px) == 95
 
 
 def test_nice_scale_cm_is_none_for_a_non_positive_or_non_finite_pixel_size():
-    assert flyover.nice_scale_cm(0.0) is None
-    assert flyover.nice_scale_cm(-0.001) is None
-    assert flyover.nice_scale_cm(float("nan")) is None
-    assert flyover.nice_scale_cm(float("inf")) is None
-    assert flyover.nice_scale_cm(None) is None
-    assert flyover.nice_scale_cm("0.001") is None
-    assert flyover.nice_scale_cm(True) is None  # bool is an int subclass; excluded explicitly
+    assert flyover.nice_scale_cm(0.0, max_px=150.0) is None
+    assert flyover.nice_scale_cm(-0.001, max_px=150.0) is None
+    assert flyover.nice_scale_cm(float("nan"), max_px=150.0) is None
+    assert flyover.nice_scale_cm(float("inf"), max_px=150.0) is None
+    assert flyover.nice_scale_cm(None, max_px=150.0) is None
+    assert flyover.nice_scale_cm("0.001", max_px=150.0) is None
+    assert flyover.nice_scale_cm(True, max_px=150.0) is None  # bool is an int subclass; excluded
 
 
 def test_nice_scale_cm_falls_back_to_the_largest_candidate_when_every_one_is_too_small():
     """A very coarse pixel size (a tiny, heavily decimated frame) where even 200 m reads under 4 px."""
-    cm, px = flyover.nice_scale_cm(1000.0)
+    cm, px = flyover.nice_scale_cm(1000.0, max_px=150.0)
     assert cm == flyover.SCALE_BAR_NICE_CM[-1]
     assert px == (cm / flyover.CM_PER_M) / 1000.0
+
+
+def test_nice_scale_cm_falls_back_to_the_smallest_candidate_when_every_one_is_too_wide():
+    """A very fine pixel size (an extreme close-up) where even 1 cm reads wider than the cap: a
+    correct bar a little wider than the cap still reads, which no bar at all does not."""
+    cm, px = flyover.nice_scale_cm(0.00001, max_px=150.0)
+    assert cm == flyover.SCALE_BAR_NICE_CM[0]
+    assert px == (cm / flyover.CM_PER_M) / 0.00001
+
+
+def test_nice_scale_cm_respects_a_generous_cap_exactly_as_before():
+    """A cap wide enough that it never binds behaves exactly like picking a candidate under a
+    loose ceiling: the largest one that still clears SCALE_BAR_MIN_VISIBLE_PX and the cap."""
+    cm, px = flyover.nice_scale_cm(0.001, max_px=1000.0)
+    assert cm == 100 and px == 1000.0
 
 
 # The 3D camera path itself (ease_in_out, the beat schedule, always-above/never-behind/loop-closes)

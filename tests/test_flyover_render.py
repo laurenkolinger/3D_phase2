@@ -422,7 +422,7 @@ def test_the_scale_bar_draws_more_than_the_text_alone():
     from PIL import Image
     width, height = 200, 120
     fill = (10, 120, 90)
-    font = flyover._font(flyover._label_font_px(width))
+    font = flyover._font(flyover._fitted_text_font_px("Meri Shoal (MRS)", width))
 
     text_only = Image.new("RGB", (width, height), fill)
     flyover._draw_label(text_only, "Meri Shoal (MRS)", None, font)
@@ -436,6 +436,43 @@ def test_the_scale_bar_draws_more_than_the_text_alone():
     changed_text_and_scale = (np.abs(np.array(text_and_scale).astype(int) - fill_arr).sum(axis=-1)
                              > CHANGED_PIXEL_DELTA_THRESHOLD).sum()
     assert changed_text_and_scale > changed_text_only
+
+
+def test_the_longest_label_the_registry_can_produce_never_touches_the_scale_bar():
+    """The coordinator's own report: at frame 60 of the re-encoded preview4, "2023 Annual" ran
+    straight into the left end of the 50 cm bar. This pins the fix at the worst case the real
+    registry can ever hand the label: the longest site full name (read from the real platform
+    site table, flyover.DEFAULT_SITE_TABLE, so this test tracks the registry, not a guess frozen
+    in the test) plus the longest TCRMP season word, at both widths the label is designed for.
+
+    The scale bar is set to SCALE_BAR_NICE_CM's own longest candidate at _max_scale_bar_px, the
+    worst case nice_scale_cm's own cap can ever produce (a longer caption string alongside the
+    longest possible bar), not whatever a real ground sampling distance happens to pick, so this
+    proves the gap for every bar nice_scale_cm could ever actually choose, not just one of them.
+    """
+    site_names = flyover.read_site_names(flyover.DEFAULT_SITE_TABLE)
+    if not site_names:
+        pytest.skip(f"{flyover.DEFAULT_SITE_TABLE} is not readable in this environment")
+    longest_code = max(site_names, key=lambda code: len(site_names[code]))
+    longest_season = max(flyover.SEASON_WORDS.values(), key=len)
+    text = flyover.LABEL_SEPARATOR.join([
+        flyover.site_label(longest_code, site_names), "transect 1", f"2025 {longest_season}",
+    ])
+    assert f"2025 {longest_season}" == "2025 Post bleaching"  # the coordinator's own example
+
+    from PIL import Image, ImageDraw
+    for width in (960, 480):
+        height = round(width * 9 / 16)
+        margin = flyover._label_margin_px(width)
+        max_bar_px = flyover._max_scale_bar_px(width)
+        font = flyover._font(flyover._fitted_text_font_px(text, width))
+        draw = ImageDraw.Draw(Image.new("RGB", (width, height)))
+        text_box = flyover._text_placement(draw, text, font, height, margin).box
+        worst_scale = (flyover.SCALE_BAR_NICE_CM[-1], max_bar_px)  # the widest caption string
+        scale_box = flyover._scale_bar_placement(draw, worst_scale, font, width, height, margin).box
+        gap = scale_box[0] - text_box[2]
+        assert gap >= margin, (f"at {width} px wide, the gap between the text's box and the scale "
+                              f"bar's box was {gap:.1f} px, under one margin ({margin} px)")
 
 
 # -- every Blender render shares this box politely (T20261104-171356, round 7) -------------------

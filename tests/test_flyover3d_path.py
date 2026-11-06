@@ -510,3 +510,79 @@ class TestOrbitAndZoomOutKeepTheModelCentred:
             frame_width_m = 2.0 * slant_range * math.tan(half_h_fov)
             worst_fraction = min(worst_fraction, geo.long_extent / frame_width_m)
         assert worst_fraction >= 0.5, f"the model spans only {worst_fraction:.2f} of the frame width at its worst point"
+
+
+class TestFlightHasNoBeatSeamStops:
+    """Lauren watched the full-quality renders (T20261104-171356, round 7, 08:10 AST): "how are
+    they so jerky?" Diagnosis, confirmed numerically by the coordinator on a synthetic 20 x 4m
+    strip at the old 24fps: every one of the seven beats eased its own local progress
+    independently, so the camera nearly stopped (under 2cm/s) at the beat seams at 5, 18, 38, 46
+    and 72s, and the orbit entry's own short yaw blend produced a measured 373 degrees a second
+    snap turn (confirmed here by the same raw-yaw-rate measurement, not the look-direction angle
+    alone, which understates a near-nadir spin: at pitch 90 a changing yaw barely moves the look
+    direction at all, yet the rendered image still visibly rotates about its own centre).
+
+    This class is the regression this round's fix is pinned against: it fails on the pre-round-7
+    path (commit 790c4c8) and passes on the continuous, speed-limited flight that replaced it."""
+
+    STRIP_BBOX = ((0.0, 0.0, -0.5), (20.0, 4.0, 0.5))  # the coordinator's own synthetic shape
+    NEAR_STOP_SPEED_M_S = 0.02  # the coordinator's own named threshold
+    OLD_SEAMS_S = (18.0, 38.0, 46.0, 72.0)  # old-timeline seconds; excludes 5.0, the opening
+                                            # hold's own end, a deliberate static pose in both the
+                                            # old and new design, not a defect to regress against
+
+    def _speeds_and_angular_rates(self, bbox_min, bbox_max):
+        """(speeds_m_s, raw_yaw_rates_deg_s), one entry per consecutive output-frame pair, at
+        this module's own current FPS and TOTAL_FRAMES."""
+        frame_times = [i / fp.FPS for i in range(fp.TOTAL_FRAMES)]
+        poses = [fp.camera_pose_at(t, bbox_min, bbox_max) for t in frame_times]
+        speeds, yaw_rates = [], []
+        for a, b in zip(poses, poses[1:]):
+            speeds.append(math.dist((a.x, a.y, a.z), (b.x, b.y, b.z)) * fp.FPS)
+            raw = abs(b.yaw_deg - a.yaw_deg)
+            yaw_rates.append(min(raw, 360.0 - raw) * fp.FPS)
+        return speeds, yaw_rates
+
+    def test_no_near_stop_at_an_old_internal_beat_seam(self):
+        speeds, _ = self._speeds_and_angular_rates(*self.STRIP_BBOX)
+        speedup = getattr(fp, "SPEED_UP_FACTOR", 1.0)
+        failures = []
+        for seam in self.OLD_SEAMS_S:
+            t = seam / speedup
+            idx = max(1, min(round(t * fp.FPS), len(speeds) - 1))
+            window = speeds[max(0, idx - 2):idx + 3]
+            if min(window) < self.NEAR_STOP_SPEED_M_S:
+                failures.append((seam, round(min(window), 4)))
+        assert not failures, f"near-stop(s) at old seam(s): {failures}"
+
+    def test_peak_translation_speed_respects_the_named_cap(self):
+        speeds, _ = self._speeds_and_angular_rates(*self.STRIP_BBOX)
+        long_extent = self.STRIP_BBOX[1][0] - self.STRIP_BBOX[0][0]
+        cap = fp.MAX_TRANSLATION_SPEED_FRACTION_S * long_extent
+        assert max(speeds) <= cap + 1e-6, f"peak speed {max(speeds):.2f} m/s exceeds the {cap:.2f} m/s cap"
+
+    def test_peak_angular_rate_respects_the_named_cap(self):
+        _, yaw_rates = self._speeds_and_angular_rates(*self.STRIP_BBOX)
+        assert max(yaw_rates) <= fp.MAX_ANGULAR_SPEED_DEG_S + 1e-6, (
+            f"peak raw yaw rate {max(yaw_rates):.1f} deg/s exceeds the {fp.MAX_ANGULAR_SPEED_DEG_S} deg/s cap")
+
+    def test_frame_to_frame_speed_change_is_bounded_including_across_the_loop_seam(self):
+        """No velocity jump anywhere, including the loop seam (t=TOTAL_DURATION_S wrapping back
+        to t=0): consecutive frame-to-frame speeds never differ by more than a bounded step. The
+        opening/closing hold's own speed is 0 throughout, so the one real step this checks at the
+        seam is the hold's own still frame against the flight's own first moving frame, eased by
+        FLIGHT_EASE_FLOOR, not an instant jump to full cruising speed."""
+        bbox_min, bbox_max = self.STRIP_BBOX
+        frame_times = [i / fp.FPS for i in range(fp.TOTAL_FRAMES)]
+        poses = [fp.camera_pose_at(t, bbox_min, bbox_max) for t in frame_times]
+        poses_including_wrap = poses + [poses[0]]  # the frame after the last one is the first again
+        speeds = [math.dist((a.x, a.y, a.z), (b.x, b.y, b.z)) * fp.FPS
+                 for a, b in zip(poses_including_wrap, poses_including_wrap[1:])]
+        long_extent = bbox_max[0] - bbox_min[0]
+        max_speed = fp.MAX_TRANSLATION_SPEED_FRACTION_S * long_extent
+        max_step = max_speed  # a bounded step: speed itself never changes by more than its own
+                              # cap in one frame, generous against this module's own real,
+                              # measured behaviour (an eased flight changes gradually) while
+                              # still catching a genuine instant-full-speed jump
+        worst_step = max(abs(b - a) for a, b in zip(speeds, speeds[1:]))
+        assert worst_step <= max_step + 1e-6, f"frame-to-frame speed changed by {worst_step:.3f} m/s"

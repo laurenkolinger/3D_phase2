@@ -565,8 +565,10 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
             usefully assert on a shared CI box).
 
     Returns:
-        (bbox_min, bbox_max): the rendered model's world bounding box,
-        which every frame's label (the scale bar) needs.
+        (band, z_top, z_bot): the rendered survey's own solid band and two
+        height planes (blender_flyover_render.compute_band_and_planes),
+        which every frame's label (the scale bar) needs to re-derive the
+        same pose flyover3d_path.camera_pose_at used to render it.
 
     Raises:
         FlyoverError: Blender cannot be started, exits non-zero, does not
@@ -614,7 +616,7 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
     if record.get("frames_rendered") != expected:
         raise FlyoverError(f"blender reported {record.get('frames_rendered')} frame(s) rendered, "
                           f"expected {expected}")
-    return tuple(record["bbox_min"]), tuple(record["bbox_max"])
+    return tuple(record["band"]), record["z_top"], record["z_bot"]
 
 
 def _kill_process_group(proc) -> None:
@@ -630,8 +632,8 @@ def _kill_process_group(proc) -> None:
         proc.kill()
 
 
-def _labelled_frames(frames_dir: str, bbox_min: tuple, bbox_max: tuple, label_text: str, font,
-                     expected_count: int):
+def _labelled_frames(frames_dir: str, band: tuple, z_top: float, z_bot: float, label_text: str,
+                     font, expected_count: int):
     """Yield one raw RGB24 frame per rendered PNG in `frames_dir`, in frame order, each with the
     label bar (and, while the camera is top-down, the scale bar) drawn on.
 
@@ -659,7 +661,7 @@ def _labelled_frames(frames_dir: str, bbox_min: tuple, bbox_max: tuple, label_te
         except ValueError as exc:
             raise FlyoverError(f"{path} is not named by a bare frame index") from exc
         t_s = frame_index / flyover3d_path.FPS
-        pose = flyover3d_path.camera_pose_at(t_s, bbox_min, bbox_max)
+        pose = flyover3d_path.camera_pose_at(t_s, band, z_top, z_bot)
         canvas = image.open(path).convert("RGB")
         gsd = flyover3d_path.ground_sampling_distance_m(pose, canvas.width, canvas.height)
         scale = nice_scale_cm(gsd) if gsd is not None else None
@@ -740,7 +742,7 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
         font = _font(LABEL_FONT_PX)
 
         blender_timeout = max(MIN_PHASE_TIMEOUT_S, deadline - time.monotonic())
-        bbox_min, bbox_max = _run_blender_render(blender, source_obj, frames_dir, width, height,
+        band, z_top, z_bot = _run_blender_render(blender, source_obj, frames_dir, width, height,
                                                  blender_timeout, decimate_target_faces, samples,
                                                  frame_step, threads, nice, nice_bin)
 
@@ -756,7 +758,7 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
         except OSError as exc:
             raise FlyoverError(f"a stale partial render {partial} could not be removed: {exc}") from exc
 
-        frames = _labelled_frames(frames_dir, bbox_min, bbox_max, label_text, font, expected_frames)
+        frames = _labelled_frames(frames_dir, band, z_top, z_bot, label_text, font, expected_frames)
         ffmpeg_timeout = max(MIN_PHASE_TIMEOUT_S, deadline - time.monotonic())
         _run_ffmpeg_over_frames(ffmpeg, partial, frames, ffmpeg_timeout, width, height, output_fps)
         try:

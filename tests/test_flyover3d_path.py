@@ -726,26 +726,55 @@ class TestZoomReturnEndsGentlyNotWithASpin:
     too fast... a less chaotic last twirl... The zoom return then changes position, height and
     pitch with at most a small yaw change (30 degrees or less in total), and no spin."
 
-    Checked directly (see flyover3d_path.ZOOM_RETURN_S's own docstring): that 30-degree figure
-    is not reachable while the orbit still completes one genuine lap and the loop still closes
-    exactly, in either direction the orbit turns; probed directly, forcing the zoom return's own
-    target to a value merely equivalent to the hold's own yaw, rather than identical to it,
-    produced a real, measured discontinuity of its own (about 6 degrees in a single 0.002 s
-    probe) right at the loop seam, a worse defect than the one being fixed. The orbit's own full
-    lap and the zoom return's own undo of it are exact opposites by construction (every beat
-    before the orbit already returns to the hold's own literal yaw, proven and confirmed
-    directly on every shape this package tests), so shrinking one shrinks the other by the
-    identical amount: a smaller "spin" at the zoom return is only available at the cost of a
-    smaller, no-longer-complete lap at the orbit, which this round does not touch ("flyover is
-    pretty perfect"). What these tests hold the path to instead is the honest improvement this
-    round actually delivers: the one unavoidable 360-degree undo spent over most of a doubled
-    zoom return, not a third of the old, much shorter one.
+    A first attempt at this (shrinking the orbit's own sweep, handing the rest to the zoom
+    return) broke loop continuity: fitting the periodic spline to raw, unwrapped yaw needs its
+    own last keyframe to equal its own first keyframe LITERALLY, so any orbit short of a full 360
+    left a real gap at the seam (confirmed directly: about a 6-degree jump in a single 0.002 s
+    probe). The coordinator's own correction: a yaw of 0 and a yaw of 360 are the same camera, so
+    fitting yaw MINUS a straight ramp (the orbit's own full turn, spread linearly across the
+    period), then adding the ramp back, removes that artefact entirely (see
+    flyover3d_path.ORBIT_SWEEP_DEG_MAGNITUDE's own comment and _yaw_at). The orbit can then sit
+    just short of 360 (ORBIT_SWEEP_DEG_MAGNITUDE) without breaking the seam, leaving a genuinely
+    small, same-direction nudge (ZOOM_RETURN_YAW_BUDGET_DEG) for the zoom return, exactly what
+    this class now tests for.
     """
+
+    def test_the_zoom_return_s_own_yaw_change_is_small_and_does_not_reverse(self):
+        for label, occupancy_extent, z_top, terrain_profile, diver_altitude_m in [
+            ("REALISTIC", REALISTIC_OCCUPANCY_EXTENT, REALISTIC_Z_TOP,
+            _flat_terrain(REALISTIC_Z_TOP), REALISTIC_DIVER_ALTITUDE_M),
+            ("MRS_T1_2023ann (real terrain)", mrs_fixture.OCCUPANCY_EXTENT, mrs_fixture.Z_TOP,
+            mrs_fixture.TERRAIN_PROFILE, mrs_fixture.DIVER_ALTITUDE_M),
+        ]:
+            poses = [fp.camera_pose_at(i / fp.FPS, occupancy_extent, z_top, terrain_profile,
+                                       diver_altitude_m) for i in range(fp.TOTAL_FRAMES)]
+            start_frame = math.floor((fp.TOTAL_DURATION_S - fp.ZOOM_RETURN_S) * fp.FPS)
+            zoom_change = poses[-1].yaw_deg - poses[start_frame].yaw_deg
+            geo = fp._Geometry(occupancy_extent)
+            yaw_facing = fp._yaw_facing(*geo.direction)
+            climb_direction = fp._accumulate_yaw(yaw_facing, geo.hold_yaw_deg) - yaw_facing
+            orbit_sign = -1.0 if climb_direction < 0.0 else 1.0
+            assert abs(zoom_change) <= 30.0 + 1e-6, (
+                f"{label}: the zoom return's own yaw change ({zoom_change:.2f} deg) exceeds the "
+                "coordinator's own 30-degree cap")
+            assert (zoom_change >= 0.0) == (orbit_sign > 0.0), (
+                f"{label}: the zoom return's own yaw change ({zoom_change:+.2f} deg) reverses "
+                f"the orbit's own direction (sign {orbit_sign:+.0f}) instead of continuing it")
+
+    def test_the_orbit_still_completes_essentially_a_full_lap(self):
+        """Lauren's own orbit is untouched ("flyover is pretty perfect"): ORBIT_SWEEP_DEG_
+        MAGNITUDE must stay close to a true 360, not shrink toward making the zoom return's own
+        budget comfortable at the orbit's own expense."""
+        assert fp.ORBIT_SWEEP_DEG_MAGNITUDE >= 330.0, (
+            f"the orbit's own sweep ({fp.ORBIT_SWEEP_DEG_MAGNITUDE} deg) no longer reads as "
+            "essentially one complete lap")
 
     def test_peak_yaw_rate_in_the_zoom_return_drops_well_below_the_old_paths_own(self, tmp_path):
         """The old path's own measured peak (commit 8c5ba4c, before this round): about 170
-        deg/s, crammed into a 3.2 s window. This path's own: well under half that, spent over
-        more than three times the window."""
+        deg/s, crammed into a 3.2 s window. This path's own: comfortably under a third of that,
+        spent over more than three times the window (most of it right at the zoom return's own
+        start, continuing smoothly from the orbit's own constant rate rather than a sudden kink,
+        then easing down toward zero as the small nudge completes)."""
         old = _load_module_at_commit(tmp_path, "8c5ba4c")
         occupancy_extent, z_top, diver_altitude_m = (REALISTIC_OCCUPANCY_EXTENT, REALISTIC_Z_TOP,
                                                       REALISTIC_DIVER_ALTITUDE_M)
@@ -761,30 +790,66 @@ class TestZoomReturnEndsGentlyNotWithASpin:
 
         old_peak = peak_yaw_rate_in_zoom_return(old)
         new_peak = peak_yaw_rate_in_zoom_return(fp)
-        assert new_peak < old_peak / 2.0, (
-            f"the new path's own peak yaw rate ({new_peak:.1f} deg/s) is not under half the old "
-            f"path's own ({old_peak:.1f} deg/s): this round's own slowdown has regressed")
-        assert new_peak < 60.0, (
-            f"the new path's own peak yaw rate ({new_peak:.1f} deg/s) exceeds this round's own "
-            "60 deg/s cap")
-
-    def test_the_zoom_return_still_completes_the_orbit_s_own_undo_honestly(self):
-        """Not a small residual (impossible alongside a complete orbit; see this class's own
-        docstring): a full turn, held to that honestly rather than silently shrunk."""
-        occupancy_extent, z_top, diver_altitude_m = (REALISTIC_OCCUPANCY_EXTENT, REALISTIC_Z_TOP,
-                                                      REALISTIC_DIVER_ALTITUDE_M)
-        terrain = _flat_terrain(z_top)
-        poses = _all_frame_poses(occupancy_extent, z_top, diver_altitude_m)
-        start_frame = math.floor((fp.TOTAL_DURATION_S - fp.ZOOM_RETURN_S) * fp.FPS)
-        total_change = abs(poses[-1].yaw_deg - poses[start_frame].yaw_deg)
-        assert total_change == pytest.approx(360.0, abs=5.0)
+        assert new_peak < old_peak / 3.0, (
+            f"the new path's own peak yaw rate ({new_peak:.1f} deg/s) is not under a third of "
+            f"the old path's own ({old_peak:.1f} deg/s): this round's own slowdown has regressed")
+        assert new_peak < 30.0, (
+            f"the new path's own peak yaw rate ({new_peak:.1f} deg/s) exceeds this test's own "
+            "30 deg/s cap")
 
     def test_the_loop_closes_exactly_on_mrs_t1_2023anns_own_real_terrain(self):
+        """The STATIC hold's own pose at t=0 and t=TOTAL_DURATION_S: both computed directly from
+        geo.hold_yaw_deg, never through the spline, so this is exact regardless of how the
+        spline-driven portion handles the orbit's own turn internally (see the next test for
+        that seam specifically)."""
         start = fp.camera_pose_at(0.0, mrs_fixture.OCCUPANCY_EXTENT, mrs_fixture.Z_TOP,
                                   mrs_fixture.TERRAIN_PROFILE, mrs_fixture.DIVER_ALTITUDE_M)
         end = fp.camera_pose_at(fp.TOTAL_DURATION_S, mrs_fixture.OCCUPANCY_EXTENT, mrs_fixture.Z_TOP,
                                 mrs_fixture.TERRAIN_PROFILE, mrs_fixture.DIVER_ALTITUDE_M)
         assert start == end
+
+    def test_the_spline_s_own_seam_is_continuous_in_orientation_and_rate_not_raw_yaw(self):
+        """The coordinator: "position, pitch, height and the yaw rate are continuous across the
+        seam, and the yaw value at the seam differs by exactly 360, which is the same
+        orientation." Probed just inside the spline-driven portion on both sides of the wrap
+        (never at the exact boundary itself, which camera_pose_at's own static-hold branch
+        intercepts): position, pitch and height must match closely (the SAME physical moment);
+        yaw itself must NOT (it differs by the orbit's own full turn, by design) but yaw REDUCED
+        MODULO 360 must, and so must the yaw RATE either side (a one-sided finite difference
+        approaching the seam from each direction, never comparing across it directly, since nothing
+        in this module accepts an offset outside the spline's own domain)."""
+        occupancy_extent, z_top, terrain_profile, diver_altitude_m = (
+            mrs_fixture.OCCUPANCY_EXTENT, mrs_fixture.Z_TOP, mrs_fixture.TERRAIN_PROFILE,
+            mrs_fixture.DIVER_ALTITUDE_M)
+        eps = 0.01
+        just_after_start = fp.camera_pose_at(fp.TOPDOWN_START_S + eps, occupancy_extent, z_top,
+                                             terrain_profile, diver_altitude_m)
+        just_after_start2 = fp.camera_pose_at(fp.TOPDOWN_START_S + 2 * eps, occupancy_extent, z_top,
+                                              terrain_profile, diver_altitude_m)
+        just_before_end = fp.camera_pose_at(fp.TOTAL_DURATION_S - eps, occupancy_extent, z_top,
+                                            terrain_profile, diver_altitude_m)
+        just_before_end2 = fp.camera_pose_at(fp.TOTAL_DURATION_S - 2 * eps, occupancy_extent, z_top,
+                                             terrain_profile, diver_altitude_m)
+
+        assert just_after_start.x == pytest.approx(just_before_end.x, abs=1e-3)
+        assert just_after_start.y == pytest.approx(just_before_end.y, abs=1e-3)
+        assert just_after_start.z == pytest.approx(just_before_end.z, abs=1e-3)
+        assert just_after_start.pitch_deg == pytest.approx(just_before_end.pitch_deg, abs=1e-2)
+
+        orientation_gap = (just_before_end.yaw_deg - just_after_start.yaw_deg) % 360.0
+        assert min(orientation_gap, 360.0 - orientation_gap) < 1.0, (
+            f"the seam's own orientation gap ({orientation_gap:.3f} deg, mod 360) is not close "
+            "to the same direction")
+        assert abs(just_before_end.yaw_deg - just_after_start.yaw_deg) > 300.0, (
+            "the raw yaw values at the seam are suspiciously close: this test's own eps may need "
+            "to shrink, or the ramp (ORBIT_SWEEP_DEG_MAGNITUDE's own near-360 turn) is missing"
+        )
+
+        rate_after_start = (just_after_start2.yaw_deg - just_after_start.yaw_deg) / eps
+        rate_before_end = (just_before_end.yaw_deg - just_before_end2.yaw_deg) / eps
+        assert rate_after_start == pytest.approx(rate_before_end, abs=1.0), (
+            f"yaw rate just after the hold ({rate_after_start:.3f} deg/s) does not match yaw "
+            f"rate just before the wrap ({rate_before_end:.3f} deg/s): the seam is not smooth")
 
 
 class TestTopdownFrameMatchesHoldAndStaysInsideTheEnds:

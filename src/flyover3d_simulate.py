@@ -2,18 +2,25 @@
 Module: src/flyover3d_simulate.py
 Purpose: A pure-Python drawn simulation of the 3D flyover's camera choreography (round 11), for
     Lauren to review before any real Blender render: "simulate this with a drawing of a 10x(1-2)
-    square. I will review that simulation." Feeds flyover3d_path.camera_pose_at the exact inputs
-    the real renderer (blender_flyover_render.py) would derive for a synthetic flat strip 10 m
-    long and 1.5 m wide: its own highest surface point and a flat terrain profile, found the same
-    way (compute_band_and_planes's own z_top; a constant-height profile, since this strip has no
-    real undulation to capture), then draws each frame with Pillow, never with bpy: no Blender
-    needed to review the choreography itself, only the real mesh's own exact footprint later
-    needs one.
-Inputs: none (the strip's own shape is this module's own STRIP_LONG_M / STRIP_SHORT_M).
+    square. I will review that simulation." Feeds flyover3d_path.camera_pose_at an occupancy
+    extent, its own highest surface point and a terrain profile, then draws each frame with
+    Pillow, never with bpy: no Blender needed to review the choreography itself, only a real
+    survey's own exact footprint later needs one. Defaults to a synthetic flat strip 10 m long
+    and 1.5 m wide (STRIP_LONG_M, STRIP_SHORT_M, STRIP_Z_TOP; a flat terrain profile, since this
+    strip has no real undulation to capture) when no real survey's own three are given.
+    Round 13, Lauren (watching flyover3d_simulation_MRS_T1_2023ann_v2.mp4, built by feeding a
+    real survey's own occupancy extent to the camera while the drawing stayed the synthetic
+    strip underneath it): "off centre... just build it right." Every drawing function in this
+    module now takes the SAME occupancy_extent and z_top simulate_frames feeds camera_pose_at
+    (see build_frame's own docstring), so the drawn footprint and the one the camera flies can
+    never disagree again, real survey or synthetic strip alike.
+Inputs: none for the synthetic strip's own default shape; a real survey's own occupancy_extent,
+    z_top and terrain_profile (simulate_frames, render_simulation) to simulate that survey
+    instead.
 Outputs: one MP4 at the path main() is given, two panels per frame (the simulated camera view,
-    left; a top-down map of the strip with the camera's own position, heading and field of view,
-    right) over a caption naming the current part of the flight, the time, and the diver altitude
-    the traverse is flying at.
+    left; a top-down map of the footprint with the camera's own position, heading and field of
+    view, right) over a caption naming the current part of the flight, the time, and the diver
+    altitude the traverse is flying at.
 Environment: needs numpy and Pillow (never bpy, never rasterio): this is reviewed by eye, long
     before any real survey's own mesh is involved.
 """
@@ -159,64 +166,83 @@ def _frame_ray_grid(pose: "flyover3d_path.CameraPose3D", width_px: int, height_p
     return dx, dy, dz
 
 
-def _classify_strip_colours(x: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """(rgb, visible): `rgb` is x's own shape plus a trailing 3 (uint8), the strip's own colour
-    at every (x, y) world point; `visible` is True where (x, y) falls on the strip at all
-    (0 <= x <= STRIP_LONG_M, 0 <= y <= STRIP_SHORT_M), False elsewhere (background, drawn by the
-    caller, never by this function). On the strip: a cross line at every integer metre, the
-    centre line, a green band at the start end, a red band at the far end, light grey otherwise;
-    checked in that priority order, each one drawn over whatever came before it.
+def _classify_strip_colours(x: np.ndarray, y: np.ndarray, occupancy_extent: tuple
+                            ) -> Tuple[np.ndarray, np.ndarray]:
+    """(rgb, visible): `rgb` is x's own shape plus a trailing 3 (uint8), the drawn footprint's
+    own colour at every (x, y) world point; `visible` is True where (x, y) falls inside
+    `occupancy_extent` (x_min, x_max, y_min, y_max) at all, False elsewhere (background, drawn by
+    the caller, never by this function). Inside the extent: a cross line at every integer metre
+    of LOCAL distance from the extent's own near (x_min) end, the centre line, a green band at
+    the start end, a red band at the far end, light grey otherwise; checked in that priority
+    order, each one drawn over whatever came before it.
+
+    Round 13, the coordinator: "Make the simulator draw exactly the footprint it passes to
+    camera_pose_at... so the drawing can never disagree with the camera again." Before this, the
+    whole simulator drew the synthetic STRIP_LONG_M by STRIP_SHORT_M rectangle unconditionally,
+    while simulate_frames could ALREADY feed camera_pose_at an entirely different real survey's
+    own occupancy_extent (MRS_T1_2023ann's own real footprint, round 13's own second simulation):
+    the camera flew the real extent while the drawing stayed the synthetic one underneath it,
+    visibly "off centre" (Lauren, watching v2) since the two no longer agreed on where the strip
+    even was. `occupancy_extent` is now the one shape every drawing function in this module and
+    the camera both read, so they cannot drift apart again.
     """
-    visible = (x >= 0.0) & (x <= STRIP_LONG_M) & (y >= 0.0) & (y <= STRIP_SHORT_M)
+    x_min, x_max, y_min, y_max = occupancy_extent
+    visible = (x >= x_min) & (x <= x_max) & (y >= y_min) & (y <= y_max)
     rgb = np.empty(x.shape + (3,), dtype=np.uint8)
     rgb[..., :] = STRIP_RGB
-    centre_line = np.abs(y - STRIP_SHORT_M / 2.0) <= LINE_HALF_WIDTH_M
+    centre_line = np.abs(y - (y_min + y_max) / 2.0) <= LINE_HALF_WIDTH_M
     rgb[centre_line] = LINE_RGB
-    distance_to_metre = np.abs(x - np.round(x))
+    local_x = x - x_min  # 0 at the near (start) end, long_m at the far (end) end
+    distance_to_metre = np.abs(local_x - np.round(local_x))
     cross_line = distance_to_metre <= LINE_HALF_WIDTH_M
     rgb[cross_line] = LINE_RGB
-    start_band = x <= END_BAND_WIDTH_M
+    start_band = local_x <= END_BAND_WIDTH_M
     rgb[start_band] = START_BAND_RGB
-    end_band = x >= STRIP_LONG_M - END_BAND_WIDTH_M
+    end_band = x >= x_max - END_BAND_WIDTH_M
     rgb[end_band] = END_BAND_RGB
     return rgb, visible
 
 
-def render_camera_view(pose: "flyover3d_path.CameraPose3D", width_px: int = RAYTRACE_WIDTH_PX,
-                       height_px: int = RAYTRACE_HEIGHT_PX) -> np.ndarray:
-    """A height_px by width_px by 3 uint8 array, `pose`'s own simulated view of the synthetic
-    strip: the same flat-plane raytrace blender_flyover_render's own real renderer draws over a
-    real, textured mesh, simplified to one plane (the strip's own flat z = 0) since this module's
-    whole point is the camera's own choreography, not a photoreal render. A ray that points above
-    the horizon, misses the strip, or hits closer than CAMERA_CLIP_START_M reads as
-    BACKGROUND_RGB, the same "no mesh here" the real render's own black world background means.
+def render_camera_view(pose: "flyover3d_path.CameraPose3D", occupancy_extent: tuple, z_top: float,
+                       width_px: int = RAYTRACE_WIDTH_PX, height_px: int = RAYTRACE_HEIGHT_PX
+                       ) -> np.ndarray:
+    """A height_px by width_px by 3 uint8 array, `pose`'s own simulated view of the drawn
+    footprint (`occupancy_extent`, flat at `z_top`): the same flat-plane raytrace
+    blender_flyover_render's own real renderer draws over a real, textured mesh, simplified to
+    one plane since this module's whole point is the camera's own choreography, not a photoreal
+    render. A ray that points above the horizon, misses the footprint, or hits closer than
+    CAMERA_CLIP_START_M reads as BACKGROUND_RGB, the same "no mesh here" the real render's own
+    black world background means.
     """
     dx, dy, dz = _frame_ray_grid(pose, width_px, height_px)
     image = np.empty((height_px, width_px, 3), dtype=np.uint8)
     image[..., :] = BACKGROUND_RGB
     downward = dz < 0.0
-    # t: how far along each (unnormalised) ray direction the strip's own z = STRIP_Z_TOP plane
-    # is; only meaningful where the ray points down at all (downward), else left at a harmless
+    # t: how far along each (unnormalised) ray direction the footprint's own z = z_top plane is;
+    # only meaningful where the ray points down at all (downward), else left at a harmless
     # placeholder (1.0) that the downward mask excludes from every later step anyway.
-    t = np.where(downward, (STRIP_Z_TOP - pose.z) / np.where(downward, dz, -1.0), 1.0)
+    t = np.where(downward, (z_top - pose.z) / np.where(downward, dz, -1.0), 1.0)
     ray_length = np.sqrt(dx * dx + dy * dy + dz * dz)
     real_distance = t * ray_length
     hit_x = pose.x + t * dx
     hit_y = pose.y + t * dy
-    strip_rgb, on_strip = _classify_strip_colours(hit_x, hit_y)
+    strip_rgb, on_strip = _classify_strip_colours(hit_x, hit_y, occupancy_extent)
     hits = downward & (t > 0.0) & (real_distance >= CAMERA_CLIP_START_M) & on_strip
     image[hits] = strip_rgb[hits]
     return image
 
 
-def _metre_mark_label_positions(pose: "flyover3d_path.CameraPose3D", width_px: int, height_px: int
-                                ) -> list:
-    """[(metre, x_px, y_px), ...]: every integer metre mark (0 to STRIP_LONG_M) that projects
-    inside `pose`'s own frame, at pixel coordinates in a `width_px` by `height_px` image (origin
-    top-left, matching Pillow's own convention: u=-1 is x_px=0, v=1 (top) is y_px=0)."""
+def _metre_mark_label_positions(pose: "flyover3d_path.CameraPose3D", occupancy_extent: tuple,
+                                z_top: float, width_px: int, height_px: int) -> list:
+    """[(metre, x_px, y_px), ...]: every integer metre mark of LOCAL distance from
+    `occupancy_extent`'s own near (x_min) end (0 to its own long_m) that projects inside `pose`'s
+    own frame, at pixel coordinates in a `width_px` by `height_px` image (origin top-left,
+    matching Pillow's own convention: u=-1 is x_px=0, v=1 (top) is y_px=0)."""
+    x_min, x_max, y_min, y_max = occupancy_extent
+    long_m = x_max - x_min
     positions = []
-    for metre in range(int(STRIP_LONG_M) + 1):
-        world_point = (metre, STRIP_SHORT_M / 2.0, STRIP_Z_TOP)
+    for metre in range(int(long_m) + 1):
+        world_point = (x_min + metre, (y_min + y_max) / 2.0, z_top)
         try:
             u, v = flyover3d_path._project_to_screen((pose.x, pose.y, pose.z), pose.yaw_deg,
                                                       pose.pitch_deg, world_point)
@@ -232,26 +258,31 @@ def _metre_mark_label_positions(pose: "flyover3d_path.CameraPose3D", width_px: i
 
 # -- the right panel: a fixed top-down map of the whole strip -----------------------------------
 
-def _map_scale(width_px: int, height_px: int, margin_px: int) -> float:
-    """Pixels per metre for the top-down map: the larger of what STRIP_LONG_M and STRIP_SHORT_M
-    each independently need to fit the available width and height, so the whole strip is always
-    visible (an orthographic contain fit, the map's own equivalent of the hold's own one)."""
+def _map_scale(occupancy_extent: tuple, width_px: int, height_px: int, margin_px: int) -> float:
+    """Pixels per metre for the top-down map: the larger of what `occupancy_extent`'s own long_m
+    and short_m each independently need to fit the available width and height, so the whole
+    footprint is always visible (an orthographic contain fit, the map's own equivalent of the
+    hold's own one)."""
+    x_min, x_max, y_min, y_max = occupancy_extent
     available_w, available_h = width_px - 2 * margin_px, height_px - 2 * margin_px
-    return min(available_w / STRIP_LONG_M, available_h / STRIP_SHORT_M)
+    return min(available_w / (x_max - x_min), available_h / (y_max - y_min))
 
 
-def _map_xy(world_x: float, world_y: float, scale: float, width_px: int, height_px: int) -> Tuple[float, float]:
-    """(x_px, y_px): `(world_x, world_y)` on the top-down map, centred, Y flipped (world +Y is
-    drawn upward, matching how a map is read, not Pillow's own default downward +Y)."""
-    strip_centre_x, strip_centre_y = STRIP_LONG_M / 2.0, STRIP_SHORT_M / 2.0
-    x_px = width_px / 2.0 + (world_x - strip_centre_x) * scale
-    y_px = height_px / 2.0 - (world_y - strip_centre_y) * scale
+def _map_xy(world_x: float, world_y: float, occupancy_extent: tuple, scale: float, width_px: int,
+           height_px: int) -> Tuple[float, float]:
+    """(x_px, y_px): `(world_x, world_y)` on the top-down map, `occupancy_extent` centred, Y
+    flipped (world +Y is drawn upward, matching how a map is read, not Pillow's own default
+    downward +Y)."""
+    x_min, x_max, y_min, y_max = occupancy_extent
+    centre_x, centre_y = (x_min + x_max) / 2.0, (y_min + y_max) / 2.0
+    x_px = width_px / 2.0 + (world_x - centre_x) * scale
+    y_px = height_px / 2.0 - (world_y - centre_y) * scale
     return x_px, y_px
 
 
-def frustum_ground_outline(pose: "flyover3d_path.CameraPose3D") -> list:
+def frustum_ground_outline(pose: "flyover3d_path.CameraPose3D", z_top: float) -> list:
     """[(x, y), ...]: the world (x, y) points where `pose`'s own four frame-corner rays cross the
-    strip's own z = STRIP_Z_TOP plane, in the four-corner order (bottom-left, bottom-right,
+    footprint's own z = `z_top` plane, in the four-corner order (bottom-left, bottom-right,
     top-right, top-left) that traces the frustum's own outline as a closed quadrilateral. A
     corner ray that does not point downward at all, or that crosses the plane behind the camera,
     is left out (an unusual, oblique pose looking past the horizon), leaving a shorter, honestly
@@ -269,51 +300,54 @@ def frustum_ground_outline(pose: "flyover3d_path.CameraPose3D") -> list:
         dz = forward[2] + right[2] * u * half_h_tan + up[2] * v * half_v_tan
         if dz >= 0.0:
             continue
-        t = (STRIP_Z_TOP - pose.z) / dz
+        t = (z_top - pose.z) / dz
         if t <= 0.0:
             continue
         outline.append((pose.x + t * dx, pose.y + t * dy))
     return outline
 
 
-def _map_box(world_x0: float, world_y0: float, world_x1: float, world_y1: float, scale: float,
-            width_px: int, height_px: int) -> list:
+def _map_box(world_x0: float, world_y0: float, world_x1: float, world_y1: float,
+            occupancy_extent: tuple, scale: float, width_px: int, height_px: int) -> list:
     """[left, top, right, bottom] in map pixels for the world box (world_x0, world_y0) to
     (world_x1, world_y1), correctly ordered for ImageDraw.rectangle regardless of corner order:
     _map_xy flips Y (world +Y draws upward), so a world box's own "low" Y corner is NOT
     necessarily the box's own smaller pixel-Y corner, and PIL's own rectangle refuses a box
     whose second point is not the larger one on both axes."""
-    x0_px, y0_px = _map_xy(world_x0, world_y0, scale, width_px, height_px)
-    x1_px, y1_px = _map_xy(world_x1, world_y1, scale, width_px, height_px)
+    x0_px, y0_px = _map_xy(world_x0, world_y0, occupancy_extent, scale, width_px, height_px)
+    x1_px, y1_px = _map_xy(world_x1, world_y1, occupancy_extent, scale, width_px, height_px)
     return [min(x0_px, x1_px), min(y0_px, y1_px), max(x0_px, x1_px), max(y0_px, y1_px)]
 
 
-def draw_top_down_map(pose: "flyover3d_path.CameraPose3D", font, width_px: int = MAP_WIDTH_PX,
-                      height_px: int = MAP_HEIGHT_PX) -> Image.Image:
-    """A `width_px` by `height_px` top-down map: the whole strip (markings included), `pose`'s
-    own position (a dot), heading (a short line from it), and the outline of what it sees on the
-    strip (frustum_ground_outline, a filled, translucent quadrilateral)."""
+def draw_top_down_map(pose: "flyover3d_path.CameraPose3D", occupancy_extent: tuple, z_top: float,
+                      font, width_px: int = MAP_WIDTH_PX, height_px: int = MAP_HEIGHT_PX
+                      ) -> Image.Image:
+    """A `width_px` by `height_px` top-down map: the whole footprint (`occupancy_extent`, markings
+    included), `pose`'s own position (a dot), heading (a short line from it), and the outline of
+    what it sees on the footprint (frustum_ground_outline, a filled, translucent quadrilateral)."""
+    x_min, x_max, y_min, y_max = occupancy_extent
+    long_m = x_max - x_min
     image = Image.new("RGB", (width_px, height_px), MAP_BACKGROUND_RGB)
     draw = ImageDraw.Draw(image, "RGBA")
-    scale = _map_scale(width_px, height_px, MAP_MARGIN_PX)
+    scale = _map_scale(occupancy_extent, width_px, height_px, MAP_MARGIN_PX)
 
-    draw.rectangle(_map_box(0.0, 0.0, STRIP_LONG_M, STRIP_SHORT_M, scale, width_px, height_px),
+    draw.rectangle(_map_box(x_min, y_min, x_max, y_max, occupancy_extent, scale, width_px, height_px),
                    fill=(*STRIP_RGB, 255))
-    for metre in range(int(STRIP_LONG_M) + 1):
-        top = _map_xy(metre, STRIP_SHORT_M, scale, width_px, height_px)
-        bottom = _map_xy(metre, 0.0, scale, width_px, height_px)
+    for metre in range(int(long_m) + 1):
+        top = _map_xy(x_min + metre, y_max, occupancy_extent, scale, width_px, height_px)
+        bottom = _map_xy(x_min + metre, y_min, occupancy_extent, scale, width_px, height_px)
         draw.line([top, bottom], fill=(*LINE_RGB, 255), width=1)
-    draw.rectangle(_map_box(0.0, 0.0, END_BAND_WIDTH_M, STRIP_SHORT_M, scale, width_px, height_px),
-                   fill=(*START_BAND_RGB, 255))
-    draw.rectangle(_map_box(STRIP_LONG_M - END_BAND_WIDTH_M, 0.0, STRIP_LONG_M, STRIP_SHORT_M,
-                           scale, width_px, height_px), fill=(*END_BAND_RGB, 255))
+    draw.rectangle(_map_box(x_min, y_min, x_min + END_BAND_WIDTH_M, y_max, occupancy_extent, scale,
+                           width_px, height_px), fill=(*START_BAND_RGB, 255))
+    draw.rectangle(_map_box(x_max - END_BAND_WIDTH_M, y_min, x_max, y_max, occupancy_extent, scale,
+                           width_px, height_px), fill=(*END_BAND_RGB, 255))
 
-    outline = frustum_ground_outline(pose)
+    outline = frustum_ground_outline(pose, z_top)
     if len(outline) >= 3:
-        pixel_outline = [_map_xy(x, y, scale, width_px, height_px) for x, y in outline]
+        pixel_outline = [_map_xy(x, y, occupancy_extent, scale, width_px, height_px) for x, y in outline]
         draw.polygon(pixel_outline, fill=(*FRUSTUM_OUTLINE_RGB, 70), outline=(*FRUSTUM_OUTLINE_RGB, 220))
 
-    camera_px = _map_xy(pose.x, pose.y, scale, width_px, height_px)
+    camera_px = _map_xy(pose.x, pose.y, occupancy_extent, scale, width_px, height_px)
     heading = flyover3d_path._forward_vector(pose.yaw_deg, 0.0)  # the camera's own horizontal
                                                                  # facing, pitch flattened out, so
                                                                  # the heading arrow is readable
@@ -328,7 +362,7 @@ def draw_top_down_map(pose: "flyover3d_path.CameraPose3D", font, width_px: int =
                  camera_px[0] + CAMERA_MARKER_RADIUS_PX, camera_px[1] + CAMERA_MARKER_RADIUS_PX],
                 fill=(*CAMERA_MARKER_RGB, 255))
 
-    height_label = f"{pose.z - STRIP_Z_TOP:.2f} m above the strip"
+    height_label = f"{pose.z - z_top:.2f} m above the footprint"
     draw.text((MAP_MARGIN_PX // 2, height_px - MAP_MARGIN_PX // 2 - CAPTION_FONT_PX), height_label,
              font=font, fill=(*CAPTION_RGB, 255))
     return image
@@ -336,23 +370,30 @@ def draw_top_down_map(pose: "flyover3d_path.CameraPose3D", font, width_px: int =
 
 # -- one full frame: the two panels, side by side, with the caption below -----------------------
 
-def build_frame(pose: "flyover3d_path.CameraPose3D", t_s: float, diver_altitude_m: float,
-               metre_font, caption_font) -> Image.Image:
+def build_frame(pose: "flyover3d_path.CameraPose3D", occupancy_extent: tuple, z_top: float,
+               t_s: float, diver_altitude_m: float, metre_font, caption_font) -> Image.Image:
     """One full simulation frame: the simulated camera view (left, CAMERA_VIEW_WIDTH_PX by
     CAMERA_VIEW_HEIGHT_PX), the top-down map (right), and a caption naming the current part of
     the flight, the time, and `diver_altitude_m` (the altitude the traverse is flying at), below
-    both."""
-    raytraced = render_camera_view(pose)
+    both. `occupancy_extent` and `z_top` are the exact footprint `pose` was itself computed
+    against (flyover3d_path.camera_pose_at's own first two shape inputs): round 13, Lauren
+    (watching the MRS_T1_2023ann simulation that skipped this): "off centre... just build it
+    right" (relayed by the coordinator as "make the simulator draw exactly the footprint it
+    passes to camera_pose_at"). Passing one shape into both the camera and the drawing, never two
+    separately-chosen ones, is what keeps that true by construction from here on.
+    """
+    raytraced = render_camera_view(pose, occupancy_extent, z_top)
     left = Image.fromarray(raytraced, mode="RGB").resize(
         (CAMERA_VIEW_WIDTH_PX, CAMERA_VIEW_HEIGHT_PX), Image.NEAREST)
     left_draw = ImageDraw.Draw(left)
-    for metre, x_px, y_px in _metre_mark_label_positions(pose, CAMERA_VIEW_WIDTH_PX, CAMERA_VIEW_HEIGHT_PX):
+    for metre, x_px, y_px in _metre_mark_label_positions(pose, occupancy_extent, z_top,
+                                                          CAMERA_VIEW_WIDTH_PX, CAMERA_VIEW_HEIGHT_PX):
         label = str(metre)
         text_w = left_draw.textlength(label, font=metre_font)
         left_draw.text((x_px - text_w / 2.0, y_px - METRE_LABEL_FONT_PX / 2.0), label,
                        font=metre_font, fill=CAPTION_RGB)
 
-    right = draw_top_down_map(pose, metre_font)
+    right = draw_top_down_map(pose, occupancy_extent, z_top, metre_font)
 
     total_width = CAMERA_VIEW_WIDTH_PX + PANEL_GAP_PX + MAP_WIDTH_PX
     total_height = max(CAMERA_VIEW_HEIGHT_PX, MAP_HEIGHT_PX) + CAPTION_HEIGHT_PX
@@ -380,19 +421,30 @@ def _font(size_px: int):
         raise FlyoverSimulateError(f"the font {FONT_PATH} is not installed: {exc}") from exc
 
 
-def simulate_frames(diver_altitude_m: float = MRS_T1_2023ANN_DIVER_ALTITUDE_M):
-    """Yield one raw RGB24 frame (bytes) per flyover3d_path.TOTAL_FRAMES, in order, the
-    synthetic strip's own full simulation, with the traverse flying at `diver_altitude_m` (the
-    coordinator's own named default: MRS_T1_2023ann's own real, recorded altitude)."""
-    z_top, occupancy_extent = strip_z_top_and_occupancy_extent()
-    terrain_profile = strip_terrain_profile()
+def simulate_frames(occupancy_extent: Optional[tuple] = None, z_top: Optional[float] = None,
+                    terrain_profile: Optional[tuple] = None,
+                    diver_altitude_m: float = MRS_T1_2023ANN_DIVER_ALTITUDE_M):
+    """Yield one raw RGB24 frame (bytes) per flyover3d_path.TOTAL_FRAMES, in order, with the
+    traverse flying at `diver_altitude_m` (the coordinator's own named default: MRS_T1_2023ann's
+    own real, recorded altitude). `occupancy_extent`, `z_top` and `terrain_profile` default to
+    the synthetic strip's own (strip_z_top_and_occupancy_extent, strip_terrain_profile) when left
+    as None; passing a real survey's own three instead (round 13) drives the camera AND the
+    drawing from that same real footprint, never a mismatched synthetic one underneath it (see
+    build_frame's own docstring)."""
+    if occupancy_extent is None or z_top is None:
+        strip_z_top, strip_occupancy_extent = strip_z_top_and_occupancy_extent()
+        occupancy_extent = strip_occupancy_extent if occupancy_extent is None else occupancy_extent
+        z_top = strip_z_top if z_top is None else z_top
+    if terrain_profile is None:
+        terrain_profile = strip_terrain_profile()
     metre_font = _font(METRE_LABEL_FONT_PX)
     caption_font = _font(CAPTION_FONT_PX)
     for frame_index in range(flyover3d_path.TOTAL_FRAMES):
         t_s = frame_index / flyover3d_path.FPS
         pose = flyover3d_path.camera_pose_at(t_s, occupancy_extent, z_top, terrain_profile,
                                              diver_altitude_m)
-        frame = build_frame(pose, t_s, diver_altitude_m, metre_font, caption_font)
+        frame = build_frame(pose, occupancy_extent, z_top, t_s, diver_altitude_m, metre_font,
+                           caption_font)
         yield frame.tobytes()
 
 
@@ -419,10 +471,14 @@ def _write_frames(stdin, frames) -> None:
             pass
 
 
-def render_simulation(out_path, diver_altitude_m: float = MRS_T1_2023ANN_DIVER_ALTITUDE_M,
+def render_simulation(out_path, occupancy_extent: Optional[tuple] = None,
+                      z_top: Optional[float] = None, terrain_profile: Optional[tuple] = None,
+                      diver_altitude_m: float = MRS_T1_2023ANN_DIVER_ALTITUDE_M,
                       ffmpeg: str = "/usr/bin/ffmpeg", timeout_s: float = 1800.0) -> None:
-    """Render every simulate_frames(`diver_altitude_m`) frame to `out_path` as an H.264 MP4, at
-    flyover3d_path.FPS, faststart (playable before fully downloaded).
+    """Render every simulate_frames(`occupancy_extent`, `z_top`, `terrain_profile`,
+    `diver_altitude_m`) frame to `out_path` as an H.264 MP4, at flyover3d_path.FPS, faststart
+    (playable before fully downloaded). The three shape arguments default to the synthetic
+    strip's own (see simulate_frames's own docstring) when left as None.
 
     Raises:
         FlyoverSimulateError: ffmpeg cannot be started, exits non-zero, or does not finish
@@ -447,8 +503,11 @@ def render_simulation(out_path, diver_altitude_m: float = MRS_T1_2023ANN_DIVER_A
             proc = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=log_file)
         except OSError as exc:
             raise FlyoverSimulateError(f"ffmpeg ({ffmpeg}) could not be started: {exc}") from exc
-        writer = threading.Thread(target=_write_frames,
-                                  args=(proc.stdin, simulate_frames(diver_altitude_m)), daemon=True)
+        writer = threading.Thread(
+            target=_write_frames,
+            args=(proc.stdin, simulate_frames(occupancy_extent, z_top, terrain_profile,
+                                              diver_altitude_m)),
+            daemon=True)
         writer.start()
         try:
             proc.wait(timeout=timeout_s)

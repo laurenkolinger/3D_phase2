@@ -85,33 +85,47 @@ FLIGHT_DURATION_S = TOTAL_DURATION_S - TOPDOWN_START_S  # the periodic spline's 
 
 # Round 13, Lauren (relayed by the coordinator): "the return to the main view is... too fast...
 # a less chaotic last twirl... at most a small yaw change (30 degrees or less in total), and no
-# spin." Checked directly, by proof and by probing the fitted spline itself: that 30-degree
-# figure is not reachable while the orbit still turns one genuine full lap and the loop still
-# closes exactly, and no choice of direction changes this. A camera that completes a true 360
-# degree lap is, physically, already facing the hold's own way again; but this path's own
-# periodic spline (_PeriodicCubicSpline) reasons in plain, unwrapped degrees, not angles mod 360,
-# and needs its own last keyframe to equal its own first keyframe LITERALLY, not merely an
-# equivalent angle, or the wrap itself shows a real, measured discontinuity (confirmed directly:
-# forcing the zoom return's own target to a value merely congruent to the first keyframe, rather
-# than identical to it, left the fitted spline jumping about 6 degrees in a single 0.002 s probe
-# right at the loop seam, far worse than the twirl it was meant to fix). Since every beat before
-# the orbit already returns to that first keyframe's own LITERAL value (proven: _accumulate_yaw's
-# own round trip through the descent and the climb cancels exactly, confirmed on every shape this
-# package has tested), the orbit's own full lap and the zoom return's own undo of it must be
-# exact opposites, whatever the orbit's own direction: shrinking one by any amount shrinks the
-# other by the identical amount, so a smaller "spin" at the zoom return only ever comes at the
-# cost of a smaller, no-longer-complete lap at the orbit, which this round does not touch
-# ("flyover is pretty perfect"). The only real lever left is pace: LATE_ZOOM_RETURN_FRACTION
-# below is cut so the undo gets most of the zoom return's own newly doubled length, not a third
-# of it, dropping its own peak rate from about 170 deg/s (the pre-round-13 path, measured, over a
-# 3.2 s window) to about 50 deg/s (this round's own path, measured, over a 10.8 s window): a real,
-# large improvement, reported honestly as such rather than as the 30-degree, 15-deg/s figures
-# first asked for, which this architecture cannot deliver without un-completing the orbit.
+# spin." A first attempt at this (shrinking the orbit's own sweep, handing the rest to the zoom
+# return) broke loop continuity instead: the fitted spline jumped about 6 degrees in a single
+# 0.002 s probe right at the loop seam, because the orbit's own completed lap and the zoom
+# return's own undo of it are exact opposites when yaw is fit as a RAW, unwrapped number
+# (_accumulate_yaw's own round trip through the descent and the climb returns to the hold's own
+# literal yaw before the orbit ever starts, confirmed on every shape this package has tested, so
+# nothing is left over for a smaller undo to spend).
+#
+# The coordinator's own correction: that constraint is an artefact of fitting the RAW yaw, not a
+# physical one. A yaw of 0 and a yaw of 360 are the same camera (sin and cos are periodic), so
+# the orbit's own completed lap needs no undoing at all; what breaks is only the SPLINE'S OWN FIT
+# when its own first and last keyframe disagree by exactly the turn they are not supposed to
+# disagree by. Unwrapping the keyframes so the loop ends at the first yaw PLUS the orbit's own
+# full turn, fitting the periodic spline to yaw MINUS a straight ramp (that same turn, spread
+# linearly across the period) instead of to yaw itself, and adding the ramp back afterward,
+# removes the artefact: the fitted part is then genuinely periodic (see _cached_flight_plan),
+# continuous in value, rate and curvature at the seam, and the reconstructed yaw differs there by
+# exactly the orbit's own turn, the same orientation under sin and cos.
+# ORBIT_SWEEP_DEG_MAGNITUDE can then sit close to, but short of, 360 (leaving
+# ZOOM_RETURN_YAW_BUDGET_DEG for the zoom return's own small, genuinely final nudge) without
+# breaking anything: the fit no longer cares how far short.
+#
+# climb_direction above picks the orbit's own sign so the zoom return's own nudge continues that
+# same turn rather than reversing it (_accumulate_yaw's own shortest path already does this
+# automatically once the shortfall is under 180 degrees, confirmed directly for both signs); this
+# just makes the choice explicit and survey-dependent rather than always the same hardcoded sign.
+ORBIT_SWEEP_DEG_MAGNITUDE = 335.0  # short of a full 360 by ZOOM_RETURN_YAW_BUDGET_DEG, still
+                                   # reads as one essentially complete lap (93 percent of the
+                                   # circle)
+ZOOM_RETURN_YAW_BUDGET_DEG = 360.0 - ORBIT_SWEEP_DEG_MAGNITUDE  # the zoom return's own share: 25
+                                                                # degrees, comfortably under the
+                                                                # coordinator's own 30-degree cap
+assert 0.0 < ZOOM_RETURN_YAW_BUDGET_DEG <= 30.0, (
+    "the zoom return's own share of the full turn must be a real, small, positive angle, inside "
+    "the coordinator's own 30-degree cap")
+
 LATE_ZOOM_RETURN_FRACTION = 0.15  # round 13 (was 0.30): the late zoom return only eases distance
                                   # (d_topdown to d_contain, one channel, already smooth at any
                                   # reasonable pace), so it is cut to its own smaller share,
                                   # handing the difference to the early zoom return, where the
-                                  # yaw undo above actually happens.
+                                  # yaw nudge above actually happens, more room to stay gentle.
 
 # -- camera angle and lens: always looking down, never levelling out or looking up ---------------
 TOPDOWN_PITCH_DEG = 90.0     # straight down
@@ -290,13 +304,16 @@ def _accumulate_yaw(previous_unwrapped_deg: float, target_deg: float) -> float:
     `target_deg` (mod 360): keeps every keyframe's own yaw on one continuous, unwrapped number
     line (so the spline never reasons about a 359-to-0 wraparound as a sudden jump) while still
     choosing the shortest rotational path to each new keyframe, the same choice _lerp_angle_deg
-    makes for a single interpolation. The orbit's own deliberate full 360-degree sweep, and the
-    early zoom return's own forced undo of it (round 13; see ZOOM_RETURN_S's own docstring for
-    why that undo cannot be made small without un-completing the orbit), are both added directly
-    by their own caller instead, bypassing this function on purpose: neither is the shortest path
-    _accumulate_yaw would otherwise choose (a full turn is not the shortest path of 0 degrees;
-    forcing the exact literal first keyframe back is not always the shortest path to an angle
-    merely equivalent to it).
+    makes for a single interpolation. The orbit's own deliberate near-full-turn sweep
+    (ORBIT_SWEEP_DEG_MAGNITUDE, round 13; see ZOOM_RETURN_YAW_BUDGET_DEG's own docstring) is
+    added directly by its own caller instead, bypassing this function on purpose: a turn that
+    size is explicitly not the shortest path of 0 degrees _accumulate_yaw would otherwise choose.
+    The zoom return's own small nudge that follows it, by contrast, uses this function ordinarily
+    (target yaw_hold): the shortest path from just short of a full turn back to an angle
+    equivalent to yaw_hold is exactly that short remainder, continuing the same rotational sense,
+    never a reversal (round 11's own full-360 version made this function's own shortest path
+    choose zero instead, leaving the entire turn for a forced, non-shortest-path correction;
+    round 13's own near-full turn needs no such force).
 
     Example:
         >>> _accumulate_yaw(170.0, -170.0)
@@ -1106,15 +1123,6 @@ def _orbit_width_fit_distance(short_extent: float, pitch_deg: float = ORBIT_PITC
     return max(DISTANCE_FLOOR_M, hi)
 
 
-_UNWIND_TO_FIRST_KEYFRAME = object()  # a sentinel _flight_keyframes's own yaw_target can carry,
-                                      # distinct from any real angle or from None: forces the
-                                      # early zoom return's own ending yaw to the LITERAL number
-                                      # keyframe[0] holds, not merely an angle equivalent to it
-                                      # (_accumulate_yaw's own shortest path can and does land on
-                                      # a merely-equivalent value instead, confirmed directly: see
-                                      # ZOOM_RETURN_S's own docstring for the real, measured wrap
-                                      # discontinuity that left).
-
 # Round 13, Lauren (relayed by the coordinator): "smooth transition between that nice [arrival at
 # the end-on view] and the flyover, don't halt it... The descent should flow through the end-on
 # view into the traverse with continuous, nonzero forward speed, so the end-on composition is
@@ -1202,6 +1210,20 @@ def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
     # found: "at 52.8 s the green start end is on the right").
     yaw_facing = _yaw_facing(*geo.direction)
     yaw_hold = geo.hold_yaw_deg
+
+    # Round 13, the coordinator: "Choose the orbit's direction so that, with the descent, the
+    # pass and the return, no beat reverses the turning direction it just had." The climb's own
+    # "yaw second" sub-segment is the last real rotation before the orbit (the topdown pass, the
+    # settle before the orbit and the orbit's own ease-in all hold yaw_hold flat, no rotation at
+    # all); climb_direction is that same rotation, signed, computed here exactly as the segment
+    # loop below computes it for real (_accumulate_yaw(yaw_facing, yaw_hold) minus yaw_facing),
+    # so the orbit continues the climb's own sense rather than reversing it. The descent and the
+    # climb are necessarily opposite (the climb undoes the descent's own turn to face along the
+    # transect, proven: a round trip through two shortest-path calls cancels exactly outside the
+    # one genuine tie at 180 degrees), so "no reversal" cannot mean every rotation shares one
+    # sign; it means the orbit, the one free choice left, matches the turn immediately before it.
+    climb_direction = _accumulate_yaw(yaw_facing, yaw_hold) - yaw_facing
+    orbit_sign = -1.0 if climb_direction < 0.0 else 1.0
     s_hold = 0.5  # the occupancy extent's own centre, by definition of near_world/far_world
 
     # The topdown pass's own frame, at nadir height d_topdown, spans this many real metres along
@@ -1351,7 +1373,7 @@ def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
         d_topdown, d_orbit, False, True, _EASE_BOTH_ENDS),                # (6) orbit ease-in
         (f4b, f5, 0.5, 0.5, None, ORBIT_PITCH_DEG, ORBIT_PITCH_DEG,
         d_orbit, d_orbit, True, False, _EASE_BOTH_ENDS),                 # (6) orbit sweep
-        (f5, f5b, 0.5, 0.5, _UNWIND_TO_FIRST_KEYFRAME, ORBIT_PITCH_DEG, TOPDOWN_PITCH_DEG,
+        (f5, f5b, 0.5, 0.5, yaw_hold, ORBIT_PITCH_DEG, TOPDOWN_PITCH_DEG,
         d_orbit, d_topdown, False, True, _EASE_BOTH_ENDS),                # (7a) early zoom return
         (f5b, f5c, 0.5, 0.5, None, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
         d_topdown, d_topdown, False, False, _EASE_BOTH_ENDS),             # settle before the climb
@@ -1387,20 +1409,13 @@ def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
         # wide instead of a sliver.
         last_i = n_samples - 1 if segment_index == last_segment_index else n_samples
         if is_orbit_sweep:
-            yaw_end_total = yaw_now + 360.0
-        elif yaw_target is _UNWIND_TO_FIRST_KEYFRAME:
-            # The zoom-out beat's own real job: wind the yaw accumulated since the hold (by the
-            # orbit's own deliberate +360 sweep) back down to the exact literal number keyframe[0]
-            # holds, over the whole beat, not the shortest MODULAR path. _accumulate_yaw would see
-            # the orbit's own +360 as already physically equivalent to keyframe[0]'s own value and
-            # choose a delta of zero (or, tried directly this round, +20 to the nearer-but-merely-
-            # equivalent 360 rather than the literal 0: a real, measured wrap discontinuity, see
-            # ZOOM_RETURN_S's own docstring), leaving the full 360 degree undo to happen somewhere
-            # it cannot be eased: inside the wrap interval alone, well under a second wide, or not
-            # at all. LATE_ZOOM_RETURN_FRACTION gives this beat most of the zoom return's own
-            # length instead, so the same unavoidable 360 degrees happens as slowly as this path's
-            # own timing allows.
-            yaw_end_total = yaw_vals[0]
+            # ORBIT_SWEEP_DEG_MAGNITUDE, signed by orbit_sign (round 13: continues the climb's
+            # own turning direction rather than reversing it; see that variable's own comment
+            # above): a real, deliberate turn, bypassing _accumulate_yaw's own shortest-path
+            # choice on purpose, short of a full 360 by ZOOM_RETURN_YAW_BUDGET_DEG so the zoom
+            # return's own ordinary target (below) closes the remainder as a genuinely small,
+            # same-direction nudge rather than a forced, full-magnitude undo.
+            yaw_end_total = yaw_now + orbit_sign * ORBIT_SWEEP_DEG_MAGNITUDE
         elif yaw_target is not None:
             yaw_end_total = _accumulate_yaw(yaw_now, yaw_target)
         else:
@@ -1440,24 +1455,56 @@ def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
     return times, s_vals, yaw_vals, pitch_vals, dist_vals
 
 
+def _yaw_at(offset: float, total_yaw_change_deg: float,
+           yaw_residual_spline: "_PeriodicCubicSpline") -> float:
+    """The full reconstructed yaw at `offset` seconds into the flight (TOPDOWN_START_S-relative,
+    in [0, FLIGHT_DURATION_S) for every caller in this module): the straight ramp
+    (total_yaw_change_deg, the orbit's own near-full turn, spread linearly across
+    FLIGHT_DURATION_S) plus `yaw_residual_spline`'s own, genuinely periodic, remainder (see
+    ORBIT_SWEEP_DEG_MAGNITUDE's own comment, and _cached_flight_plan, for how each is built).
+
+    An angle, not a bounded number: a caller that builds a rotation from this (every one of them
+    in this module, via _forward_vector, _right_vector and _up_vector's own sin and cos) reads it
+    correctly however large it gets, since those are periodic in their own input. A caller that
+    instead compares two yaw values for "the same direction" (a loop-closure check, say) must
+    reduce modulo 360 first, never compare the raw numbers: the ramp's own whole point is that
+    the value a full flight later differs from the value now by exactly total_yaw_change_deg, the
+    same orientation, not the same number.
+    """
+    return total_yaw_change_deg * offset / FLIGHT_DURATION_S + yaw_residual_spline.value_at(offset)
+
+
 @functools.lru_cache(maxsize=8)
 def _cached_flight_plan(occupancy_extent: Tuple[float, float, float, float], z_top: float,
                         terrain_profile: Tuple[float, ...], diver_altitude_m: float
-                        ) -> Tuple[_Geometry, _PeriodicCubicSpline, _PeriodicCubicSpline,
+                        ) -> Tuple[_Geometry, _PeriodicCubicSpline, float, _PeriodicCubicSpline,
                                   _PeriodicCubicSpline, _PeriodicCubicSpline, list]:
-    """Builds (or returns the cached) _Geometry, the s, yaw, pitch and distance splines, and the
-    traverse's own smoothed terrain profile (smoothed_terrain_profile) for one (occupancy_extent,
-    z_top, terrain_profile, diver_altitude_m): cheap (no bisected per-frame correction, round 9
-    and 10's own removed mechanism) and built once, reused across every frame of one render.
+    """Builds (or returns the cached) _Geometry, the s spline, the yaw ramp's own total degrees
+    (total_yaw_change_deg, for _yaw_at) and the periodic spline fit to what is left once that
+    ramp is subtracted back out (yaw_residual_spline, also for _yaw_at; see
+    ORBIT_SWEEP_DEG_MAGNITUDE's own comment for why yaw is fit this way, not directly), the pitch
+    and distance splines, and the traverse's own smoothed terrain profile
+    (smoothed_terrain_profile) for one (occupancy_extent, z_top, terrain_profile,
+    diver_altitude_m): cheap (no bisected per-frame correction, round 9 and 10's own removed
+    mechanism) and built once, reused across every frame of one render.
     """
     geo = _Geometry(occupancy_extent)
     times, s_vals, yaw_vals, pitch_vals, dist_vals = _flight_keyframes(geo, diver_altitude_m)
     s_spline = _PeriodicCubicSpline(times, s_vals, FLIGHT_DURATION_S)
-    yaw_spline = _PeriodicCubicSpline(times, yaw_vals, FLIGHT_DURATION_S)
+    # The orbit's own near-full turn, signed (ORBIT_SWEEP_DEG_MAGNITUDE's own sign, plus the zoom
+    # return's own small same-direction nudge): yaw_vals[-1] already carries this exactly, since
+    # every segment before and after those two leaves yaw unchanged (round trips cancel, settles
+    # hold flat), so reading it back out of the keyframes themselves, rather than recomputing it,
+    # can never drift out of step with whatever _flight_keyframes actually built.
+    total_yaw_change_deg = yaw_vals[-1] - yaw_vals[0]
+    yaw_residual_vals = [yaw - total_yaw_change_deg * t / FLIGHT_DURATION_S
+                         for t, yaw in zip(times, yaw_vals)]
+    yaw_residual_spline = _PeriodicCubicSpline(times, yaw_residual_vals, FLIGHT_DURATION_S)
     pitch_spline = _PeriodicCubicSpline(times, pitch_vals, FLIGHT_DURATION_S)
     dist_spline = _PeriodicCubicSpline(times, dist_vals, FLIGHT_DURATION_S)
     terrain_smoothed = smoothed_terrain_profile(terrain_profile)
-    return geo, s_spline, yaw_spline, pitch_spline, dist_spline, terrain_smoothed
+    return (geo, s_spline, total_yaw_change_deg, yaw_residual_spline, pitch_spline, dist_spline,
+           terrain_smoothed)
 
 
 def _traverse_look_at_z(offset: float, s: float, z_top: float,
@@ -1551,8 +1598,9 @@ def camera_pose_at(t_s: float, occupancy_extent: Tuple[float, float, float, floa
         raise ValueError(f"terrain_profile must carry exactly {TERRAIN_PROFILE_SAMPLE_COUNT} "
                          f"samples, got {len(terrain_profile)}")
     terrain_profile = tuple(terrain_profile)
-    geo, s_spline, yaw_spline, pitch_spline, dist_spline, terrain_smoothed = (
-        _cached_flight_plan(occupancy_extent, z_top, terrain_profile, diver_altitude_m))
+    (geo, s_spline, total_yaw_change_deg, yaw_residual_spline, pitch_spline, dist_spline,
+    terrain_smoothed) = _cached_flight_plan(occupancy_extent, z_top, terrain_profile,
+                                            diver_altitude_m)
 
     if t_s <= TOPDOWN_START_S or t_s >= TOTAL_DURATION_S:
         look_at = (*geo.center_world, z_top)
@@ -1563,7 +1611,7 @@ def camera_pose_at(t_s: float, occupancy_extent: Tuple[float, float, float, floa
 
     offset = t_s - TOPDOWN_START_S
     s = s_spline.value_at(offset)
-    yaw = yaw_spline.value_at(offset)
+    yaw = _yaw_at(offset, total_yaw_change_deg, yaw_residual_spline)
     pitch = pitch_spline.value_at(offset)
     distance = dist_spline.value_at(offset)
     in_traverse = TRAVERSE_START_S <= offset <= TRAVERSE_START_S + TRAVERSE_S

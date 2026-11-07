@@ -10,12 +10,21 @@ Purpose: Unit tests for src/flyover3d_simulate.py, the pure-Python drawn simulat
 from __future__ import annotations
 
 import math
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 import flyover3d_path as fp
 import flyover3d_simulate as sim
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+import mrs_t1_2023ann_terrain_profile as mrs_fixture  # noqa: E402  (round 13: MRS_T1_2023ann's
+                                                      # own real, non-flat footprint and terrain,
+                                                      # the one survey whose simulation exposed
+                                                      # the drawn-extent defect this file now
+                                                      # guards against)
 
 
 class TestStripZTopAndOccupancyExtent:
@@ -82,38 +91,56 @@ class TestClassifyStripColours:
     bands, vectorised over numpy arrays of world (x, y)."""
 
     def test_a_point_off_the_strip_is_not_visible(self):
+        _z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
         x = np.array([-0.5, sim.STRIP_LONG_M + 0.5, 5.0, 5.0])
         y = np.array([0.5, 0.5, -0.1, sim.STRIP_SHORT_M + 0.1])
-        _rgb, visible = sim._classify_strip_colours(x, y)
+        _rgb, visible = sim._classify_strip_colours(x, y, occupancy_extent)
         assert not visible.any()
 
     def test_a_point_well_inside_the_strip_away_from_any_marking_is_plain_grey(self):
+        _z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
         x = np.array([2.3])
         y = np.array([0.2])  # off the centre line, not near an integer metre
-        rgb, visible = sim._classify_strip_colours(x, y)
+        rgb, visible = sim._classify_strip_colours(x, y, occupancy_extent)
         assert visible[0]
         assert tuple(rgb[0]) == sim.STRIP_RGB
 
     def test_the_centre_line_reads_as_the_line_colour(self):
+        _z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
         x = np.array([4.5])
         y = np.array([sim.STRIP_SHORT_M / 2.0])
-        rgb, visible = sim._classify_strip_colours(x, y)
+        rgb, visible = sim._classify_strip_colours(x, y, occupancy_extent)
         assert visible[0]
         assert tuple(rgb[0]) == sim.LINE_RGB
 
     def test_an_integer_metre_mark_reads_as_the_line_colour(self):
+        _z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
         x = np.array([3.0])
         y = np.array([0.2])
-        rgb, _visible = sim._classify_strip_colours(x, y)
+        rgb, _visible = sim._classify_strip_colours(x, y, occupancy_extent)
         assert tuple(rgb[0]) == sim.LINE_RGB
 
     def test_the_start_end_is_green_and_the_far_end_is_red(self):
+        _z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
         x = np.array([0.05, sim.STRIP_LONG_M - 0.05])
         y = np.array([0.2, 0.2])
-        rgb, visible = sim._classify_strip_colours(x, y)
+        rgb, visible = sim._classify_strip_colours(x, y, occupancy_extent)
         assert visible.all()
         assert tuple(rgb[0]) == sim.START_BAND_RGB
         assert tuple(rgb[1]) == sim.END_BAND_RGB
+
+    def test_a_non_zero_origin_extent_draws_its_own_bands_at_its_own_ends(self):
+        """Round 13: occupancy_extent need not start at (0, 0) (MRS_T1_2023ann's own real
+        footprint never does), so the start and end bands must sit at x_min/x_max, not at the
+        literal world coordinates 0 and STRIP_LONG_M."""
+        occupancy_extent = (5.0, 15.0, 2.0, 5.0)  # x_min=5, x_max=15, y_min=2, y_max=5
+        x = np.array([5.05, 14.95, 10.3])  # 10.3: local_x=5.3, away from any integer metre mark
+        y = np.array([3.0, 3.0, 3.0])
+        rgb, visible = sim._classify_strip_colours(x, y, occupancy_extent)
+        assert visible.all()
+        assert tuple(rgb[0]) == sim.START_BAND_RGB
+        assert tuple(rgb[1]) == sim.END_BAND_RGB
+        assert tuple(rgb[2]) == sim.STRIP_RGB
 
 
 class TestRenderCameraView:
@@ -124,7 +151,7 @@ class TestRenderCameraView:
         terrain_profile = sim.strip_terrain_profile()
         pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
                                  sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
-        image = sim.render_camera_view(pose, width_px=40, height_px=22)
+        image = sim.render_camera_view(pose, occupancy_extent, z_top, width_px=40, height_px=22)
         assert image.shape == (22, 40, 3)
         assert image.dtype == np.uint8
 
@@ -139,7 +166,7 @@ class TestRenderCameraView:
         terrain_profile = sim.strip_terrain_profile()
         pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
                                  sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
-        image = sim.render_camera_view(pose, width_px=80, height_px=45)
+        image = sim.render_camera_view(pose, occupancy_extent, z_top, width_px=80, height_px=45)
         background = np.all(image == sim.BACKGROUND_RGB, axis=-1)
         # columns 1:-1: the outermost column on each side samples u = +/-1 exactly, the frame's
         # own true edge, which the hold's own 2 percent margin deliberately keeps just past the
@@ -176,7 +203,7 @@ class TestFrustumGroundOutline:
         terrain_profile = sim.strip_terrain_profile()
         pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
                                  sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
-        outline = sim.frustum_ground_outline(pose)
+        outline = sim.frustum_ground_outline(pose, z_top)
         assert len(outline) == 4
         xs = [p[0] for p in outline]
         ys = [p[1] for p in outline]
@@ -190,7 +217,7 @@ class TestFrustumGroundOutline:
         terrain_profile = sim.strip_terrain_profile()
         pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
                                  sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
-        outline = sim.frustum_ground_outline(pose)
+        outline = sim.frustum_ground_outline(pose, z_top)
         xs = [p[0] for p in outline]
         ys = [p[1] for p in outline]
         margin = 0.01  # a hair of floating-point slack, not a loosened requirement
@@ -202,22 +229,36 @@ class TestMapHelpers:
     """_map_scale, _map_xy, _map_box: the top-down map's own pure coordinate math."""
 
     def test_map_scale_is_the_tighter_of_the_two_axes(self):
-        scale = sim._map_scale(480, 540, margin_px=40)
+        _z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        scale = sim._map_scale(occupancy_extent, 480, 540, margin_px=40)
         by_long = (480 - 80) / sim.STRIP_LONG_M
         by_short = (540 - 80) / sim.STRIP_SHORT_M
         assert scale == pytest.approx(min(by_long, by_short))
 
     def test_map_xy_flips_y_so_higher_world_y_draws_higher_on_screen(self):
+        _z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
         scale = 10.0
-        _x0, y0 = sim._map_xy(0.0, 0.0, scale, 480, 540)
-        _x1, y1 = sim._map_xy(0.0, 1.0, scale, 480, 540)
+        _x0, y0 = sim._map_xy(0.0, 0.0, occupancy_extent, scale, 480, 540)
+        _x1, y1 = sim._map_xy(0.0, 1.0, occupancy_extent, scale, 480, 540)
         assert y1 < y0  # a larger world Y lands at a SMALLER pixel Y (higher on screen)
 
     def test_map_box_always_orders_left_top_right_bottom_correctly(self):
-        box = sim._map_box(0.0, 0.0, sim.STRIP_LONG_M, sim.STRIP_SHORT_M, 10.0, 480, 540)
+        _z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        box = sim._map_box(0.0, 0.0, sim.STRIP_LONG_M, sim.STRIP_SHORT_M, occupancy_extent, 10.0,
+                           480, 540)
         left, top, right, bottom = box
         assert left <= right
         assert top <= bottom
+
+    def test_map_xy_centres_a_non_zero_origin_extent_correctly(self):
+        """Round 13: the map's own centre must track occupancy_extent's own centre
+        ((x_min+x_max)/2, (y_min+y_max)/2), not a fixed (STRIP_LONG_M/2, STRIP_SHORT_M/2)
+        regardless of what extent is actually being drawn."""
+        occupancy_extent = (5.0, 15.0, 2.0, 8.0)  # centre at (10.0, 5.0)
+        scale = 10.0
+        x_px, y_px = sim._map_xy(10.0, 5.0, occupancy_extent, scale, 480, 540)
+        assert x_px == pytest.approx(240.0)  # width_px / 2.0, the extent's own centre
+        assert y_px == pytest.approx(270.0)  # height_px / 2.0
 
 
 class TestMetreMarkLabelPositions:
@@ -228,7 +269,8 @@ class TestMetreMarkLabelPositions:
         terrain_profile = sim.strip_terrain_profile()
         pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
                                  sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
-        positions = sim._metre_mark_label_positions(pose, sim.CAMERA_VIEW_WIDTH_PX, sim.CAMERA_VIEW_HEIGHT_PX)
+        positions = sim._metre_mark_label_positions(pose, occupancy_extent, z_top,
+                                                     sim.CAMERA_VIEW_WIDTH_PX, sim.CAMERA_VIEW_HEIGHT_PX)
         assert {p[0] for p in positions} == set(range(int(sim.STRIP_LONG_M) + 1))
 
     def test_every_returned_position_is_inside_the_pixel_bounds(self):
@@ -237,7 +279,8 @@ class TestMetreMarkLabelPositions:
         pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
                                  sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
         width, height = sim.CAMERA_VIEW_WIDTH_PX, sim.CAMERA_VIEW_HEIGHT_PX
-        for _metre, x_px, y_px in sim._metre_mark_label_positions(pose, width, height):
+        for _metre, x_px, y_px in sim._metre_mark_label_positions(pose, occupancy_extent, z_top,
+                                                                   width, height):
             assert 0.0 <= x_px <= width
             assert 0.0 <= y_px <= height
 
@@ -254,7 +297,8 @@ class TestBuildFrameEndToEnd:
         pose = fp.camera_pose_at(t_s, occupancy_extent, z_top, terrain_profile, diver_altitude_m)
         metre_font = sim._font(sim.METRE_LABEL_FONT_PX)
         caption_font = sim._font(sim.CAPTION_FONT_PX)
-        frame = sim.build_frame(pose, t_s, diver_altitude_m, metre_font, caption_font)
+        frame = sim.build_frame(pose, occupancy_extent, z_top, t_s, diver_altitude_m, metre_font,
+                               caption_font)
         assert frame.size == sim._frame_size()
         assert frame.mode == "RGB"
 
@@ -266,7 +310,8 @@ class TestBuildFrameEndToEnd:
         pose = fp.camera_pose_at(20.0, occupancy_extent, z_top, terrain_profile, diver_altitude_m)
         metre_font = sim._font(sim.METRE_LABEL_FONT_PX)
         caption_font = sim._font(sim.CAPTION_FONT_PX)
-        frame = sim.build_frame(pose, 20.0, diver_altitude_m, metre_font, caption_font)
+        frame = sim.build_frame(pose, occupancy_extent, z_top, 20.0, diver_altitude_m, metre_font,
+                               caption_font)
         # Pillow draws text, not a string this test can read back directly; the contract this
         # checks is build_frame's own acceptance of diver_altitude_m and its use in the caption
         # string it builds (f"... diver altitude = {diver_altitude_m:.2f} m"), confirmed by
@@ -283,8 +328,8 @@ class TestBuildFrameEndToEnd:
         pose_end = fp.camera_pose_at(fp.TOTAL_DURATION_S, occupancy_extent, z_top, terrain_profile,
                                      diver_altitude_m)
         assert pose_start == pose_end
-        frame_start = sim.render_camera_view(pose_start)
-        frame_end = sim.render_camera_view(pose_end)
+        frame_start = sim.render_camera_view(pose_start, occupancy_extent, z_top)
+        frame_end = sim.render_camera_view(pose_end, occupancy_extent, z_top)
         assert np.array_equal(frame_start, frame_end)
 
 
@@ -304,3 +349,64 @@ class TestRenderSimulationAdversarial:
                 sim.render_simulation(read_only / "nested" / "out.mp4", timeout_s=10.0)
         finally:
             read_only.chmod(0o755)
+
+
+class TestDrawnExtentMatchesTheCameraSExtent:
+    """Round 13, the coordinator: "off centre... just build it right... Make the simulator draw
+    exactly the footprint it passes to camera_pose_at... Add a test that the drawn extent equals
+    the extent the poses are computed from, so the drawing can never disagree with the camera
+    again." flyover3d_simulation_MRS_T1_2023ann_v2.mp4's own defect, Lauren found by eye: the
+    camera flew MRS_T1_2023ann's own real ~5.7 x 3.1 m extent while every drawing function still
+    drew the synthetic 10 x 1.5 m strip underneath it, hardcoded, never reading the extent the
+    camera itself used, so the hold showed only the first 6 m of the drawn strip and the orbit
+    circled a point off the drawing's own centre.
+    """
+
+    def test_the_hold_s_own_raytrace_shows_the_start_and_end_bands_at_the_extent_s_own_ends(self):
+        """A non-default, MRS_T1_2023ann-shaped extent (never the synthetic strip's own 10 x 1.5
+        m): render_camera_view's own output, at the hold, must show the green start band and red
+        end band at the WORLD positions this extent's own x_min/x_max put them, projected through
+        the SAME camera_pose_at the real choreography uses, not the strip's own hardcoded ends.
+        This is the one property the bug broke (two different shapes, drawn and flown) and the
+        one property this test holds the module to directly, in pixels, not by reading source."""
+        occupancy_extent = mrs_fixture.OCCUPANCY_EXTENT
+        z_top = mrs_fixture.Z_TOP
+        terrain_profile = mrs_fixture.TERRAIN_PROFILE
+        width_px, height_px = 200, 112
+        pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
+                                 mrs_fixture.DIVER_ALTITUDE_M)
+        image = sim.render_camera_view(pose, occupancy_extent, z_top, width_px=width_px,
+                                       height_px=height_px)
+
+        x_min, x_max, y_min, y_max = occupancy_extent
+        mid_y = (y_min + y_max) / 2.0
+
+        def pixel_at(world_x: float, world_y: float) -> tuple:
+            u, v = fp._project_to_screen((pose.x, pose.y, pose.z), pose.yaw_deg, pose.pitch_deg,
+                                         (world_x, world_y, z_top))
+            x_px = min(width_px - 1, max(0, int((u + 1.0) / 2.0 * width_px)))
+            y_px = min(height_px - 1, max(0, int((1.0 - v) / 2.0 * height_px)))
+            return tuple(image[y_px, x_px])
+
+        assert pixel_at(x_min + 0.05, mid_y) == sim.START_BAND_RGB, (
+            "the start band is not where the extent's own x_min puts it: the raytrace is not "
+            "drawing this extent")
+        assert pixel_at(x_max - 0.05, mid_y) == sim.END_BAND_RGB, (
+            "the end band is not where the extent's own x_max puts it: the raytrace is not "
+            "drawing this extent")
+        # The synthetic strip's own end (x=10) must NOT still be what gets drawn: at this
+        # extent's own far end (x_max about 5.78), x=10 sits well past it, outside the footprint
+        # entirely, so a leftover strip background (lingering STRIP_LONG_M=10 somewhere) would
+        # show a visibly different colour here than a correctly-drawn, correctly-sized extent.
+        assert x_max < sim.STRIP_LONG_M, "this fixture's own extent must be shorter than the " \
+            "synthetic strip for the check above to mean anything"
+
+    def test_simulate_frames_accepts_a_real_surveys_own_shape_without_raising(self):
+        """An end-to-end sanity check, simulate_frames's own real call path (not the lower-level
+        functions directly): one frame, a real survey's own non-default occupancy_extent, z_top
+        and terrain_profile, must build without error and at the expected size."""
+        frames = sim.simulate_frames(mrs_fixture.OCCUPANCY_EXTENT, mrs_fixture.Z_TOP,
+                                     mrs_fixture.TERRAIN_PROFILE, mrs_fixture.DIVER_ALTITUDE_M)
+        first_frame = next(frames)
+        width, height = sim._frame_size()
+        assert len(first_frame) == width * height * 3  # raw RGB24 bytes, one frame's own worth

@@ -279,20 +279,36 @@ def test_resolve_model_folder_does_not_fetch_twice(tmp_path):
 
 # -- fetch_model_folder_from_shelf: the rsync command shape -------------------------------------------
 
+def _write_obj_at(command, readable_id: str) -> None:
+    """Stand in for rsync actually delivering the model: writes <readable_id>.obj into the
+    command's own destination argument (command[-1]), the temporary folder review D8 has
+    fetch_model_folder_from_shelf rsync into."""
+    dest = Path(command[-1])
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / f"{readable_id}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+
+
 def test_the_rsync_command_is_read_only_and_names_the_right_remote_path(tmp_path):
     captured = {}
 
     def fake_run(command, **kwargs):
         captured["command"] = command
+        _write_obj_at(command, READABLE_ID)
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    sp.fetch_model_folder_from_shelf("1.2.3.4", "/volume/out", READABLE_ID, tmp_path / "dest", run=fake_run)
+    dest = tmp_path / "dest"
+    sp.fetch_model_folder_from_shelf("1.2.3.4", "/volume/out", READABLE_ID, dest, run=fake_run)
 
     command = captured["command"]
     assert command[0] == "rsync"
     assert f"driver_svc@1.2.3.4:/volume/out/models/{READABLE_ID}/" in command
-    assert str(tmp_path / "dest") + "/" in command[-1]
+    # Review D8: rsync targets a temporary sibling of dest, never dest itself, until the fetch is
+    # verified complete.
+    assert str(dest) + sp.FETCH_TEMP_SUFFIX + "/" in command[-1]
     assert "--delete" not in command  # never removes anything on the local side
+    # Once verified, the temporary folder is renamed onto dest, and only dest is left behind.
+    assert (dest / f"{READABLE_ID}.obj").is_file()
+    assert not (tmp_path / ("dest" + sp.FETCH_TEMP_SUFFIX)).exists()
 
 
 def test_a_non_zero_rsync_exit_is_refused(tmp_path):
@@ -301,6 +317,54 @@ def test_a_non_zero_rsync_exit_is_refused(tmp_path):
 
     with pytest.raises(sp.ToolRefusal, match="rsync exit"):
         sp.fetch_model_folder_from_shelf("1.2.3.4", "/volume/out", READABLE_ID, tmp_path / "dest", run=fake_run)
+    assert not (tmp_path / "dest").exists()  # never created on a refusal
+
+
+def test_an_exit_zero_with_the_obj_still_missing_is_refused(tmp_path):
+    """Review D8: rsync exit 0 is not on its own proof of a complete transfer (a dropped
+    connection can still report success for the files it did finish); the OBJ's absence from
+    the fetch is caught here rather than surfacing later as a confusing Metashape import error."""
+    def fake_run(command, **kwargs):
+        Path(command[-1]).mkdir(parents=True, exist_ok=True)  # the folder, but no files inside it
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    with pytest.raises(sp.ToolRefusal, match=f"{READABLE_ID}.obj"):
+        sp.fetch_model_folder_from_shelf("1.2.3.4", "/volume/out", READABLE_ID, tmp_path / "dest", run=fake_run)
+    assert not (tmp_path / "dest").exists()  # never renamed onto dest when unverified
+
+
+def test_an_interrupted_fetch_never_blocks_a_rerun_from_completing(tmp_path):
+    """Review D8's own reproduction: rsync sends a folder's files in name order
+    (<id>.mtl, <id>.obj, then the pages), and --partial keeps whatever transferred fully under
+    its final name, so an interruption after the OBJ but before every page used to leave dest
+    itself holding the OBJ with pages missing; resolve_model_folder's own "already fetched"
+    check then skipped every later retry forever. Fetching into a temporary folder, renamed onto
+    dest only once verified, means the failed attempt never reaches dest, so retrying is never
+    blocked, and reusing that same temporary folder lets the retry resume rather than restart."""
+    calls = {"n": 0}
+
+    def flaky_run(command, **kwargs):
+        calls["n"] += 1
+        temp_dest = Path(command[-1])
+        temp_dest.mkdir(parents=True, exist_ok=True)
+        (temp_dest / f"{READABLE_ID}.mtl").write_text("newmtl m\n", encoding="utf-8")
+        (temp_dest / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+        if calls["n"] == 1:
+            return subprocess.CompletedProcess(command, 12, "", "connection unexpectedly closed")
+        (temp_dest / "page_0.jpg").write_bytes(b"\xff\xd8\xff")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    row = {"output_location": "1.2.3.4:/volume/out"}
+    fetch_root = tmp_path / "fetch_root"
+
+    with pytest.raises(sp.ToolRefusal, match="rsync exit"):
+        sp.resolve_model_folder(row, READABLE_ID, fetch_root, ssh_run=flaky_run)
+
+    found = sp.resolve_model_folder(row, READABLE_ID, fetch_root, ssh_run=flaky_run)
+
+    assert calls["n"] == 2  # the retry was not skipped because an old OBJ looked "already fetched"
+    assert (found / f"{READABLE_ID}.obj").is_file()
+    assert (found / "page_0.jpg").is_file()
 
 
 def test_rsync_that_cannot_start_is_refused(tmp_path):
@@ -317,6 +381,7 @@ def test_the_ssh_identity_env_override_reaches_the_command(tmp_path, monkeypatch
 
     def fake_run(command, **kwargs):
         captured["command"] = command
+        _write_obj_at(command, READABLE_ID)
         return subprocess.CompletedProcess(command, 0, "", "")
 
     sp.fetch_model_folder_from_shelf("1.2.3.4", "/volume/out", READABLE_ID, tmp_path / "dest", run=fake_run)

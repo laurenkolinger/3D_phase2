@@ -43,6 +43,7 @@ import argparse
 import json
 import os
 import posixpath
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -87,6 +88,9 @@ SSH_USER_DEFAULT = "driver_svc"
 SSH_IDENTITY_ENV = "SKETCHFAB_SSH_IDENTITY"
 SSH_IDENTITY_DEFAULT = str(Path.home() / ".ssh" / "driver_svc_ed25519")
 SHELF_FETCH_TIMEOUT_S = 3600
+# Review D8: rsync is pointed at this sibling of the real destination, renamed onto it only once
+# verified complete, so an interrupted fetch is never mistaken for a finished one.
+FETCH_TEMP_SUFFIX = ".fetching"
 
 
 class ToolRefusal(RuntimeError):
@@ -139,19 +143,32 @@ def fetch_model_folder_from_shelf(host: str, remote_output: str, readable_id: st
     smaller scope, one survey's self-contained model folder, with no
     file list needed (the whole folder is wanted).
 
+    rsync is pointed at a temporary folder beside `dest` (dest's own name plus
+    FETCH_TEMP_SUFFIX), never at `dest` itself, and that temporary folder is renamed onto `dest`
+    only once rsync exits 0 and <readable_id>.obj is confirmed present inside it (review D8):
+    rsync sends a folder's files in name order, and --partial keeps whatever transferred fully
+    under its final name, so an interruption after the OBJ but before every texture page would
+    otherwise leave `dest` itself holding the OBJ with pages missing, which
+    resolve_model_folder's own "already fetched" check ((dest / f"{readable_id}.obj").is_file())
+    would then trust forever, with no way for a rerun to resume. The temporary folder is reused
+    across retries (never recreated fresh), so --partial can resume a later attempt rather than
+    restart it, and is left exactly as rsync leaves it when this call refuses, for that reason.
+
     Parameters:
         run: the command runner; None means subprocess.run (tests pass a stand-in).
 
     Raises:
-        ToolRefusal: when rsync cannot be started or exits non-zero.
+        ToolRefusal: when rsync cannot be started, exits non-zero, or (exit 0 is not on its own
+            proof of a complete transfer) <readable_id>.obj is still missing afterward.
     """
     run = run or subprocess.run
     identity = identity or os.environ.get(SSH_IDENTITY_ENV) or SSH_IDENTITY_DEFAULT
     remote_path = posixpath.join(remote_output.rstrip("/"), "models", readable_id) + "/"
-    dest.mkdir(parents=True, exist_ok=True)
+    temp_dest = dest.parent / (dest.name + FETCH_TEMP_SUFFIX)
+    temp_dest.mkdir(parents=True, exist_ok=True)
     ssh_command = f"ssh -i {identity} -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
     command = ["rsync", "-a", "--partial", "-e", ssh_command, f"{ssh_user}@{host}:{remote_path}",
-              str(dest) + os.sep]
+              str(temp_dest) + os.sep]
     try:
         done = run(command, capture_output=True, text=True, timeout=SHELF_FETCH_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -159,6 +176,13 @@ def fetch_model_folder_from_shelf(host: str, remote_output: str, readable_id: st
     if done.returncode != 0:
         raise ToolRefusal(f"{readable_id}: fetching {remote_path} from {host} failed (rsync exit "
                           f"{done.returncode}): {(done.stderr or '').strip()[:400]}")
+    if not (temp_dest / f"{readable_id}.obj").is_file():
+        raise ToolRefusal(f"{readable_id}: fetching {remote_path} from {host} reported success but "
+                          f"{readable_id}.obj is still missing from the fetch; a rerun will resume "
+                          f"this same transfer rather than start over")
+    if dest.exists():
+        shutil.rmtree(dest)
+    temp_dest.rename(dest)
 
 
 def resolve_model_folder(row: dict, readable_id: str, fetch_root: Path, ssh_run=None,

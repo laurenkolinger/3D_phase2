@@ -4,11 +4,12 @@ Purpose: Blender-side driver for the 3D flyover: import one survey's
     delivered textured OBJ, decimate it to a triangle count that renders
     fast, swap every material to an unlit emission of its own captured
     texture (Task W4's "shown as captured, no added lighting"), measure its
-    real solid band and two height planes by raycasting the real mesh (see
-    compute_band_and_planes), add a backdrop plane beneath it so a real hole
+    real solid band, two height planes and its own real terrain profile by
+    raycasting the real mesh (see compute_band_and_planes and
+    extract_terrain_profile), add a backdrop plane beneath it so a real hole
     inside the band reads as reef rather than background, then step the
-    camera from flyover3d_path.camera_pose_at (already provably full for
-    every frame; see that module's own docstring) across every frame and
+    camera from flyover3d_path.camera_pose_at (round 11's own universal
+    width-fit rule; see that module's own docstring) across every frame and
     write each one as a PNG into --frames-dir. This file is run only as a
     subprocess argument to /snap/bin/blender, launched by src/flyover.py's
     own _run_blender_render (itself step2_export.py's step_flyover, one
@@ -18,30 +19,32 @@ Inputs (after Blender's own "--", so Blender's argument parser never sees
     them): --obj (the delivered OBJ model), --frames-dir (an existing,
     empty directory to fill with 000000.png upward), --width, --height
     (the render resolution), --decimate-target-faces (optional override),
-    --samples (optional override), --coverage-check (a transparent-film
-    sweep instead of a real render; see measure_background_coverage),
-    --raycast-check (a fast, render-free sweep; see raycast_coverage_check).
+    --samples (optional override), --diver-altitude-m (the real survey
+    diver's own altitude above the reef during the original dive; see
+    DEFAULT_DIVER_ALTITUDE_M), --coverage-check (a transparent-film sweep
+    instead of a real render; see measure_background_coverage).
 Outputs: --frames-dir filled with one PNG per frame, named by a
     zero-padded frame index, one progress line on stdout per frame
     ("FRAME <index> <seconds>"), and a final "RESULT {json}" line
-    (bbox_min, bbox_max, band, z_top, z_bot, frames_rendered) flyover.py's
-    own _run_blender_render parses instead of screen-scraping Blender's own
-    log output; the process exits 0 on success. Any failure (a missing or
-    unreadable OBJ, zero imported geometry, no usable band at all) raises,
-    which Blender reports as a non-zero exit and a Python traceback on
-    stderr for the caller to read back.
+    (bbox_min, bbox_max, band, z_top, z_bot, occupancy_extent,
+    frames_rendered) flyover.py's own _run_blender_render parses instead of
+    screen-scraping Blender's own log output; the process exits 0 on
+    success. Any failure (a missing or unreadable OBJ, zero imported
+    geometry, no usable band at all) raises, which Blender reports as a
+    non-zero exit and a Python traceback on stderr for the caller to read back.
 
-Guaranteed by construction, not tuned by hand (Lauren, T20261104-171356,
-round 9): compute_band_and_planes measures the real mesh once, by
-raycasting a dense heightfield, into a band (a world-axis-aligned rectangle
-the real mesh is known to fully cover, after closing small holes and
-shrinking for safety) and two height planes; flyover3d_path.camera_pose_at
-then derives every frame's own pose from those three numbers alone, each
-one already proven full (flyover3d_path.frame_is_provably_full) before this
-module ever renders it. raycast_coverage_check is this module's own
-independent check of that guarantee, by casting rays against the real BVH
-rather than trusting the band and planes blindly; it is verification, not
-part of the mechanism that makes a frame full.
+compute_band_and_planes measures the real mesh once, by raycasting a dense
+heightfield, into a band (a world-axis-aligned rectangle the real mesh is
+known to fully cover, after closing small holes and shrinking for safety),
+two height planes, and the real footprint's own full outer extent;
+extract_terrain_profile samples the SAME heightfield's own real surface
+height along that extent's own long axis. flyover3d_path.camera_pose_at
+derives every frame's own pose from those, checked directly against the
+universal width-fit rule (flyover3d_path.width_is_fit) in its own test
+suite; this module draws what that pose says, with no further per-frame
+verification against the real mesh (round 9 and 10's own BVH ray check,
+built for the band-based "provably full" mechanism round 11 replaced, is
+removed: nothing in this module still needs it).
 """
 from __future__ import annotations
 
@@ -68,8 +71,9 @@ RAYCAST_CLEARANCE_M = 5.0  # how far above the model's own top every downward ra
                           # comfortably above the decimated mesh's own highest point on every real
                           # survey measured
 CAMERA_CLIP_START_M = 0.02  # every camera this module creates uses this near clip plane: well
-                            # under flyover3d_path.MIN_HEIGHT_ABOVE_BAND_TOP_M (0.3 m), so nothing
-                            # the path has already proven full is ever clipped away by the renderer
+                            # under flyover3d_path.MIN_HEIGHT_ABOVE_TOP_M (0.35 m), the floor every
+                            # designed camera height in that module respects, so no real pose this
+                            # module ever draws is clipped away by the renderer
 
 
 class FlyoverFramingError(RuntimeError):
@@ -181,10 +185,12 @@ def build_heightfield(bbox_min: tuple, bbox_max: tuple,
 
 def compute_band_and_planes(bbox_min: tuple, bbox_max: tuple,
                             cell_size_m: float = HEIGHTFIELD_CELL_SIZE_M) -> tuple:
-    """(band, z_top, z_bot, occupancy_extent): the solid band this survey's own real mesh
-    supports, its own two height planes, and the real footprint's own full outer extent (round
-    10: ragged edges and internal holes included, never shrunk the way `band` is) (see this
-    module's own docstring for what each is for).
+    """(band, z_top, z_bot, occupancy_extent, terrain_profile): the solid band this survey's own
+    real mesh supports, its own two height planes, the real footprint's own full outer extent
+    (ragged edges and internal holes included, never shrunk the way `band` is), and its own real
+    terrain profile along that extent's own long axis (extract_terrain_profile, from the SAME
+    heightfield this function already measured, never raycast a second time) (see this module's
+    own docstring for what each is for).
 
     Raises:
         FlyoverFramingError: no occupied heightfield cell at all, the largest occupied rectangle
@@ -235,7 +241,70 @@ def compute_band_and_planes(bbox_min: tuple, bbox_max: tuple,
     z_bot = band_heights[percentile_index]
     if z_bot >= z_top:
         z_bot = z_top - MIN_SLAB_THICKNESS_M
-    return band, z_top, z_bot, occupancy_extent
+    terrain_profile = extract_terrain_profile(heights, bbox_min, occupancy_extent, z_top,
+                                              n_cols, n_rows, cell_size_m)
+    return band, z_top, z_bot, occupancy_extent, terrain_profile
+
+
+TERRAIN_SAMPLE_SEARCH_RADIUS_CELLS = 25  # how far extract_terrain_profile looks, outward from a
+                                         # missed cell, for the nearest real height sample: 25
+                                         # cells at HEIGHTFIELD_CELL_SIZE_M's own 2 cm is half a
+                                         # metre, comfortably past the morphological closing
+                                         # compute_band_and_planes already used to fill small gaps,
+                                         # so a cell this search still cannot fill is a real,
+                                         # sizeable hole, not heightfield noise
+
+
+def extract_terrain_profile(height_grid, bbox_min: tuple, occupancy_extent: tuple, z_top: float,
+                            n_cols: int, n_rows: int,
+                            cell_size_m: float = HEIGHTFIELD_CELL_SIZE_M) -> tuple:
+    """flyover3d_path.TERRAIN_PROFILE_SAMPLE_COUNT real surface heights, evenly spaced along
+    `occupancy_extent`'s own long axis at its own cross-axis midpoint, near to far (the same
+    "near" and "far" flyover3d_path._Geometry derives from the same occupancy_extent, by the same
+    rule: the lower long-axis world coordinate is near): the terrain profile
+    flyover3d_path.camera_pose_at's own traverse flies at the diver's altitude above.
+
+    Each sample reads `height_grid` (build_heightfield's own result) at the heightfield cell
+    nearest that world point; a cell with no real hit (height_grid[row][col] is None, a gap the
+    morphological closing in compute_band_and_planes did not fill) is answered with the nearest
+    cell that does have one, searched outward up to TERRAIN_SAMPLE_SEARCH_RADIUS_CELLS, or `z_top`
+    when nothing valid is found that near (a real, sizeable hole at this one along-track position;
+    z_top is a safe, if conservative, stand-in, since it never asks the traverse to fly lower than
+    it would at the survey's own highest point).
+    """
+    x_min, x_max, y_min, y_max = occupancy_extent
+    long_axis_is_x = (x_max - x_min) >= (y_max - y_min)
+    cross_mid = (y_min + y_max) / 2.0 if long_axis_is_x else (x_min + x_max) / 2.0
+    width_m = n_cols * cell_size_m
+    depth_m = n_rows * cell_size_m
+
+    def _nearest_valid_height(centre_row: int, centre_col: int) -> float:
+        """The real height at or nearest (centre_row, centre_col), searching outward ring by ring
+        up to TERRAIN_SAMPLE_SEARCH_RADIUS_CELLS; `z_top` when nothing is found that near."""
+        if 0 <= centre_row < n_rows and 0 <= centre_col < n_cols:
+            direct = height_grid[centre_row][centre_col]
+            if direct is not None:
+                return direct
+        for radius in range(1, TERRAIN_SAMPLE_SEARCH_RADIUS_CELLS + 1):
+            for d_row in range(-radius, radius + 1):
+                row = centre_row + d_row
+                if not 0 <= row < n_rows:
+                    continue
+                for d_col in (-radius, radius) if abs(d_row) != radius else range(-radius, radius + 1):
+                    col = centre_col + d_col
+                    if 0 <= col < n_cols and height_grid[row][col] is not None:
+                        return height_grid[row][col]
+        return z_top
+
+    samples = []
+    for i in range(flyover3d_path.TERRAIN_PROFILE_SAMPLE_COUNT):
+        frac = i / (flyover3d_path.TERRAIN_PROFILE_SAMPLE_COUNT - 1)
+        along = x_min + (x_max - x_min) * frac if long_axis_is_x else y_min + (y_max - y_min) * frac
+        world_x, world_y = (along, cross_mid) if long_axis_is_x else (cross_mid, along)
+        col = round((world_x - bbox_min[0]) / width_m * n_cols)
+        row = round((world_y - bbox_min[1]) / depth_m * n_rows)
+        samples.append(_nearest_valid_height(row, col))
+    return tuple(samples)
 
 
 def compute_mean_surface_colour(bbox_min: tuple, bbox_max: tuple,
@@ -339,142 +408,6 @@ def add_backdrop_plane(band: tuple, z_top: float, z_bot: float, mean_colour: tup
     return obj
 
 
-# -- the independent final verification: casting rays against the real BVH, never part of the ----
-# mechanism that makes a frame full (Lauren, T20261104-171356, round 9: "Keep the BVH ray check,
-# but only as the independent final verification"). flyover3d_path.camera_pose_at's own poses are
-# already proven full against the band and planes before this module ever sees them; this section
-# only checks that the band, the planes and the backdrop together actually describe the real mesh
-# this renderer draws, catching a bug in any of those rather than trusting them blindly.
-RAY_GRID_INTERIOR_SIZE = 9  # the coordinator's own 9 x 9 grid spanning the full frame
-RAY_GRID_EDGE_SAMPLES = 17  # the coordinator's own 17 points along each of the frame's 4 edges
-
-
-def build_bvh_trees(objects) -> list:
-    """One mathutils.bvhtree.BVHTree per mesh object in `objects` (the real reef AND the backdrop
-    plane, both passed together by this module's own callers), in world space (BVHTree.FromObject
-    applies matrix_world itself): built once and reused for every one of
-    flyover3d_path.TOTAL_FRAMES frames, since the geometry never changes mid-path."""
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    return [mathutils.bvhtree.BVHTree.FromObject(obj, depsgraph) for obj in objects]
-
-
-def _multi_bvh_ray_cast(bvh_trees: list, origin: "mathutils.Vector",
-                        direction: "mathutils.Vector") -> tuple:
-    """(location, distance): the nearest hit, across every tree in `bvh_trees`, of a ray from
-    `origin` toward `direction` (both world-space; `direction` need not be normalised), or
-    (None, None) if every tree misses."""
-    best_location, best_distance = None, math.inf
-    for bvh in bvh_trees:
-        location, _normal, _index, distance = bvh.ray_cast(origin, direction)
-        if location is not None and distance < best_distance:
-            best_location, best_distance = location, distance
-    return (best_location, best_distance) if best_location is not None else (None, None)
-
-
-def _camera_basis(yaw_deg: float, pitch_deg: float) -> tuple:
-    """(forward, right, up): the three unit world mathutils.Vectors of a camera at `yaw_deg` and
-    `pitch_deg`, by the exact rotation _apply_pose itself builds (pitch about local X by
-    90 - pitch_deg, then yaw about world Z): a ray grid built from this basis always matches what
-    _apply_pose would actually point the render camera at for the same pose."""
-    pitch_quat = mathutils.Quaternion((1.0, 0.0, 0.0), math.radians(90.0 - pitch_deg))
-    yaw_quat = mathutils.Quaternion((0.0, 0.0, 1.0), math.radians(yaw_deg))
-    rotation = yaw_quat @ pitch_quat
-    forward = rotation @ mathutils.Vector((0.0, 0.0, -1.0))
-    right = rotation @ mathutils.Vector((1.0, 0.0, 0.0))
-    up = rotation @ mathutils.Vector((0.0, 1.0, 0.0))
-    return forward, right, up
-
-
-def _frame_ray_directions(pose: "flyover3d_path.CameraPose3D") -> list:
-    """Every ray direction (world-space, unit mathutils.Vector) this pose's own rendered frame
-    casts: a RAY_GRID_INTERIOR_SIZE by RAY_GRID_INTERIOR_SIZE grid spanning the full frame, plus
-    RAY_GRID_EDGE_SAMPLES points along each of its four edges, so a corner or a thin sliver the
-    coarser interior grid alone could straddle is still caught.
-
-    Raises:
-        ValueError: pose.shift_y is not exactly 0.0 (every pose this package ever produces keeps
-            it there). This grid has no lens-shift term, so a nonzero shift would silently check
-            the wrong region of the frame rather than raise.
-    """
-    if pose.shift_y != 0.0:
-        raise ValueError(f"_frame_ray_directions has no lens-shift term; pose.shift_y must be "
-                         f"0.0, got {pose.shift_y!r}")
-    forward, right, up = _camera_basis(pose.yaw_deg, pose.pitch_deg)
-    half_h_tan = math.tan(math.radians(flyover3d_path.CAMERA_FOV_DEG) / 2.0)
-    half_v_tan = half_h_tan * flyover3d_path.ASPECT_HEIGHT_OVER_WIDTH
-
-    def direction_at(u: float, v: float) -> "mathutils.Vector":
-        """The world ray direction at screen position (u, v), each in [-1, 1]: u=-1 the left
-        edge, u=1 the right edge, v=-1 the bottom edge, v=1 the top edge."""
-        return (forward + right * (u * half_h_tan) + up * (v * half_v_tan)).normalized()
-
-    interior = [-1.0 + 2.0 * i / (RAY_GRID_INTERIOR_SIZE - 1) for i in range(RAY_GRID_INTERIOR_SIZE)]
-    edge = [-1.0 + 2.0 * i / (RAY_GRID_EDGE_SAMPLES - 1) for i in range(RAY_GRID_EDGE_SAMPLES)]
-    coords = [(u, v) for v in interior for u in interior]
-    coords += [(u, -1.0) for u in edge] + [(u, 1.0) for u in edge]
-    coords += [(-1.0, v) for v in edge] + [(1.0, v) for v in edge]
-    return [direction_at(u, v) for u, v in coords]
-
-
-def frame_coverage(bvh_trees: list, pose: "flyover3d_path.CameraPose3D",
-                   min_hit_distance_m: float = CAMERA_CLIP_START_M) -> tuple:
-    """(all_hit, hit_fraction): whether every ray _frame_ray_directions casts for `pose` lands on
-    the real mesh (the reef, or the backdrop plane, whichever `bvh_trees` was built from) at or
-    beyond `min_hit_distance_m`, and what fraction did (for diagnostics when it is not every one):
-    direct, per-ray evidence of "no black anywhere" at `pose`, independent of whether the band and
-    planes that produced it were themselves correct. A hit closer than `min_hit_distance_m` (this
-    module's own CAMERA_CLIP_START_M by default) counts as a miss, matching what the renderer
-    itself would show once its own near clip plane is in effect."""
-    origin = mathutils.Vector((pose.x, pose.y, pose.z))
-    directions = _frame_ray_directions(pose)
-    hits = 0
-    for direction in directions:
-        _location, distance = _multi_bvh_ray_cast(bvh_trees, origin, direction)
-        if distance is not None and distance >= min_hit_distance_m:
-            hits += 1
-    return hits == len(directions), hits / len(directions)
-
-
-def raycast_coverage_check(bvh_trees: list, band: tuple, z_top: float, z_bot: float,
-                           occupancy_extent: tuple) -> dict:
-    """Every one of flyover3d_path.TOTAL_FRAMES frames' own pose (flyover3d_path.camera_pose_at),
-    checked for full coverage by ray casting against the real mesh and backdrop (frame_coverage),
-    never by rendering: the independent final verification (see this module's own docstring),
-    meant to run after every code change, not only before a render.
-
-    Round 10's own whole-model frame family (flyover3d_path.frame_is_exempt_from_full_frame_rule)
-    is deliberately not full (background shows outside the model's own outline there by design)
-    and is reported separately, in `exempt_frames_checked`, never counted toward `misses`: this
-    function's own TODO, held by the coordinator's own instruction ("hold the ray check... until
-    Lauren has reviewed the simulation") until that review lands, is building that family's own
-    real check (that every exempt frame satisfies end_on_view_is_fit or the hold's own contain
-    fit against the REAL mesh, not only the pure-math version flyover3d_path.py already proves);
-    today it is skipped outright, not checked at all.
-
-    Returns:
-        {"frames_checked": int, "exempt_frames_checked": int,
-        "misses": [{"frame": int, "hit_fraction": float}], "worst_hit_fraction": float}: `misses`
-        is empty exactly when every NON-exempt frame is full; `worst_hit_fraction` covers non-exempt
-        frames only, for the same reason.
-    """
-    misses = []
-    worst_hit_fraction = 1.0
-    frames_checked = exempt_frames_checked = 0
-    for frame_index in range(flyover3d_path.TOTAL_FRAMES):
-        t_s = frame_index / flyover3d_path.FPS
-        if flyover3d_path.frame_is_exempt_from_full_frame_rule(t_s):
-            exempt_frames_checked += 1
-            continue
-        frames_checked += 1
-        pose = flyover3d_path.camera_pose_at(t_s, band, z_top, z_bot, occupancy_extent)
-        full, hit_fraction = frame_coverage(bvh_trees, pose)
-        worst_hit_fraction = min(worst_hit_fraction, hit_fraction)
-        if not full:
-            misses.append({"frame": frame_index, "hit_fraction": hit_fraction})
-    return {"frames_checked": frames_checked, "exempt_frames_checked": exempt_frames_checked,
-           "misses": misses, "worst_hit_fraction": worst_hit_fraction}
-
-
 def _make_unlit_emission(obj) -> None:
     """Rewire every material slot on `obj` so its surface is an unlit Emission of the image
     texture Metashape's OBJ export already wired to Base Color (Task W4: "the texture shown as
@@ -517,8 +450,9 @@ def _apply_pose(camera, pose: "flyover3d_path.CameraPose3D") -> None:
     bpy.context.view_layer.update()
 
 
-def render_frames(band: tuple, z_top: float, z_bot: float, occupancy_extent: tuple, frames_dir: Path,
-                  width: int, height: int, samples: int, frame_indices) -> None:
+def render_frames(occupancy_extent: tuple, z_top: float, terrain_profile: tuple,
+                  diver_altitude_m: float, frames_dir: Path, width: int, height: int,
+                  samples: int, frame_indices) -> None:
     """Render `frame_indices` (each a flyover3d_path frame index) into `frames_dir`.
 
     Every frame is a complete, independent Cycles CPU render; a camera and
@@ -549,8 +483,8 @@ def render_frames(band: tuple, z_top: float, z_bot: float, occupancy_extent: tup
     scene.camera = camera
 
     for frame_index in frame_indices:
-        pose = flyover3d_path.camera_pose_at(frame_index / flyover3d_path.FPS, band, z_top, z_bot,
-                                             occupancy_extent)
+        pose = flyover3d_path.camera_pose_at(frame_index / flyover3d_path.FPS, occupancy_extent,
+                                             z_top, terrain_profile, diver_altitude_m)
         _apply_pose(camera, pose)
         scene.render.filepath = str(frames_dir / f"{frame_index:06d}.png")
         started = time.monotonic()
@@ -567,20 +501,20 @@ COVERAGE_CHECK_BACKGROUND_ALPHA = 0.5  # a transparent-film pixel below this alp
                                        # anti-aliased reef edge pixel is close to 1
 
 
-def measure_background_coverage(band: tuple, z_top: float, z_bot: float, occupancy_extent: tuple,
-                                frame_step: int = 6) -> tuple:
+def measure_background_coverage(occupancy_extent: tuple, z_top: float, terrain_profile: tuple,
+                                diver_altitude_m: float, frame_step: int = 6) -> tuple:
     """(worst_fraction, worst_frame_index): a transparent-film render of every `frame_step`'th
     frame across the whole path, at COVERAGE_CHECK_WIDTH_PX by COVERAGE_CHECK_HEIGHT_PX and
     COVERAGE_CHECK_SAMPLES sample, reporting the largest fraction of background (a miss ray,
-    alpha 0) pixels found in any one frame: direct, per-pixel evidence for "no black anywhere",
-    not an inference from the camera path's own geometry.
+    alpha 0) pixels found in any one frame: direct, per-pixel evidence of how much of each frame
+    is real background, not an inference from the camera path's own geometry.
 
-    Round 10's own whole-model frame family (flyover3d_path.frame_is_exempt_from_full_frame_rule)
-    is deliberately not full there, so its own background fraction is expected, not a defect; this
-    function still sweeps every frame, exempt or not (the coordinator's own ray-check TODO on
-    raycast_coverage_check applies here too, held until Lauren's review of the simulation lands),
-    so its own worst_fraction today reports the exempt family's own expected background alongside
-    any genuine defect elsewhere, not only the latter.
+    Round 11's own universal rule (flyover3d_path.width_is_fit) permits real background outside
+    the transect's own width at most poses (never full-frame coverage, the rule round 11 removed),
+    so a nonzero worst_fraction here is expected, not by itself a defect; this function is a
+    direct, per-pixel sanity check of the real mesh and backdrop together (does a hole inside the
+    band, or a gap in the backdrop's own sizing, show up as unexpectedly large background), read
+    alongside the camera path's own width-fit test suite rather than in place of it.
     """
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
@@ -610,8 +544,8 @@ def measure_background_coverage(band: tuple, z_top: float, z_bot: float, occupan
         scratch_path = str(Path(scratch) / "frame.png")
         worst_fraction, worst_frame = 0.0, None
         for frame_index in range(0, flyover3d_path.TOTAL_FRAMES, frame_step):
-            pose = flyover3d_path.camera_pose_at(frame_index / flyover3d_path.FPS, band, z_top, z_bot,
-                                                 occupancy_extent)
+            pose = flyover3d_path.camera_pose_at(frame_index / flyover3d_path.FPS, occupancy_extent,
+                                                 z_top, terrain_profile, diver_altitude_m)
             _apply_pose(camera, pose)
             scene.render.filepath = scratch_path
             bpy.ops.render.render(write_still=True)
@@ -647,6 +581,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--threads", type=int, default=0, help="Cycles' own CPU thread cap (0, "
                         "the default, lets Blender use every core); render politely beside "
                         "other work on this box by capping it, e.g. --threads 32 of 64.")
+    parser.add_argument("--diver-altitude-m", type=float,
+                        default=flyover3d_path.DEFAULT_DIVER_ALTITUDE_M, help="The real survey "
+                        "diver's own altitude above the reef during the original dive (the "
+                        "traverse's own height above the real terrain; see "
+                        "flyover3d_path.DEFAULT_DIVER_ALTITUDE_M for the fallback this defaults "
+                        "to when the survey's own real value is not passed).")
     parser.add_argument("--coverage-check", action="store_true", help="Instead of rendering real "
                         "frames, sweep the whole path at a tiny transparent-film resolution and "
                         "report the worst frame's own background fraction (see "
@@ -655,11 +595,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--coverage-check-frame-step", type=int, default=6, help="Check every "
                         "Nth frame during --coverage-check (6, the default, covers the whole "
                         "path in well under the time a real render takes).")
-    parser.add_argument("--raycast-check", action="store_true", help="Instead of rendering or a "
-                        "transparent-film sweep, check every one of flyover3d_path.TOTAL_FRAMES "
-                        "frames' own pose by casting rays against the real mesh and backdrop (see "
-                        "raycast_coverage_check): the fast, render-free independent verification "
-                        "meant to run after every code change, not only before a render.")
     return parser
 
 
@@ -673,47 +608,41 @@ def main() -> None:
     frames_dir = Path(args.frames_dir)
     frames_dir.mkdir(parents=True, exist_ok=True)
     bbox_min, bbox_max = import_and_prepare(args.obj, args.decimate_target_faces)
-    reef_objects = [obj for obj in bpy.context.scene.objects if obj.type == "MESH"]
 
-    band, z_top, z_bot, occupancy_extent = compute_band_and_planes(bbox_min, bbox_max)
+    band, z_top, z_bot, occupancy_extent, terrain_profile = compute_band_and_planes(bbox_min, bbox_max)
     mean_colour = compute_mean_surface_colour(bbox_min, bbox_max)
-    backdrop = add_backdrop_plane(band, z_top, z_bot, mean_colour)
-    bvh_trees = build_bvh_trees(reef_objects + [backdrop])
+    add_backdrop_plane(band, z_top, z_bot, mean_colour)
 
     if args.coverage_check:
         worst_fraction, worst_frame = measure_background_coverage(
-            band, z_top, z_bot, occupancy_extent, frame_step=args.coverage_check_frame_step)
+            occupancy_extent, z_top, terrain_profile, args.diver_altitude_m,
+            frame_step=args.coverage_check_frame_step)
         print("RESULT " + json.dumps({"bbox_min": list(bbox_min), "bbox_max": list(bbox_max),
                                       "band": list(band), "z_top": z_top, "z_bot": z_bot,
                                       "occupancy_extent": list(occupancy_extent),
+                                      "terrain_profile": list(terrain_profile),
+                                      "diver_altitude_m": args.diver_altitude_m,
                                       "worst_background_fraction": worst_fraction,
                                       "worst_background_frame": worst_frame}), flush=True)
-        return
-
-    if args.raycast_check:
-        result = raycast_coverage_check(bvh_trees, band, z_top, z_bot, occupancy_extent)
-        print("RESULT " + json.dumps({"bbox_min": list(bbox_min), "bbox_max": list(bbox_max),
-                                      "band": list(band), "z_top": z_top, "z_bot": z_bot,
-                                      "occupancy_extent": list(occupancy_extent),
-                                      "frames_checked": result["frames_checked"],
-                                      "exempt_frames_checked": result["exempt_frames_checked"],
-                                      "miss_count": len(result["misses"]),
-                                      "misses": result["misses"][:20],
-                                      "worst_hit_fraction": result["worst_hit_fraction"]}),
-             flush=True)
         return
 
     if args.frame_list:
         frame_indices = [int(token) for token in args.frame_list.split(",") if token.strip()]
     else:
         frame_indices = list(range(args.frame_start, args.frame_end, args.frame_step))
-    render_frames(band, z_top, z_bot, occupancy_extent, frames_dir, args.width, args.height,
-                 args.samples, frame_indices)
+    render_frames(occupancy_extent, z_top, terrain_profile, args.diver_altitude_m, frames_dir,
+                 args.width, args.height, args.samples, frame_indices)
     # One final, machine-readable line the caller parses instead of screen-scraping Blender's own
     # log output (which freely mixes in its own banners and warnings on the same stream).
+    # terrain_profile goes out in full (flyover3d_path.TERRAIN_PROFILE_SAMPLE_COUNT floats, a few
+    # KB as JSON): flyover.py's own label pass re-derives each frame's exact pose from these same
+    # four inputs to draw the scale bar, and must use this survey's own real profile, never a
+    # flat stand-in, to match the frame blender_flyover_render.py actually rendered.
     print("RESULT " + json.dumps({"bbox_min": list(bbox_min), "bbox_max": list(bbox_max),
                                   "band": list(band), "z_top": z_top, "z_bot": z_bot,
                                   "occupancy_extent": list(occupancy_extent),
+                                  "terrain_profile": list(terrain_profile),
+                                  "diver_altitude_m": args.diver_altitude_m,
                                   "frames_rendered": len(frame_indices)}), flush=True)
 
 

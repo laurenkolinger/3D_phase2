@@ -734,7 +734,8 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
                         timeout_s: float, decimate_target_faces: Optional[int] = None,
                         samples: Optional[int] = None, frame_step: int = 1,
                         threads: Optional[int] = None, nice: Optional[int] = BLENDER_NICE_DEFAULT,
-                        nice_bin: str = NICE_BIN_DEFAULT) -> tuple:
+                        nice_bin: str = NICE_BIN_DEFAULT,
+                        diver_altitude_m: float = flyover3d_path.DEFAULT_DIVER_ALTITUDE_M) -> tuple:
     """Run blender_flyover_render.py over `obj_path`, writing PNG frames into `frames_dir`.
 
     Launched with start_new_session=True, its own process group, so a
@@ -759,13 +760,22 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
             skips the wrapper entirely (every test's own fake blender
             uses this, since niceness is not something a unit test can
             usefully assert on a shared CI box).
+        diver_altitude_m: the real survey diver's own altitude above the
+            reef during the original dive, forwarded to
+            blender_flyover_render.py's own --diver-altitude-m (the
+            traverse's own height above the real terrain); defaults to
+            flyover3d_path.DEFAULT_DIVER_ALTITUDE_M when the caller does
+            not know the survey's own real value.
 
     Returns:
-        (band, z_top, z_bot, occupancy_extent): the rendered survey's own
-        solid band, two height planes, and full occupancy extent
-        (blender_flyover_render.compute_band_and_planes), which every
-        frame's label (the scale bar) needs to re-derive the same pose
-        flyover3d_path.camera_pose_at used to render it.
+        (occupancy_extent, z_top, terrain_profile, diver_altitude_m): the
+        rendered survey's own full occupancy extent and highest real
+        surface point, its own real terrain profile along that extent's
+        long axis, and the diver altitude actually used
+        (blender_flyover_render.compute_band_and_planes and
+        extract_terrain_profile), which every frame's label (the scale
+        bar) needs to re-derive the same pose flyover3d_path.camera_pose_at
+        used to render it.
 
     Raises:
         FlyoverError: Blender cannot be started, exits non-zero, does not
@@ -776,7 +786,8 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
         threads = _default_blender_threads()
     command = [blender, "--background", "--factory-startup", "-noaudio", "--python",
               BLENDER_RENDER_SCRIPT, "--", "--obj", obj_path, "--frames-dir", frames_dir,
-              "--width", str(width), "--height", str(height)]
+              "--width", str(width), "--height", str(height),
+              "--diver-altitude-m", str(diver_altitude_m)]
     if decimate_target_faces is not None:
         command += ["--decimate-target-faces", str(decimate_target_faces)]
     if samples is not None:
@@ -813,8 +824,8 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
     if record.get("frames_rendered") != expected:
         raise FlyoverError(f"blender reported {record.get('frames_rendered')} frame(s) rendered, "
                           f"expected {expected}")
-    return (tuple(record["band"]), record["z_top"], record["z_bot"],
-           tuple(record["occupancy_extent"]))
+    return (tuple(record["occupancy_extent"]), record["z_top"], tuple(record["terrain_profile"]),
+           record["diver_altitude_m"])
 
 
 def _kill_process_group(proc) -> None:
@@ -830,8 +841,8 @@ def _kill_process_group(proc) -> None:
         proc.kill()
 
 
-def _labelled_frames(frames_dir: str, band: tuple, z_top: float, z_bot: float,
-                     occupancy_extent: tuple, label_text: str, font, expected_count: int):
+def _labelled_frames(frames_dir: str, occupancy_extent: tuple, z_top: float, terrain_profile: tuple,
+                     diver_altitude_m: float, label_text: str, font, expected_count: int):
     """Yield one raw RGB24 frame per rendered PNG in `frames_dir`, in frame order, each with the
     label (and, while the camera is top-down, the scale bar) composited onto it.
 
@@ -859,7 +870,8 @@ def _labelled_frames(frames_dir: str, band: tuple, z_top: float, z_bot: float,
         except ValueError as exc:
             raise FlyoverError(f"{path} is not named by a bare frame index") from exc
         t_s = frame_index / flyover3d_path.FPS
-        pose = flyover3d_path.camera_pose_at(t_s, band, z_top, z_bot, occupancy_extent)
+        pose = flyover3d_path.camera_pose_at(t_s, occupancy_extent, z_top, terrain_profile,
+                                             diver_altitude_m)
         canvas = image.open(path).convert("RGB")
         gsd = flyover3d_path.ground_sampling_distance_m(pose, canvas.width, canvas.height)
         scale = nice_scale_cm(gsd, _max_scale_bar_px(canvas.width)) if gsd is not None else None
@@ -873,7 +885,8 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
                  height: Optional[int] = None, decimate_target_faces: Optional[int] = None,
                  samples: Optional[int] = None, frame_step: int = 1,
                  threads: Optional[int] = None, nice: Optional[int] = BLENDER_NICE_DEFAULT,
-                 nice_bin: str = NICE_BIN_DEFAULT) -> dict:
+                 nice_bin: str = NICE_BIN_DEFAULT,
+                 diver_altitude_m: float = flyover3d_path.DEFAULT_DIVER_ALTITUDE_M) -> dict:
     """Render `label_text`'s looping 3D flyover of `model_path` (or its DEM/ortho fallback) to `out_path`.
 
     Two phases share `timeout_s` from one deadline clock: Blender's
@@ -916,6 +929,13 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
             samples and triangle count together cut per-frame time by
             well under 2.25x), so this is the only lever that reliably
             trades smoothness for a bounded wall-clock render time.
+        diver_altitude_m: the real survey diver's own altitude above the
+            reef during the original dive; the traverse's own height above
+            the real terrain (flyover3d_path.camera_pose_at). Defaults to
+            flyover3d_path.DEFAULT_DIVER_ALTITUDE_M; a caller that knows
+            this survey's own real, recorded altitude (today, read by hand
+            from Voyager 1 or Voyager 2's own processing report, "Flying
+            altitude": no structured file carries it yet) passes it here.
 
     Returns:
         {"frames", "fps", "width_px", "height_px", "seconds", "source"}.
@@ -940,9 +960,9 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
         font = _font(_fitted_text_font_px(label_text, width))
 
         blender_timeout = max(MIN_PHASE_TIMEOUT_S, deadline - time.monotonic())
-        band, z_top, z_bot, occupancy_extent = _run_blender_render(
+        occupancy_extent, z_top, terrain_profile, diver_altitude_m = _run_blender_render(
             blender, source_obj, frames_dir, width, height, blender_timeout, decimate_target_faces,
-            samples, frame_step, threads, nice, nice_bin)
+            samples, frame_step, threads, nice, nice_bin, diver_altitude_m)
 
         out_path = Path(out_path)
         try:
@@ -956,8 +976,8 @@ def render_video(model_path: Optional[str], dem_path: Optional[str], ortho_path:
         except OSError as exc:
             raise FlyoverError(f"a stale partial render {partial} could not be removed: {exc}") from exc
 
-        frames = _labelled_frames(frames_dir, band, z_top, z_bot, occupancy_extent, label_text,
-                                 font, expected_frames)
+        frames = _labelled_frames(frames_dir, occupancy_extent, z_top, terrain_profile,
+                                 diver_altitude_m, label_text, font, expected_frames)
         ffmpeg_timeout = max(MIN_PHASE_TIMEOUT_S, deadline - time.monotonic())
         _run_ffmpeg_over_frames(ffmpeg, partial, frames, ffmpeg_timeout, width, height, output_fps)
         try:

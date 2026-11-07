@@ -636,6 +636,13 @@ def paired_render_histograms(a_raw: bytes, b_raw: bytes, width: int, height: int
         mad_sum += (abs(a_r - b_r) + abs(a_g - b_g) + abs(a_b - b_b)) / 3.0
     a_wrapped = {"full_scale": full_scale, "total": width * height, "valid": valid, **a_hist}
     b_wrapped = {"full_scale": full_scale, "total": width * height, "valid": valid, **b_hist}
+    # Rescaled to the same 0-255 comparison scale channel_mean_255 and channel_percentile_255
+    # already use (scaling commutes with both the absolute difference and the mean, so summing
+    # the raw per-pixel differences first and rescaling once here, rather than on every sample,
+    # gives the identical, correctly scaled result for far less work): a 16-bit render's raw
+    # samples are 0-65535, and a mean absolute difference computed on them unscaled would read
+    # about 257 times too large against the mean and percentile values beside it.
+    mad_sum *= COMPARISON_FULL_SCALE / full_scale
     return {"full_scale": full_scale, "valid": valid, "a": a_wrapped, "b": b_wrapped, "mad_sum": mad_sum}
 
 

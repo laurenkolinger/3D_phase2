@@ -163,6 +163,24 @@ def test_mean_absolute_difference_averages_the_three_channels_over_valid_pixels_
     assert result["mad_sum"] / result["valid"] == pytest.approx(expected_mad)
 
 
+def test_mean_absolute_difference_is_rescaled_to_0_255_for_a_16_bit_render():
+    """A real Metashape render came back U16 (full_scale 65535); the review's own reproduction
+    on MRS_T1_2024ann first read a mean absolute difference over 370, nearly one and a half
+    times the entire 0-255 scale, because this sum was computed on the raw 16-bit samples with
+    no rescaling. The same pixel pair as the 8-bit test above, at 16-bit depth, must read the
+    identical mad_sum once valid is divided out: scaling commutes with both the absolute
+    difference and the mean."""
+    def u16(pixels):
+        return array.array("H", [v for pixel in pixels for v in pixel]).tobytes()
+
+    scale = 65535 / 255
+    a_raw = u16([(round(10 * scale), round(10 * scale), round(10 * scale), 65535)])
+    b_raw = u16([(round(20 * scale), round(10 * scale), round(10 * scale), 65535)])
+    result = sc.paired_render_histograms(a_raw, b_raw, 1, 1, 4, 4, 65535, "test")
+    assert result["valid"] == 1
+    assert result["mad_sum"] / result["valid"] == pytest.approx(10 / 3, abs=0.05)
+
+
 def test_no_pixel_valid_in_both_is_zero_valid_not_an_error():
     a_raw = make_rgba_raw([(10, 10, 10, 0)])
     b_raw = make_rgba_raw([(10, 10, 10, 0)])

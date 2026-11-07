@@ -4,7 +4,7 @@ Date: 2026-11-05 (LO)
 
 Task W4 in `/mnt/rip/vicarius_drive/docs/superpowers/plans/2026-10-31-voyager2-own-extent-and-settings.md` designed the flyover as a Blender-headless render of the edited mesh and its texture, with a four-beat camera path (top-down, swivel to an oblique view along the long axis, a zoom to colony scale and back, return to start). That render was never built (survey `s4_voyager2.md`, T20261104-171356: "where is our preview video for V2? I wanted that made. this is not made"). The build this ADR documents instead reads the delivered orthomosaic GeoTIFF directly with rasterio, decimated, and composites frames with Pillow: the camera path is a three-beat glide (whole survey, closer zoom along the transect's long axis, back to the whole view), entirely top-down, with no 3D perspective shot. This is cheaper (CPU only, a real render in 10 to 20 seconds per survey against the module's own "about 10 minutes" budget), needs no mesh or texture assets, and could be built and trialled in one sitting, matching the build's own instruction to build the trial first, cheap and CPU only, and make it the real step only after it works.
 
-Status: superseded by ADR-0006
+Status: superseded by ADR-0009
 
 ## Considered options
 

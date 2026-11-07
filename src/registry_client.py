@@ -27,6 +27,7 @@ ACTOR = "3D_phase2"
 SECTION = "voyager2"
 TEST_SECTION = "voyager2_test"      # registry.VOYAGER2_TEST_FACT_SECTION (tests pin the two equal)
 STEP2_RUNNING = "running"
+STEP2_COMPLETE = "complete"         # run_phase2.py's own finish(): step2_status written on a real run
 RUN_NOTES_KEY = "run_notes"
 RUN_NOTE_SEPARATOR = " | "
 # Put in front of a run's notes when the oldest had to go to fit the registry's text limit.
@@ -170,6 +171,54 @@ def record_run_notes(readable_id: str, notes) -> bool:
 def facts_section() -> str:
     """The facts section this run writes: `voyager2_test` for a test run, `voyager2` for a real one."""
     return TEST_SECTION if _test_run else SECTION
+
+
+def fact_value(readable_id: str, key: str):
+    """The current value of one fact of facts_section() for a row, or None when it has none yet.
+
+    Read only: used by tools/sketchfab_publish.py to decide whether a
+    survey already carries a sketchfab_url fact before publishing it
+    again (skipped unless --force), without needing the facts() setter's
+    own write path.
+
+    Returns:
+        The value as the registry stores it (text or a number), or None
+        when the row carries no such fact in this section.
+    """
+    for line in _lib().facts(readable_id=readable_id, section=facts_section()):
+        if line.get("key") == key:
+            value = line.get("value")
+            return value if value not in (None, "") else None
+    return None
+
+
+def finished_voyager2_rows() -> list:
+    """Every registry row whose Voyager 2 step finished (step2_status "complete"), site order.
+
+    Read only: tools/sketchfab_publish.py's no-argument mode lists every
+    survey eligible for a Sketchfab copy this way, the same column
+    run_phase2.py's own finish() writes on a real run.
+    """
+    reg = _lib()
+    rows = [r for r in reg.load() if (r.get("step2_status") or "") == STEP2_COMPLETE]
+    return sorted(rows, key=lambda r: _naming3d.sort_key(r["readable_id"]))
+
+
+def pending_sketchfab_links() -> list:
+    """Every finished Voyager 2 survey with a recorded sketchfab_uploaded_at but no sketchfab_url
+    yet, site order: an upload Sketchfab confirmed but whose link this account never resolved
+    (review: the lookup runs after Metashape now, since Metashape's own embedded Python has no
+    ssl module for an https:// call). tools/sketchfab_publish.py's --resolve-links, with no
+    --readable-id, sweeps this list.
+
+    Read only: sketchfab_url and sketchfab_uploaded_at are facts (facts_section()), not registry
+    COLUMNS, so each candidate row needs its own fact_value read; finished_voyager2_rows()'s own
+    step2_status filter keeps that to the surveys that could ever have been published at all,
+    not every row in the registry.
+    """
+    candidates = finished_voyager2_rows()
+    return [r for r in candidates if fact_value(r["readable_id"], "sketchfab_uploaded_at")
+           and not fact_value(r["readable_id"], "sketchfab_url")]
 
 
 def facts(readable_id: str, values: dict, links=None, units=None) -> bool:

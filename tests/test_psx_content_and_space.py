@@ -264,7 +264,11 @@ def test_the_saved_psx_carries_the_edited_model_and_markers_only(tmp_path, monke
         assert "orthomosaic" not in chunk and "elevation" not in chunk, chunk["label"]
         assert chunk["faces"] > 0 and chunk["markers"]
     working = json.loads(world.psx.read_text())["chunks"]
-    assert all("orthomosaic" in c and "elevation" in c for c in working), "the working copy keeps them for resume"
+    # Metashape's internal orthomosaic (every photo kept flattened for seam editing) is 30 to 40 times
+    # the exported GeoTIFF; the working copy sheds it as each survey finishes and keeps only the small
+    # rebuilt DEM, so a 3D folder after Voyager 2 is the post-edit folder plus about 0.1 GB per survey.
+    assert all("orthomosaic" not in c for c in working), "the working copy sheds each internal orthomosaic"
+    assert all("elevation" in c for c in working), "the rebuilt DEM stays in the working copy"
 
 
 def test_keep_ortho_and_dem_true_keeps_both_in_the_saved_psx(tmp_path, monkeypatch):

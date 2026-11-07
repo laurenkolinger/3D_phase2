@@ -25,6 +25,22 @@ Inputs: a fake psx JSON written by tests/fake_project.py (a chunk may carry
       FAKE_MS_REMOVE=raise|ignore     chunk.remove raises, or returns having removed nothing
       FAKE_MS_PROGRESS=<path>         append one "<call>:<label>:<pct>" line per progress() call a
                                       buildDem, buildOrthomosaic or exportModel callback receives
+      FAKE_MS_SKETCHFAB_SHIFT=<label> that chunk's exportModel brightens a transferred texture by
+                                      20 percent of full scale, simulating a drifted bake the
+                                      colour check must catch
+
+    Sketchfab copy support (src/sketchfab_copy.py): a Chunk made by Document.addChunk() starts
+    with no model; Chunk.importModel reads a real OBJ's own "f " line count and the texture pages
+    named by the MTL beside it (no OBJ or MTL parser beyond that); Model.copy() registers the
+    copy in the chunk's models list and, matching real Metashape 2.2.2 (verified by
+    introspection), makes it the chunk's current model. decimateModel, buildUV and buildTexture
+    are Chunk methods that act on chunk.model, exactly as the real API does; exportModel takes an
+    optional model= key so a specific model can be exported regardless of chunk.model.
+    register_test_image(path, width, height, fill, channels, full_scale) lets a test seed the
+    pixel content a delivered texture page holds, read back later by Image.open(path); buildTexture
+    and exportModel read and write that same registry, so a "transfer_texture" bake in the fake
+    carries the registered colour through, the same thing the real bake does with the survey's
+    actual, corrected pixels.
     A writable open writes <stem>.files/lock as Metashape does, a save to a
     new path moves it, and only a clean exit removes it, so a kill leaves it
     behind exactly as a crashed session does.
@@ -55,6 +71,16 @@ _counts = {}
 _short_counts = {}
 _held_locks = set()
 _pictures = {}           # exported path: {"width", "height", "valid"}, what Image.open reads back
+# path: {"width", "height", "channels", "full_scale", "fill"}, a test-seeded or sketchfab-exported
+# texture page; checked by Image.open before _pictures (see register_test_image).
+_registered_images = {}
+# The kwargs of the most recent Chunk.publishData call, for a test to inspect without needing a
+# live Sketchfab account; None until the first call.
+LAST_PUBLISH_CALL = None
+# A delivered OBJ's "f " line count and the texture pages its own MTL names: Chunk.importModel
+# reads these the same way a real OBJ importer would, with no fuller OBJ or MTL parser.
+SKETCHFAB_PREVIEW_SIDE_PX = 64   # a small, real texture the fake writes for an exported model
+SKETCHFAB_TEXTURE_SHIFT_FRACTION = 0.2  # FAKE_MS_SKETCHFAB_SHIFT's brightening, a fraction of full scale
 
 
 def _lock_path(psx: str) -> str:
@@ -135,11 +161,15 @@ class _Enum:
             setattr(self, name, name)
 
 
-DataSource = _Enum("ModelData", "ElevationData", "OrthomosaicData", "TiePointsData")
+DataSource = _Enum("ModelData", "ElevationData", "OrthomosaicData", "TiePointsData", "ImagesData")
 Interpolation = _Enum("EnabledInterpolation", "DisabledInterpolation")
 ImageFormat = _Enum("ImageFormatTIFF", "ImageFormatPNG", "ImageFormatJPEG")
 ModelFormat = _Enum("ModelFormatOBJ")
 BlendingMode = _Enum("MosaicBlending", "AverageBlending", "DisabledBlending")
+MappingMode = _Enum("GenericMapping", "OrthophotoMapping", "AdaptiveOrthophotoMapping", "SphericalMapping",
+                    "CameraMapping")
+ServiceType = _Enum("ServiceSketchfab")
+TEXTURE_FORMAT_EXTENSIONS = {"ImageFormatJPEG": "jpg", "ImageFormatPNG": "png", "ImageFormatTIFF": "tif"}
 
 
 class _App:
@@ -174,16 +204,64 @@ class Vector:
 
 
 class Matrix:
-    """A uniform scale matrix (the transform) or the identity (a region rotation)."""
+    """A square matrix: a uniform-scale 3x3 (Matrix(scale), the transform and region-rotation
+    placeholder this fake has always built) or a general list-of-rows matrix (the sketchfab
+    render check's own camera transforms: Matrix([[...], [...], [...]]), Matrix.Translation,
+    Matrix.Rotation, and Matrix * Matrix). mulp and __mul__ against a Vector keep the original
+    uniform-scale behaviour for any caller still using that shape.
+    """
 
-    def __init__(self, scale=1.0):
-        self.scale = scale
+    def __init__(self, rows):
+        if isinstance(rows, (int, float)):
+            value = float(rows)
+            rows = [[value, 0.0, 0.0], [0.0, value, 0.0], [0.0, 0.0, value]]
+        self.rows = [[float(x) for x in row] for row in rows]
+        self.scale = self.rows[0][0]
 
     def mulp(self, vector):
         return Vector([a * self.scale for a in vector.v])
 
-    def __mul__(self, vector):
-        return Vector([a * self.scale for a in vector.v])
+    def __mul__(self, other):
+        if isinstance(other, Matrix):
+            size = len(self.rows)
+            product = [[sum(self.rows[i][k] * other.rows[k][j] for k in range(size)) for j in range(size)]
+                      for i in range(size)]
+            return Matrix(product)
+        return Vector([a * self.scale for a in other.v])
+
+    @staticmethod
+    def Translation(vector):
+        """A 4x4 translation matrix moving the origin to `vector` (a 3-component Vector)."""
+        values = list(vector.v[:3]) + [0.0] * max(0, 3 - len(vector.v))
+        rows = [[1.0 if r == c else 0.0 for c in range(4)] for r in range(4)]
+        for row in range(3):
+            rows[row][3] = values[row]
+        return Matrix(rows)
+
+    @staticmethod
+    def Rotation(matrix):
+        """A 3x3 rotation matrix embedded into 4x4 (zero translation column, identity bottom row)."""
+        rows = [row[:3] + [0.0] for row in matrix.rows[:3]]
+        rows.append([0.0, 0.0, 0.0, 1.0])
+        return Matrix(rows)
+
+
+class Calibration:
+    """A camera's intrinsics; this fake's own renderImage reads only width and height."""
+
+    def __init__(self):
+        self.f = 0.0
+        self.cx = 0.0
+        self.cy = 0.0
+        self.width = 0
+        self.height = 0
+
+
+class _Vertex:
+    """Metashape.Model.Vertex, pared down to the one attribute sketchfab_copy._model_bounds reads."""
+
+    def __init__(self, coord):
+        self.coord = coord
 
 
 class ImageCompression:
@@ -230,26 +308,190 @@ class _Raster:
         self.bottom = self.top - self.height * resolution
 
 
-class _Model:
-    """The chunk mesh."""
+def _count_obj_faces(path: str) -> int:
+    """How many "f " (face) lines a real OBJ file holds; no fuller OBJ parser is needed here."""
+    count = 0
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip().startswith("f "):
+                count += 1
+    return count
 
-    def __init__(self, spec):
+
+def _obj_vertex_coords(path: str) -> list:
+    """Every "v x y z" line of a real OBJ file, as (x, y, z) float tuples; [] if none.
+
+    The same minimal line-prefix parsing _count_obj_faces already uses; no fuller OBJ parser is
+    needed here, since this fake only needs a model's own bounding box, never its real geometry.
+    """
+    coords = []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if not stripped.startswith("v "):
+                continue
+            parts = stripped.split()
+            if len(parts) < 4:
+                continue
+            coords.append((float(parts[1]), float(parts[2]), float(parts[3])))
+    return coords
+
+
+def _mtl_texture_paths(mtl_path: str) -> list:
+    """The texture pages a real MTL file names (map_Kd lines), in order, each once; [] if unreadable."""
+    try:
+        with open(mtl_path, encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return []
+    folder = os.path.dirname(os.path.abspath(mtl_path))
+    paths = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.lower().startswith("map_kd"):
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) < 2:
+            continue
+        full = os.path.normpath(os.path.join(folder, parts[1].strip()))
+        if full not in paths:
+            paths.append(full)
+    return paths
+
+
+def _solid_raw(width: int, height: int, fill: tuple, channels: int, full_scale: int) -> bytes:
+    """width by height samples, every pixel equal to `fill` (truncated or padded to `channels`)."""
+    typecode = "H" if full_scale > 255 else "B"
+    values = list(fill[:channels]) + [0] * max(0, channels - len(fill))
+    pixel = array.array(typecode, values).tobytes()
+    return pixel * (width * height)
+
+
+def register_test_image(path: str, width: int, height: int, fill: tuple, channels: int = 3,
+                        full_scale: int = 255) -> None:
+    """Seed the pixel content Image.open(path) returns, and write a placeholder file there.
+
+    Used directly by tests to give a delivered texture page a known colour, and internally by
+    exportModel's sketchfab path to record what a bake produced; the placeholder file's own
+    bytes are never read back (the fake never decodes a real image file), only its existence,
+    for a caller such as texture_pages_from_mtl that checks a named page is really there.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    _registered_images[path] = {"width": width, "height": height, "channels": channels,
+                                "full_scale": full_scale, "fill": tuple(fill[:channels])}
+    with open(path, "wb") as handle:
+        handle.write(b"fake-registered-image")
+
+
+class _Model:
+    """The chunk mesh, extended with the identity and texture-source bookkeeping the Sketchfab
+    copy pipeline needs.
+
+    A model keeps a reference to its own chunk so that copy() can both register the new model in
+    that chunk's models list and make it the chunk's current model: the same side effect the real
+    Metashape 2.2.2 Model.copy() has, verified by introspection against the real Python API
+    (scratch/p23/metashape_api_report2.txt) before this fake was extended to match it.
+    """
+
+    def __init__(self, spec, label: str = "model", chunk=None):
         self.faces = [0] * spec["faces"]
-        self.textures = [0] * spec["textures"]
+        self.textures = [0] * spec.get("textures", 1)
         self._area = spec.get("area", 1.0)
+        self.label = label
+        self._chunk = chunk
+        self.key = chunk._next_model_key if chunk is not None else 0
+        if chunk is not None:
+            chunk._next_model_key += 1
+        self._texture_paths = []     # A's own delivered pages, set by Chunk.importModel
+        self._texture_source = None  # ("transfer", model) or ("photos", None), set by buildTexture
+        self.vertices = []           # [_Vertex, ...], populated by Chunk.importModel from the real OBJ
 
     def area(self):
         return self._area
+
+    def copy(self):
+        """A new Model with this one's face and texture counts; registers itself on the chunk."""
+        clone = _Model({"faces": len(self.faces), "textures": len(self.textures), "area": self._area},
+                       label="Copy of " + self.label, chunk=self._chunk)
+        clone._texture_paths = list(self._texture_paths)
+        clone.vertices = list(self.vertices)
+        if self._chunk is not None:
+            self._chunk.models.append(clone)
+            self._chunk.model = clone
+        return clone
+
+    def renderImage(self, transform, calibration, cull_faces=True, add_alpha=True, raster_transform=None,
+                    matcap_image=None, smooth_normals=True, color=None):
+        """A render standing in for the real Metashape.Model.renderImage: a square image whose
+        centre (a fixed margin in from every edge) is filled with this model's own texture
+        colour, the border transparent background (every band but the colour ones 0), the
+        padding every real render of a model narrower than its own frame leaves. The camera's
+        own transform is accepted (sketchfab_copy builds and passes a real one) but does not
+        vary the pixels: this fake renders the same model's same colour from every view, since
+        the tests built around it compare colour, never geometry.
+
+        The colour itself: a model whose texture came from buildTexture (B, in the sketchfab
+        pipeline) reads the same (fill, channels, full_scale) exportModel's own sketchfab path
+        writes, by way of the owning chunk's _sketchfab_texture_fill, so a drifted bake
+        (FAKE_MS_SKETCHFAB_SHIFT) changes a render exactly the way it changes an exported
+        texture page; a model imported directly (A) has no _texture_source of its own (that flag
+        is buildTexture's, never importModel's) and instead reads its own first delivered page
+        (_texture_paths[0], as register_test_image registered it) unshifted, since A is never
+        the shifted side.
+
+        The band count: a rebaked model (B) carries one band ahead of the render's own
+        add_alpha one, matching the real Metashape 2.2.2's own behaviour for a freshly built
+        texture (verified against a real survey, review docs/adr/0008, where B came back
+        5-band against A's 4); sketchfab_copy.paired_render_histograms must read each side's
+        own last band as its own alpha, never assume both sides carry the same band count, and
+        this fake's own asymmetry is what a test against it proves that with.
+        """
+        _record("renderImage", self.label)
+        width, height = int(calibration.width), int(calibration.height)
+        rebaked = self._texture_source is not None and self._chunk is not None
+        if rebaked:
+            fill, channels, full_scale = self._chunk._sketchfab_texture_fill(self)
+        elif self._texture_paths:
+            base = _registered_images.get(self._texture_paths[0])
+            if base is None:
+                raise RuntimeError(f"cannot render {self.label}: {self._texture_paths[0]} was never "
+                                   f"registered (see register_test_image)")
+            fill, channels, full_scale = base["fill"], base["channels"], base["full_scale"]
+        else:
+            fill, channels, full_scale = (10, 10, 10), 3, 255
+        typecode = "H" if full_scale > 255 else "B"
+        model_values = list(fill[:3])
+        if add_alpha:
+            model_values += [full_scale, full_scale] if rebaked else [full_scale]
+        background_values = [0] * len(model_values)
+        margin = max(1, min(width, height) // 8)
+        model_pixel = array.array(typecode, model_values).tobytes()
+        background_pixel = array.array(typecode, background_values).tobytes()
+        background_row = background_pixel * width
+        model_row = background_pixel * margin + model_pixel * (width - 2 * margin) + background_pixel * margin
+        raw = (background_row * margin + model_row * max(0, height - 2 * margin) + background_row * margin)
+        if not add_alpha:
+            channel_layout = "RGB"
+        elif rebaked:
+            channel_layout = "RGBXA"  # the texture's own native alpha (X), then the render's own (A)
+        else:
+            channel_layout = "RGBA"
+        return _Image.fromstring(raw, width, height, channel_layout, "U16" if full_scale > 255 else "U8")
 
 
 class Chunk:
     """One timepoint."""
 
     def __init__(self, spec, doc):
-        self.spec, self.doc, self.label = spec, doc, spec["label"]
+        self.spec, self.doc, self.label = spec, doc, spec.get("label", "Chunk")
         scale = spec.get("scale", 1.0)
         self.transform = _Obj(matrix=Matrix(scale))
-        self.model = _Model(spec) if spec.get("faces") else None
+        self.models = []
+        self._next_model_key = 0
+        self.model = None
+        if spec.get("faces"):
+            self.model = _Model(spec, label=self.label, chunk=self)
+            self.models.append(self.model)
         self.cameras = [_Obj(photo=_Obj(path=p)) for p in spec.get("cameras", [])]
         self.markers = [_Obj(label=m["label"], position=Vector(m["position"]) if m.get("position") else None)
                         for m in spec.get("markers", [])]
@@ -333,17 +575,134 @@ class Chunk:
             handle.write("\n".join(repr(float(v)) for v in (world_size, rotation, rotation, -world_size,
                                                             left + world_size / 2, top - world_size / 2)) + "\n")
 
-    def exportModel(self, path, format, binary, texture_format, save_texture, save_uv, save_normals,
-                    save_colors, save_cameras, save_markers, progress=None):
+    def _model_by_key(self, key):
+        """The chunk's own model of integer key `key`.
+
+        Raises:
+            RuntimeError: when no model of this chunk carries that key.
+        """
+        for model in self.models:
+            if model.key == key:
+                return model
+        raise RuntimeError(f"{self.label} has no model with key {key}")
+
+    def importModel(self, path, format=None, crs=None, shift=None, decode_udim=True, replace_asset=False,
+                    frame_paths=None, progress=None):
+        """Read a real OBJ's face count, vertex coordinates and the texture pages its own MTL
+        names (see module docstring)."""
+        _record("importModel", self.label)
+        face_count = max(1, _count_obj_faces(path))
+        mtl_path = os.path.splitext(path)[0] + ".mtl"
+        texture_paths = _mtl_texture_paths(mtl_path)
+        label = os.path.splitext(os.path.basename(path))[0]
+        model = _Model({"faces": face_count, "textures": max(1, len(texture_paths))}, label=label, chunk=self)
+        model._texture_paths = texture_paths
+        model.vertices = [_Vertex(Vector(list(coord))) for coord in _obj_vertex_coords(path)]
+        self.models.append(model)
+        if replace_asset or self.model is None:
+            self.model = model
+        return True
+
+    def decimateModel(self, face_count=200000, model=None, apply_to_selection=False, replace_asset=False,
+                      frames=None, progress=None):
+        """Shrink a model's face list to min(its own count, face_count); a no-op above that count."""
+        _record("decimateModel", self.label)
+        target = self._model_by_key(model) if model is not None else self.model
+        new_count = min(len(target.faces), face_count)
+        if replace_asset:
+            target.faces = [0] * new_count
+        else:
+            clone = _Model({"faces": new_count, "textures": len(target.textures)}, label="Decimated", chunk=self)
+            clone._texture_paths = list(target._texture_paths)
+            self.models.append(clone)
+
+    def buildUV(self, mapping_mode=None, page_count=1, texture_size=8192, pixel_size=0, camera=None,
+               progress=None):
+        """Record the UV request on chunk.model; the fake needs no real unwrap to serve exportModel."""
+        _record("buildUV", self.label)
+        if self.model is None:
+            raise RuntimeError(f"{self.label} has no model to build UV for")
+        self.model._uv_page_count, self.model._uv_texture_size = page_count, texture_size
+
+    def buildTexture(self, blending_mode=None, texture_size=8192, fill_holes=True, ghosting_filter=True,
+                     cameras=None, texture_type=None, source_data=None, source_asset=None,
+                     transfer_texture=True, workitem_size_cameras=20, max_workgroup_size=100,
+                     anti_aliasing=1, progress=None):
+        """Record where chunk.model's texture comes from, read by exportModel to build real pixels."""
+        _record("buildTexture", self.label)
+        if self.model is None:
+            raise RuntimeError(f"{self.label} has no model to texture")
+        if source_data == DataSource.ModelData and transfer_texture and source_asset is not None:
+            self.model._texture_source = ("transfer", self._model_by_key(source_asset))
+        else:
+            self.model._texture_source = ("photos", None)
+
+    def publishData(self, service=None, source_data=None, title="", description="", tags="", token="",
+                    is_private=False, is_draft=False, **_ignored):
+        """Record the call for a test to inspect (module-level LAST_PUBLISH_CALL); no live upload."""
+        _record("publishData", self.label)
+        global LAST_PUBLISH_CALL
+        LAST_PUBLISH_CALL = {"service": service, "source_data": source_data, "title": title,
+                             "description": description, "tags": tags, "token": token,
+                             "is_private": is_private, "is_draft": is_draft,
+                             "model_key": self.model.key if self.model else None}
+
+    def _sketchfab_texture_fill(self, target):
+        """(fill, channels, full_scale) exportModel writes for `target`'s texture page.
+
+        A "transfer" source copies the registered colour of the source model's own first
+        delivered page (optionally brightened by FAKE_MS_SKETCHFAB_SHIFT, simulating a drifted
+        bake); any other source (including "photos", the path the real Sketchfab copy must
+        never take) writes a fixed, obviously different fill, so a test that mistakenly built
+        from photos is caught by the same colour check that would catch it against real data.
+        """
+        kind, source = target._texture_source
+        if kind == "transfer" and source is not None and source._texture_paths:
+            base = _registered_images.get(source._texture_paths[0])
+            if base is None:
+                raise RuntimeError(f"cannot transfer texture: {source._texture_paths[0]} was never "
+                                   f"registered (see register_test_image)")
+            fill, channels, full_scale = base["fill"], base["channels"], base["full_scale"]
+            shift_label = os.environ.get("FAKE_MS_SKETCHFAB_SHIFT")
+            if shift_label == self.label:
+                bump = int(round(full_scale * SKETCHFAB_TEXTURE_SHIFT_FRACTION))
+                fill = tuple(min(full_scale, v + bump) for v in fill)
+            return fill, channels, full_scale
+        return (10, 10, 10), 3, 255
+
+    def exportModel(self, path, format=None, binary=True, texture_format=None, save_texture=True,
+                    save_uv=True, save_normals=True, save_colors=True, save_cameras=True,
+                    save_markers=True, model=None, progress=None):
         _record("exportModel", self.label)
         _report_progress("exportModel", self.label, progress, 0)
+        target = self._model_by_key(model) if model is not None else self.model
         stem = path[:-4]
         with open(path, "w", encoding="ascii") as handle:
-            handle.write("v 0 0 0\n" * 3 + "f 1 2 3\n")
+            if target._texture_source is not None:
+                # The sketchfab path only: a face count's worth of distinct, poorly-compressible
+                # lines, so a zip-size retry test can calibrate a real threshold between two face
+                # counts instead of guessing a compression ratio. Every other caller (unaffected:
+                # target._texture_source is None there) keeps the fixed one-triangle OBJ below,
+                # which existing space and content tests size against.
+                for index in range(max(1, len(target.faces))):
+                    handle.write(f"f {index} {(index * 2654435761) % 999999}\n")
+            else:
+                handle.write("v 0 0 0\n" * 3 + "f 1 2 3\n")
+        extension = TEXTURE_FORMAT_EXTENSIONS.get(texture_format, "tif")
+        names = [f"{os.path.basename(stem)}{page or ''}.{extension}" for page in range(len(target.textures))]
         with open(stem + ".mtl", "w", encoding="ascii") as handle:
             handle.write("newmtl m\n")
-        for page in range(len(self.model.textures)):
-            write_tiff(f"{stem}{page or ''}.tif", 8, 8, samples=3, tiled=False, bigtiff=False)
+            for name in names:
+                handle.write(f"map_Kd {name}\n")
+        for name in names:
+            texture_path = os.path.join(os.path.dirname(os.path.abspath(path)), name)
+            if target._texture_source is not None:
+                fill, channels, full_scale = self._sketchfab_texture_fill(target)
+                size = min(SKETCHFAB_PREVIEW_SIDE_PX, getattr(target, "_uv_texture_size", None) or
+                          SKETCHFAB_PREVIEW_SIDE_PX)
+                register_test_image(texture_path, size, size, fill, channels, full_scale)
+            else:
+                write_tiff(texture_path, 8, 8, samples=3, tiled=False, bigtiff=False)
         _report_progress("exportModel", self.label, progress, 100)
 
     def exportReport(self, path, title, description, font_size, page_numbers, include_system_info,
@@ -389,6 +748,18 @@ class Document:
         self.read_only = True
         self.chunks = []
         self.data = {}
+
+    def addChunk(self):
+        """A new, empty chunk (no model until importModel), appended to this document."""
+        chunk = Chunk({"label": f"Chunk {len(self.chunks) + 1}"}, self)
+        self.chunks.append(chunk)
+        return chunk
+
+    def remove(self, items):
+        """Remove chunks (or anything else already in self.chunks) from this document."""
+        for item in items:
+            if item in self.chunks:
+                self.chunks.remove(item)
 
     def open(self, path, read_only=True, ignore_lock=False):
         if not read_only and not ignore_lock and os.path.exists(_lock_path(path)):
@@ -445,6 +816,13 @@ class _Image:
 
     @classmethod
     def open(cls, path):
+        registered = _registered_images.get(path)
+        if registered is not None:
+            raw = _solid_raw(registered["width"], registered["height"], registered["fill"],
+                             registered["channels"], registered["full_scale"])
+            channels = "RGBA" if registered["channels"] == 4 else "RGB"
+            data_type = "U8" if registered["full_scale"] == 255 else "U16"
+            return cls(registered["width"], registered["height"], channels, data_type, raw)
         if not os.path.exists(path) or path not in _pictures:
             raise RuntimeError(f"cannot open {path}")
         picture = _pictures[path]

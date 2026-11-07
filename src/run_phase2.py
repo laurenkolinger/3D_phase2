@@ -58,6 +58,8 @@ import params as params_mod  # noqa: E402
 import progress_state  # noqa: E402
 import registry_client  # noqa: E402
 import run_state  # noqa: E402
+import sketchfab_copy  # noqa: E402
+import sketchfab_lookup  # noqa: E402
 import space_check  # noqa: E402
 import tally  # noqa: E402
 
@@ -428,6 +430,37 @@ def detect_metashape() -> str:
     raise Refusal("Metashape Pro was not found; set METASHAPE_PATH to its executable")
 
 
+def read_sketchfab_token(keyring_entry: str) -> str:
+    """The Sketchfab API token from the VICARIUS keyring (Admin, Open the keyring on the desktop).
+
+    Read only when sketchfab.enabled is true, and handed to the Metashape
+    child only through its environment (_sketchfab_env), never a command
+    line, a log line, or the plan JSON (Lauren's rule).
+
+    Raises:
+        Refusal: naming the keyring's own message, when the entry is
+            missing, blank, or the keyring file itself cannot be read.
+    """
+    metadata_dir = str(locations.vicarius_root() / "_METADATA")
+    if metadata_dir not in sys.path:
+        sys.path.insert(0, metadata_dir)
+    try:
+        import vicarius_keyring
+    except ImportError as exc:
+        raise Refusal(f"the VICARIUS keyring reader could not be imported from {metadata_dir}: {exc}") from exc
+    try:
+        return vicarius_keyring.secret(keyring_entry)
+    except vicarius_keyring.KeyringError:
+        # Review D5: vicarius_keyring parses the keyring file as YAML, so a malformed file's
+        # own error can carry PyYAML's snippet of the offending line, secret value included (a
+        # throwaway reproduction read "sketchfab_api_key: sf-REAL:SECRET: 0002" with a caret
+        # under it); this message, and every caller that says it (Voyager 2's own console and
+        # console log, the retroactive tool's refusal and publish.log), stays fixed and generic,
+        # and "from None" drops the original exception so it never reaches a traceback either.
+        raise Refusal(f"the keyring entry {keyring_entry!r} could not be read; open the keyring "
+                      f"(Admin, Open the keyring) and check it") from None
+
+
 def acquire_project_lock(folder: Path, what: str):
     """Take the exclusive flock on <folder>/.processing.lock that step 1 takes; keep the file open.
 
@@ -717,15 +750,38 @@ class Run:
         elif kind == "stopped":
             self.stop_reason = event["reason"]
 
+    def _sketchfab_env(self) -> dict:
+        """{SKETCHFAB_TOKEN_ENV: token} when sketchfab.enabled, else {}.
+
+        A token that cannot be read is never a reason to refuse the whole
+        Voyager 2 run (Lauren's ruling: a Sketchfab failure is a note, not
+        a failed survey): it is said once on the console and in the log,
+        and step_sketchfab's own "no token" note covers the rest.
+        """
+        settings = self.params["sketchfab"]
+        if not settings["enabled"]:
+            return {}
+        try:
+            return {sketchfab_copy.SKETCHFAB_TOKEN_ENV: read_sketchfab_token(settings["keyring_entry"])}
+        except Refusal as exc:
+            self.say(f"VOYAGER 2: the Sketchfab token could not be read ({exc}); the Sketchfab copy will "
+                     f"build and check but not publish")
+            return {}
+
     def run_child(self, metashape: str, plan: Path) -> int:
         """Launch Metashape on step2_export.py, copy its output to the console log, and act on its events."""
-        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", **self._sketchfab_env())
+        token = env.get(sketchfab_copy.SKETCHFAB_TOKEN_ENV)
         cmd = [metashape, "-r", str(EXPORT_SCRIPT), "-platform", "offscreen", str(plan)]
         self.say("Running: " + " ".join(cmd))
         child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                                  cwd=str(SRC_DIR), text=True, bufsize=1)
         for raw in child.stdout:
-            text = raw.rstrip("\n")
+            # Review D6: Metashape prints one line per call naming its own arguments, and
+            # publishData's own arguments include the token; redact it before the line is said
+            # (which also writes the console log that finish() copies into the output folder
+            # and, from there, the driver deposits on the Shelf).
+            text = sketchfab_copy.redact_token(raw.rstrip("\n"), token)
             self.say(text)
             event = events.parse(text)
             if event:
@@ -899,6 +955,9 @@ class Run:
         by_id = {r["readable_id"]: r for r in self.rows}
         self.output_gb = None if self.test else registry_client.tally_size_gb(str(self.output))
         for rid, result in results.items():
+            sketchfab_step = result.get("steps", {}).get("sketchfab")
+            if sketchfab_step:
+                self._resolve_sketchfab_link(rid, sketchfab_step)
             facts, links, units = tally.row_facts(result, reference, spread[rid], run)
             facts["edit_after_step1"] = self._edit_after_step1(by_id[rid], run["facts"]["psx_saved_at"])
             registry_client.facts(rid, facts, links=links, units=units)
@@ -906,6 +965,31 @@ class Run:
                 self._real_tally(rid, result, manifest_path, settings, analysis)
         self.tallied = True
         self.say(f"Step 3 complete: tallied {len(results)} timepoints into {self.output}")
+
+    def _resolve_sketchfab_link(self, readable_id: str, step: dict) -> None:
+        """Best-effort Sketchfab link lookup for a survey this turn published, mutating `step`
+        in place with sketchfab_uid and sketchfab_url on success: tally.row_facts, called right
+        after this for the same survey, reads them through the same sketchfab_copy.registry_facts
+        it already uses, so no other change is needed for a resolved link to reach the registry.
+
+        A failure is a note on the step, never raised: Metashape's own embedded Python has no
+        ssl module for an https:// call ("unknown url type: https", found running this feature
+        for real), which is why this runs here, in the ordinary Python that launched step 2's
+        Metashape child, only once that child has already exited, never holding a card for it.
+        """
+        if not step.get("published") or step.get("sketchfab_url"):
+            return
+        settings = self.params["sketchfab"]
+        try:
+            token = read_sketchfab_token(settings["keyring_entry"])
+            created_after = sketchfab_lookup.created_after_from_uploaded_at(step["sketchfab_uploaded_at"])
+            found = sketchfab_lookup.find_uploaded_model(token, readable_id, created_after=created_after)
+        except (Refusal, sketchfab_copy.SketchfabCopyError) as exc:
+            step["note"] = f"published, link pending: {exc}"
+            self.say(f"VOYAGER 2: the Sketchfab link for {readable_id} could not be confirmed ({exc})")
+            return
+        step["sketchfab_uid"] = found["uid"]
+        step["sketchfab_url"] = sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid=found["uid"])
 
     def _real_tally(self, rid: str, result: dict, manifest_path: Path, settings: str, analysis) -> None:
         """A real run's registry cells, step 2 snapshot, artifact log and per-product sidecars for one timepoint."""

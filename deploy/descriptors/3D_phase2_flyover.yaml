@@ -20,13 +20,13 @@ description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Me
   ease back to the exact start pose so the file loops. The camera is always above the reef; the model''s
   underside and back are never seen. When the
   model cannot be read, the DEM (3D_phase2_dem_rasters) draped with the orthomosaic (3D_phase2_orthomosaics)
-  stands in instead (ADR 0006), and the survey still gets a flyover with the same camera motion, never only
+  stands in instead (ADR 0009), and the survey still gets a flyover with the same camera motion, never only
   a still frame; "source" on the schema records which happened. Every frame carries a label bar: the site''s
   full name with its code, the transect number, the survey date when a VIGIL manifest for this transect
   already names one, and the TCRMP period in words ("2024 Annual", "2025 Post bleaching"); a scale bar in
   centimetres appears only while the camera is top-down, where ground distance is not distorted by
   perspective. Switched off by default (flyover.enabled false) until Lauren approves the trial look
-  (docs/adr/0006 in this module); a survey whose render fails for any reason (a missing interpreter or
+  (docs/adr/0009 in this module); a survey whose render fails for any reason (a missing interpreter or
   Blender executable, a subprocess failure or timeout, ffmpeg missing or failing) carries no flyover file
   and a note on the survey, never a failed timepoint.'
 module: 3D_phase2
@@ -87,7 +87,7 @@ schema:
     type: string
     description: Either "model" (the usual case, rendered from the delivered textured model) or
       "fallback_dem_ortho" (the model could not be read; rendered from the DEM draped with the
-      orthomosaic instead, ADR 0006). A "fallback_dem_ortho" render also carries a note on the survey
+      orthomosaic instead, ADR 0009). A "fallback_dem_ortho" render also carries a note on the survey
       saying why the model could not be read.
     constraints:
       enum: ["model", "fallback_dem_ortho"]

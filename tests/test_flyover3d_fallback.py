@@ -2,7 +2,7 @@
 Module: tests/test_flyover3d_fallback.py
 Purpose: src/flyover3d_fallback.py's heightfield OBJ builder: the one path
     flyover.py's 3D renderer falls back to when the delivered textured
-    model cannot be read (ADR 0006). Covers a real DEM and orthomosaic
+    model cannot be read (ADR 0009). Covers a real DEM and orthomosaic
     (tiny synthetic GeoTIFFs built with rasterio) producing a real,
     Blender-importable OBJ with its own texture, and the adversarial
     inputs named in the build brief: a missing or unreadable DEM, a DEM

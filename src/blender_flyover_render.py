@@ -512,6 +512,9 @@ def render_frames(occupancy_extent: tuple, z_top: float, terrain_profile: tuple,
     scene.cycles.device = "CPU"
     scene.cycles.use_denoising = False  # emission-only shading has no light-transport noise to clean
     scene.cycles.samples = samples
+    # Only the camera moves between frames, so Cycles keeps the synced scene between render calls:
+    # 0.47 s a full-size frame instead of 2.38 s on MRS_T1_2024ann, pixel-identical (2026-11-07).
+    scene.render.use_persistent_data = True
     scene.render.resolution_x = width
     scene.render.resolution_y = height
     scene.render.resolution_percentage = 100

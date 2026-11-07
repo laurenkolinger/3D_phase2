@@ -7,24 +7,29 @@ Purpose: The Metashape half of Voyager 2. Opens a transect's edited psx
     resolution orthomosaic (one BigTIFF, never blocks), the textured OBJ,
     the markers CSV, the Metashape report, the survey's one brightness and
     contrast correction applied to the texture pages and the orthomosaic in
-    place, and a preview cropped to the model and carrying that same
-    correction; then saves the Voyager 2 psx (the edited model and markers,
-    as Metashape itself holds them, uncorrected; the orthomosaic and DEM
-    assets only when psx.keep_ortho_and_dem is true) into the output
-    folder. It never writes the registry: every number goes into a
-    per-chunk result file and an event line that run_phase2.py (the
-    parent) turns into registry writes.
+    place, a Sketchfab-ready copy of the delivered, corrected model
+    (sketchfab.enabled; sketchfab_copy.py, built with Metashape's own
+    Python API, never Blender), and a preview cropped to the model and
+    carrying that same correction; then saves the Voyager 2 psx (the
+    edited model and markers, as Metashape itself holds them, uncorrected;
+    the orthomosaic and DEM assets only when psx.keep_ortho_and_dem is
+    true) into the output folder. It never writes the registry: every
+    number goes into a per-chunk result file and an event line that
+    run_phase2.py (the parent) turns into registry writes.
 Inputs: one argument, the plan JSON run_phase2.py writes (see load_plan):
     metashape -r step2_export.py -platform offscreen <plan.json>
 Outputs: the output folder's dems/, ortho/, models/, markers/, reports/,
-    previews/, colour/ and psx/ products; logs/step2_results/<id>.json per
-    chunk and _run_state.json for resume; event lines on stdout. Exit 0
-    when every chunk completed, 42 when paused at a chunk boundary, 3 when
-    refused before any work, 1 when any chunk failed or the disk ran short.
+    previews/, colour/, sketchfab/ and psx/ products; logs/step2_results/
+    <id>.json per chunk and _run_state.json for resume; event lines on
+    stdout. Exit 0 when every chunk completed, 42 when paused at a chunk
+    boundary, 3 when refused before any work, 1 when any chunk failed or
+    the disk ran short.
 
 Runs in Metashape's own Python 3.9: stdlib and this folder's pure
-modules; these never import anything else at module load. The colour
-correction's curve and statistics (texture_tone.py's tone_lut and
+modules; these never import anything else at module load. sketchfab_copy
+is one of them: its own colour check is pure Python with no numpy, so
+importing it here never needs more than this file already carries. The
+colour correction's curve and statistics (texture_tone.py's tone_lut and
 apply_tone, used here only for the small preview raster) need numpy,
 which Metashape's own Python carries, so _colour_backend imports numpy
 and texture_tone lazily, on first use, rather than at the top of this
@@ -58,6 +63,7 @@ import markers_out  # noqa: E402
 import measures  # noqa: E402
 import preview  # noqa: E402
 import raster_extent  # noqa: E402
+import sketchfab_copy  # noqa: E402
 import space_check  # noqa: E402
 import tiff_check  # noqa: E402
 from fileio import atomic_write_text  # noqa: E402
@@ -952,6 +958,38 @@ class Exporter:
                 "held_back": record.get("held_back"), "before": record.get("before"),
                 "seconds": round(now_s() - started, 1)}
 
+    def step_sketchfab(self, readable_id: str, model_export: dict) -> dict:
+        """Build and, unless told not to, publish one survey's Sketchfab-ready copy.
+
+        Lauren's ruling: this is built with Metashape's own Python API, never Blender, and
+        the colour correction (already applied in place to the delivered OBJ's texture pages
+        by step_colour_correction, which always runs first) must survive the copy exactly;
+        sketchfab_copy.run_sketchfab_copy's own colour check confirms that on every survey
+        before anything is zipped or published. A nice-to-have, the same guarantee
+        step_flyover keeps: this method never raises ChunkFailed, so a copy that is switched
+        off, whose colour check fails, whose zip never fits sketchfab.max_upload_mb, or whose
+        publish is refused only ever costs the survey a note, never the turn.
+        sketchfab_copy.py adds its own temporary chunk to this document for the work and
+        removes it again before returning (its own `finally`), so nothing it does changes
+        what save_working_copy() saves afterwards.
+
+        Parameters:
+            model_export: step_model's own result record, read for the delivered OBJ's path.
+
+        Returns:
+            sketchfab_copy.run_sketchfab_copy's own result dict (see its docstring).
+        """
+        settings = self.params["sketchfab"]
+        plan = {"readable_id": readable_id, "obj_path": model_export.get("path"), "output_folder": self.out,
+                "settings": settings, "publish": True, "title": readable_id,
+                "description": f"A TCRMP 3D reef survey, {readable_id}, built by VICARIUS Voyager 2.",
+                "tags": settings["tags"]}
+        try:
+            return sketchfab_copy.run_sketchfab_copy(self.ms, self.doc, plan)
+        except Exception as exc:  # silent-ok: a Sketchfab copy failure is a note, never a ChunkFailed (Lauren's ruling)
+            return {"enabled": settings.get("enabled", False), "published": False, "files": {},
+                    "note": f"the Sketchfab copy of {readable_id} failed unexpectedly ({type(exc).__name__}): {exc}"}
+
     def step_markers(self, readable_id: str, chunk, ortho) -> dict:
         """Write the markers CSV: chunk and world coordinates, and orthomosaic pixels from its world file."""
         matrix = chunk.transform.matrix
@@ -1240,12 +1278,14 @@ class Exporter:
 
         The order: the DEM, then the colour products (the orthomosaic and
         the textured model), then the one colour correction every survey
-        gets, then everything that reads the colour products (the
-        markers, the reports, the preview, and last the flyover video when
+        gets, then the Sketchfab copy (sketchfab.enabled), built from the
+        delivered OBJ only after its texture pages carry that correction,
+        then everything else that reads the colour products (the markers,
+        the reports, the preview, and last the flyover video when
         flyover.enabled is true), so the correction finishes before
-        anything downstream sees the files it rewrites. The flyover step
-        is skipped entirely, not merely a no-op, when it is off: no
-        run_step call, no stage event, no note.
+        anything downstream sees the files it rewrites. The flyover and
+        the Sketchfab copy are each skipped entirely, not merely a no-op,
+        when switched off: no run_step call, no stage event, no note.
         """
         result = self.load_result(readable_id)
         if mode == "fresh":
@@ -1263,9 +1303,18 @@ class Exporter:
             result["notes"].append(missing)
         else:
             ortho = self.run_step(result, "ortho", readable_id, lambda: self.step_ortho(readable_id, chunk, mode), mode)
-        self.run_step(result, "model_export", readable_id, lambda: self.step_model(readable_id, chunk), mode)
+        model_export = self.run_step(result, "model_export", readable_id, lambda: self.step_model(readable_id, chunk),
+                                     mode)
         colour = self.run_step(result, "colour_correction", readable_id,
                                lambda: self.step_colour_correction(readable_id, ortho, result), mode)
+        if self.params["sketchfab"]["enabled"]:
+            # Guarded here, not only inside step_sketchfab, for the same reason the flyover guard
+            # below is: run_step always announces a "stage" event before calling its function, so
+            # calling it at all while the setting is off would put a "sketchfab" stage on every
+            # real survey's registry row forever. With the setting off a turn must be
+            # indistinguishable from one that never had this step.
+            self.run_step(result, "sketchfab", readable_id, lambda: self.step_sketchfab(readable_id, model_export),
+                         mode)
         self.run_step(result, "markers", readable_id, lambda: self.step_markers(readable_id, chunk, ortho), mode)
         self.run_step(result, "report", readable_id, lambda: self.step_report(readable_id, chunk, ortho), mode)
         self.run_step(result, "manual_edit_report", readable_id, lambda: self.step_manual_edit_report(readable_id), mode,

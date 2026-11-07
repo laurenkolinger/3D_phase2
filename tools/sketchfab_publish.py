@@ -83,8 +83,6 @@ SSH_USER_DEFAULT = "driver_svc"
 SSH_IDENTITY_ENV = "SKETCHFAB_SSH_IDENTITY"
 SSH_IDENTITY_DEFAULT = str(Path.home() / ".ssh" / "driver_svc_ed25519")
 SHELF_FETCH_TIMEOUT_S = 3600
-VICARIUS_ROOT_ENV = "VICARIUS_ROOT"
-DEFAULT_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
 
 
 class ToolRefusal(RuntimeError):
@@ -111,20 +109,19 @@ def sketchfab_output_root() -> Path:
 def read_sketchfab_token(keyring_entry: str) -> str:
     """The Sketchfab API token from the VICARIUS keyring; read only when actually publishing.
 
+    Reuses run_phase2.read_sketchfab_token (the live Voyager 2 step needs
+    the identical read before it ever touches a Metashape child's
+    environment), translating its Refusal into this tool's own
+    ToolRefusal so a caller here only ever has one exception type to
+    catch.
+
     Raises:
         ToolRefusal: naming the keyring's own message when the entry is missing, blank, or the
             keyring file itself cannot be read.
     """
-    metadata_dir = os.path.join(os.environ.get(VICARIUS_ROOT_ENV) or DEFAULT_VICARIUS_ROOT, "_METADATA")
-    if metadata_dir not in sys.path:
-        sys.path.insert(0, metadata_dir)
     try:
-        import vicarius_keyring
-    except ImportError as exc:
-        raise ToolRefusal(f"the VICARIUS keyring reader could not be imported from {metadata_dir}: {exc}") from exc
-    try:
-        return vicarius_keyring.secret(keyring_entry)
-    except vicarius_keyring.KeyringError as exc:
+        return run_phase2.read_sketchfab_token(keyring_entry)
+    except run_phase2.Refusal as exc:
         raise ToolRefusal(str(exc)) from exc
 
 

@@ -58,6 +58,7 @@ import params as params_mod  # noqa: E402
 import progress_state  # noqa: E402
 import registry_client  # noqa: E402
 import run_state  # noqa: E402
+import sketchfab_copy  # noqa: E402
 import space_check  # noqa: E402
 import tally  # noqa: E402
 
@@ -428,6 +429,30 @@ def detect_metashape() -> str:
     raise Refusal("Metashape Pro was not found; set METASHAPE_PATH to its executable")
 
 
+def read_sketchfab_token(keyring_entry: str) -> str:
+    """The Sketchfab API token from the VICARIUS keyring (Admin, Open the keyring on the desktop).
+
+    Read only when sketchfab.enabled is true, and handed to the Metashape
+    child only through its environment (_sketchfab_env), never a command
+    line, a log line, or the plan JSON (Lauren's rule).
+
+    Raises:
+        Refusal: naming the keyring's own message, when the entry is
+            missing, blank, or the keyring file itself cannot be read.
+    """
+    metadata_dir = str(locations.vicarius_root() / "_METADATA")
+    if metadata_dir not in sys.path:
+        sys.path.insert(0, metadata_dir)
+    try:
+        import vicarius_keyring
+    except ImportError as exc:
+        raise Refusal(f"the VICARIUS keyring reader could not be imported from {metadata_dir}: {exc}") from exc
+    try:
+        return vicarius_keyring.secret(keyring_entry)
+    except vicarius_keyring.KeyringError as exc:
+        raise Refusal(str(exc)) from exc
+
+
 def acquire_project_lock(folder: Path, what: str):
     """Take the exclusive flock on <folder>/.processing.lock that step 1 takes; keep the file open.
 
@@ -717,9 +742,27 @@ class Run:
         elif kind == "stopped":
             self.stop_reason = event["reason"]
 
+    def _sketchfab_env(self) -> dict:
+        """{SKETCHFAB_TOKEN_ENV: token} when sketchfab.enabled, else {}.
+
+        A token that cannot be read is never a reason to refuse the whole
+        Voyager 2 run (Lauren's ruling: a Sketchfab failure is a note, not
+        a failed survey): it is said once on the console and in the log,
+        and step_sketchfab's own "no token" note covers the rest.
+        """
+        settings = self.params["sketchfab"]
+        if not settings["enabled"]:
+            return {}
+        try:
+            return {sketchfab_copy.SKETCHFAB_TOKEN_ENV: read_sketchfab_token(settings["keyring_entry"])}
+        except Refusal as exc:
+            self.say(f"VOYAGER 2: the Sketchfab token could not be read ({exc}); the Sketchfab copy will "
+                     f"build and check but not publish")
+            return {}
+
     def run_child(self, metashape: str, plan: Path) -> int:
         """Launch Metashape on step2_export.py, copy its output to the console log, and act on its events."""
-        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", **self._sketchfab_env())
         cmd = [metashape, "-r", str(EXPORT_SCRIPT), "-platform", "offscreen", str(plan)]
         self.say("Running: " + " ".join(cmd))
         child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,

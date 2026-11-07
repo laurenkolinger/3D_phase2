@@ -1000,11 +1000,12 @@ def build_flyover(model: Optional[str], dem: Optional[str], ortho: Optional[str]
                   height: Optional[int] = None, decimate_target_faces: Optional[int] = None,
                   samples: Optional[int] = None, frame_step: int = 1,
                   threads: Optional[int] = None, nice: Optional[int] = BLENDER_NICE_DEFAULT,
-                  nice_bin: str = NICE_BIN_DEFAULT) -> dict:
+                  nice_bin: str = NICE_BIN_DEFAULT,
+                  diver_altitude_m: float = flyover3d_path.DEFAULT_DIVER_ALTITUDE_M) -> dict:
     """Render one survey's flyover; never raises, so its caller is always a subprocess this script
     controls to the end. `work_root`, `width`, `height`, `decimate_target_faces`, `samples`,
-    `frame_step`, `threads`, `nice` and `nice_bin` are passed straight through to render_video
-    (see its own docstring).
+    `frame_step`, `threads`, `nice`, `nice_bin` and `diver_altitude_m` are passed straight through
+    to render_video (see its own docstring).
 
     Returns:
         {"path", "frames", "fps", "width_px", "height_px", "seconds",
@@ -1017,7 +1018,8 @@ def build_flyover(model: Optional[str], dem: Optional[str], ortho: Optional[str]
         manifest_path = Path(manifest) if manifest else None
         text = label_line(readable_id, site_names, manifest_path)
         stats = render_video(model, dem, ortho, out, text, blender, ffmpeg, timeout_s, work_root, width,
-                             height, decimate_target_faces, samples, frame_step, threads, nice, nice_bin)
+                             height, decimate_target_faces, samples, frame_step, threads, nice, nice_bin,
+                             diver_altitude_m)
         return {"path": str(out), **stats}
     except FlyoverError as exc:
         return {"error": str(exc)}
@@ -1066,6 +1068,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--nice", type=int, default=BLENDER_NICE_DEFAULT, help=f"Runs Blender under "
                                                                             f"`nice -n <value>` ({BLENDER_NICE_DEFAULT}, the default); pass 0 for no niceness change, "
                                                                             "or a negative value only with the privilege to raise priority.")
+    parser.add_argument("--diver-altitude-m", type=float, default=flyover3d_path.DEFAULT_DIVER_ALTITUDE_M,
+                        help="The real survey diver's own altitude above the reef during the original "
+                             f"dive, metres; the traverse beat flies at this height (default "
+                             f"{flyover3d_path.DEFAULT_DIVER_ALTITUDE_M}, used only when the caller does "
+                             "not know the survey's own real value).")
     return parser
 
 
@@ -1075,7 +1082,8 @@ def main(argv=None) -> int:
     result = build_flyover(args.model, args.dem, args.ortho, args.out, args.readable_id, args.site_table,
                            args.manifest, args.blender, args.ffmpeg, args.timeout_s, args.work_root,
                            args.width, args.height, args.decimate_target_faces, args.samples,
-                           args.frame_step, args.threads, args.nice)
+                           args.frame_step, args.threads, args.nice, NICE_BIN_DEFAULT,
+                           args.diver_altitude_m)
     result_path = Path(args.result_json)
     try:
         result_path.parent.mkdir(parents=True, exist_ok=True)

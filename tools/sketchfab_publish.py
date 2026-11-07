@@ -157,22 +157,30 @@ def fetch_model_folder_from_shelf(host: str, remote_output: str, readable_id: st
                           f"{done.returncode}): {(done.stderr or '').strip()[:400]}")
 
 
-def resolve_model_folder(row: dict, readable_id: str, fetch_root: Path, ssh_run=None) -> Path:
+def resolve_model_folder(row: dict, readable_id: str, fetch_root: Path, ssh_run=None,
+                         stage_root: Optional[Path] = None) -> Path:
     """The local folder holding <readable_id>.obj, its .mtl and texture pages.
 
-    Already on local staging when the row's output_location is a local
-    path whose models/<readable_id>/ still exists there; otherwise, when
-    output_location is a Shelf path (host:/...), pulled from there into
-    `fetch_root`/<readable_id>/_fetched_model/ (once; a later call with
-    the same fetch_root reuses it rather than pulling again).
+    Checked in this order: any batch_v2_*/turn*/<SITE>_<T#>_3doutput/models/<readable_id>/ still on
+    the Voyager 2 stage (newest batch first), because the registry's own output_location is
+    updated to the Shelf path at deposit time, often well before the local copy is actually
+    cleared, so that field alone cannot say whether a usable local copy still exists; then
+    output_location itself when it is still a local path (not yet deposited); then, when
+    output_location is a Shelf path (host:/...), a fetch from there into
+    `fetch_root`/<readable_id>/_fetched_model/ (once; a later call with the same fetch_root reuses
+    it rather than pulling again).
 
     Raises:
-        ToolRefusal: no output_location recorded, or neither a usable
-            local folder nor a Shelf path is available.
+        ToolRefusal: no output_location recorded, or neither a usable local folder nor a Shelf
+            path is available.
     """
+    local = find_on_voyager2_stage(readable_id, row.get("site", ""), row.get("transect", ""), stage_root)
+    if local is not None:
+        return local
     location = (row.get("output_location") or "").strip()
     if not location:
-        raise ToolRefusal(f"{readable_id}: the registry records no output_location; cannot find its model folder")
+        raise ToolRefusal(f"{readable_id}: the registry records no output_location, and no local copy "
+                          f"of it is on the Voyager 2 stage; cannot find its model folder")
     if not run_phase2.SHELF_STRING.match(location):
         local = Path(location) / "models" / readable_id
         if local.is_dir():
@@ -186,13 +194,36 @@ def resolve_model_folder(row: dict, readable_id: str, fetch_root: Path, ssh_run=
     return dest
 
 
+def find_on_voyager2_stage(readable_id: str, site: str, transect: str,
+                          stage_root: Optional[Path] = None) -> Optional[Path]:
+    """The newest batch_v2_*/turn*/<SITE>_<T#>_3doutput/models/<readable_id>/ still on the Voyager 2
+    stage that actually holds the delivered OBJ, or None when no site and transect are known
+    (an empty glob is never attempted) or none is found there.
+
+    Parameters:
+        stage_root: locations.stage_root() by default; tests pass a stand-in.
+    """
+    if not site or not transect:
+        return None
+    stage_root = stage_root or locations.stage_root()
+    if not stage_root.is_dir():
+        return None
+    pattern = f"batch_v2_*/turn*/{site.upper()}_{transect.upper()}_3doutput/models/{readable_id}"
+    candidates = [p for p in stage_root.glob(pattern) if (p / f"{readable_id}.obj").is_file()]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.relative_to(stage_root).parts[0])
+
+
 def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dry_run: bool,
-                   timeout_s: float, ssh_run=None, run=None) -> dict:
+                   timeout_s: float, ssh_run=None, run=None, stage_root: Optional[Path] = None) -> dict:
     """Build, and (unless dry_run) publish, one survey's Sketchfab copy; never raises.
 
     Parameters:
         ssh_run: the Shelf-fetch command runner (tests pass a stand-in).
         run: the Metashape subprocess runner; None means subprocess.run (tests pass a stand-in).
+        stage_root: the Voyager 2 stage to search for a local copy before trying the Shelf;
+            locations.stage_root() by default (tests pass a stand-in).
 
     Returns:
         {"readable_id", "status" ("published", "built_not_published",
@@ -222,7 +253,7 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
                 log(f"skipped: already published at {already}")
                 return record
         log("resolving the delivered model folder")
-        model_folder = resolve_model_folder(row, readable_id, output_root, ssh_run=ssh_run)
+        model_folder = resolve_model_folder(row, readable_id, output_root, ssh_run=ssh_run, stage_root=stage_root)
         obj_path = model_folder / f"{readable_id}.obj"
         if not obj_path.is_file():
             raise ToolRefusal(f"{readable_id}: no {obj_path}")

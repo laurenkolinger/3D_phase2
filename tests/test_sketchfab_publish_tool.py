@@ -113,6 +113,62 @@ def test_resolve_model_folder_fetches_from_the_shelf_when_output_location_is_rem
     assert "models/" + READABLE_ID in " ".join(captured["command"])
 
 
+def test_find_on_voyager2_stage_without_site_or_transect_is_none(tmp_path):
+    assert sp.find_on_voyager2_stage(READABLE_ID, "", "T1", stage_root=tmp_path) is None
+    assert sp.find_on_voyager2_stage(READABLE_ID, "MRS", "", stage_root=tmp_path) is None
+
+
+def test_find_on_voyager2_stage_with_no_matching_folder_is_none(tmp_path):
+    assert sp.find_on_voyager2_stage(READABLE_ID, "MRS", "T1", stage_root=tmp_path) is None
+
+
+def test_find_on_voyager2_stage_finds_the_model_folder(tmp_path):
+    model_dir = (tmp_path / "batch_v2_20261103-212345" / "turn001" / "MRS_T1_3doutput" / "models" / READABLE_ID)
+    model_dir.mkdir(parents=True)
+    (model_dir / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+
+    found = sp.find_on_voyager2_stage(READABLE_ID, "mrs", "t1", stage_root=tmp_path)
+
+    assert found == model_dir
+
+
+def test_find_on_voyager2_stage_ignores_a_batch_folder_missing_the_obj(tmp_path):
+    empty = tmp_path / "batch_v2_20261103-212345" / "turn001" / "MRS_T1_3doutput" / "models" / READABLE_ID
+    empty.mkdir(parents=True)  # no .obj written: a stale or partial folder
+
+    assert sp.find_on_voyager2_stage(READABLE_ID, "MRS", "T1", stage_root=tmp_path) is None
+
+
+def test_find_on_voyager2_stage_prefers_the_newest_batch(tmp_path):
+    older = tmp_path / "batch_v2_20260101-000000" / "turn001" / "MRS_T1_3doutput" / "models" / READABLE_ID
+    newer = tmp_path / "batch_v2_20261103-212345" / "turn001" / "MRS_T1_3doutput" / "models" / READABLE_ID
+    for folder in (older, newer):
+        folder.mkdir(parents=True)
+        (folder / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+
+    assert sp.find_on_voyager2_stage(READABLE_ID, "MRS", "T1", stage_root=tmp_path) == newer
+
+
+def test_resolve_model_folder_prefers_a_local_stage_copy_over_a_shelf_output_location(tmp_path):
+    """The real-world case this fix was for: the registry's output_location is already a Shelf
+    path (updated at deposit time) while the local copy is still on the Voyager 2 stage,
+    uncleared; resolve_model_folder must use the local copy and never touch the (stubbed, and in
+    this test asserted-unreached) Shelf."""
+    stage = tmp_path / "stage"
+    model_dir = stage / "batch_v2_20261103-212345" / "turn001" / "MRS_T1_3doutput" / "models" / READABLE_ID
+    model_dir.mkdir(parents=True)
+    (model_dir / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    row = {"site": "MRS", "transect": "T1", "output_location": "146.226.147.140:/volume6/driver_deposits/x"}
+
+    def must_not_fetch(*_a, **_k):
+        raise AssertionError("the Shelf must not be reached when a local copy is on the stage")
+
+    found = sp.resolve_model_folder(row, READABLE_ID, tmp_path / "fetch_root", ssh_run=must_not_fetch,
+                                    stage_root=stage)
+
+    assert found == model_dir
+
+
 def test_resolve_model_folder_does_not_fetch_twice(tmp_path):
     calls = []
 

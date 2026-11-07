@@ -721,6 +721,32 @@ class TestNoHaltBetweenTheDescentAndTheTraverse:
             "below the floor: this regression guard has stopped meaning anything")
 
 
+class TestRound14OrbitLengthening:
+    """Round 14, the coordinator (relaying Lauren, watching the real v3 render): "that last
+    orbit, slow it down about 15 percent... Lengthen the orbit beat by 15 percent (base 12 s to
+    13.8 s), leaving every other beat, the no-unwind return and every cap as they are. The loop
+    goes to about 75.7 s; that is accepted." """
+
+    def test_orbit_around_s_is_lengthened_by_exactly_15_percent(self):
+        assert fp.ORBIT_AROUND_S == pytest.approx(13.8 / fp.SPEED_UP_FACTOR)
+        assert fp.ORBIT_AROUND_S == pytest.approx((12.0 / fp.SPEED_UP_FACTOR) * 1.15)
+
+    def test_every_other_beat_is_unchanged_from_round_13(self):
+        assert fp.TOPDOWN_START_S == pytest.approx(4.0 / fp.SPEED_UP_FACTOR)
+        assert fp.ORBIT_DOWN_S == pytest.approx(10.5 / fp.SPEED_UP_FACTOR)
+        assert fp.TRAVERSE_S == pytest.approx(20.0 / fp.SPEED_UP_FACTOR)
+        assert fp.FLY_UP_S == pytest.approx(8.0 / fp.SPEED_UP_FACTOR)
+        assert fp.TOPDOWN_PASS_S == pytest.approx(10.5 / fp.SPEED_UP_FACTOR)
+        assert fp.ZOOM_RETURN_S == pytest.approx(16.5 / fp.SPEED_UP_FACTOR)
+        assert fp.LATE_ZOOM_RETURN_FRACTION == pytest.approx(0.15)
+        assert fp.ORBIT_SWEEP_DEG_MAGNITUDE == pytest.approx(335.0)
+
+    def test_the_loop_lengthens_to_about_75_point_7_seconds_and_is_accepted(self):
+        assert fp.TOTAL_DURATION_S == pytest.approx(75.7, abs=0.05), (
+            f"TOTAL_DURATION_S ({fp.TOTAL_DURATION_S:.3f} s) no longer matches the coordinator's "
+            "own accepted figure of about 75.7 s")
+
+
 class TestZoomReturnEndsGentlyNotWithASpin:
     """Round 13, the coordinator (relaying Lauren): "the return to the main view is awkward and
     too fast... a less chaotic last twirl... The zoom return then changes position, height and

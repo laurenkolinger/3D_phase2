@@ -60,15 +60,22 @@ SPEED_UP_FACTOR = 1.1
 # second pass (5), Lauren's own first-named sources, and from the descent (2) and the hold (1),
 # her own follow-up ("the hold itself if it reads long"). The traverse (3) and the climb (4) are
 # untouched: Lauren's own complaint was about the ending alone ("flyover is pretty perfect").
-# Every beat's own base seconds, old -> new: hold 5 -> 4, descent 13 -> 10.5, traverse 20 -> 20,
-# climb 8 -> 8, pass 13 -> 10.5, orbit 13 -> 12, zoom return 8 -> 16.5 (sum 80 -> 81.5, so
-# TOTAL_DURATION_S moves from about 72.7 to about 74.1 s, inside Lauren's own 72 to 75 s window).
+# Round 14, Lauren, watching the real v3 render: "that last orbit, slow it down about 15 percent."
+# ORBIT_AROUND_S alone grows another 15 percent (12 -> 13.8 base seconds); every other beat, the
+# zoom return's own no-unwind mechanism and every smoothness cap stay exactly as round 13 left
+# them. Every beat's own base seconds, round 12 -> round 13 -> round 14: hold 5 -> 4 -> 4, descent
+# 13 -> 10.5 -> 10.5, traverse 20 -> 20 -> 20, climb 8 -> 8 -> 8, pass 13 -> 10.5 -> 10.5, orbit
+# 13 -> 12 -> 13.8, zoom return 8 -> 16.5 -> 16.5 (sum 80 -> 81.5 -> 83.3, so TOTAL_DURATION_S
+# moves from about 74.1 to about 75.7 s; past Lauren's own round-13 72 to 75 s window, and
+# accepted explicitly this round, not silently).
 TOPDOWN_START_S = 4.0 / SPEED_UP_FACTOR     # (1) hold on the whole model, top-down
 ORBIT_DOWN_S = 10.5 / SPEED_UP_FACTOR       # (2) descend to the end-on view
 TRAVERSE_S = 20.0 / SPEED_UP_FACTOR         # (3) fly the model's full length at diver altitude
 FLY_UP_S = 8.0 / SPEED_UP_FACTOR            # (4) rise from the traverse back to a top-down pose
 TOPDOWN_PASS_S = 10.5 / SPEED_UP_FACTOR     # (5) a second top-down pass back along the length
-ORBIT_AROUND_S = 12.0 / SPEED_UP_FACTOR     # (6) one full orbit, oblique, looking down
+ORBIT_AROUND_S = 13.8 / SPEED_UP_FACTOR     # (6) one full orbit, oblique, looking down: round 14,
+                                            # 12.0 base seconds * 1.15 ("slow it down about 15
+                                            # percent"), exactly 13.8
 ZOOM_RETURN_S = 16.5 / SPEED_UP_FACTOR      # (7) zoom out and ease back to the start pose: 15.0
                                             # s, matching the coordinator's own "last 15 s" test
                                             # window exactly, so that window and "the zoom
@@ -77,7 +84,7 @@ ZOOM_RETURN_S = 16.5 / SPEED_UP_FACTOR      # (7) zoom out and ease back to the 
                                             # matters: all of it, not just part, now carries the
                                             # yaw undo the orbit's own full turn leaves behind)
 TOTAL_DURATION_S = (TOPDOWN_START_S + ORBIT_DOWN_S + TRAVERSE_S + FLY_UP_S + TOPDOWN_PASS_S
-                    + ORBIT_AROUND_S + ZOOM_RETURN_S)  # about 74.1s, round 13 (was about 72.7s)
+                    + ORBIT_AROUND_S + ZOOM_RETURN_S)  # about 75.7s, round 14 (was about 74.1s)
 FPS = 30
 TOTAL_FRAMES = round(TOTAL_DURATION_S * FPS)
 FLIGHT_DURATION_S = TOTAL_DURATION_S - TOPDOWN_START_S  # the periodic spline's own period: the

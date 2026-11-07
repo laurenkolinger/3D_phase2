@@ -419,6 +419,10 @@ RENDER_FRAMING_MARGIN = 1.3          # 30% padding so the model never touches a 
 # photogrammetry mesh's extent is never held by an isolated spike only a sparse few vertices
 # could hold; this many evenly spaced samples finds the same extent a full scan would.
 BOUNDS_SAMPLE_TARGET = 20000
+# Model.transform's own rotation, compared against the identity matrix entry by entry (real
+# surveys hold exact float64 translations with no rounding at all, so a generous tolerance
+# still refuses an actual rotation or scale, never a real recentring transform).
+ROTATION_IDENTITY_TOLERANCE = 1e-6
 # Lauren's tolerance for a per-pixel mean absolute difference (review's own named limit,
 # justified from its own reproduction numbers): two real surveys this check replaces a false
 # refusal for (MRS_T1_2024ann and MRS_T1_2025_pbl) rendered to a mean absolute difference of
@@ -470,23 +474,49 @@ def _vnormalize(a: tuple, where: str) -> tuple:
     return (a[0] / length, a[1] / length, a[2] / length)
 
 
+def _is_identity_rotation(rotation, tolerance: float) -> bool:
+    """True when rotation, a 3 by 3 Metashape Matrix, is the identity within tolerance per entry."""
+    for i in range(3):
+        row = rotation.row(i)
+        for j in range(3):
+            if abs(row[j] - (1.0 if i == j else 0.0)) > tolerance:
+                return False
+    return True
+
+
 def _model_bounds(model) -> tuple:
     """((min_x, min_y, min_z), (max_x, max_y, max_z)) of model's vertices, world axes.
 
     A stride-sampled scan (BOUNDS_SAMPLE_TARGET), not a full one: see its own comment.
 
+    Review (the colour check refusing every BPT_T1 survey, T20261107 incident): Model.vertices[i].coord
+    is Metashape's own precision-safe LOCAL storage, vertex 0 always at the local origin, not the frame
+    Model.renderImage's camera transform expects; model.transform corrects it back. Confirmed by
+    introspection against two real surveys: MRS_T1_2024ann's model.transform translates by (-4.78, 2.69,
+    -0.43), BPT_T1_2025_pbl's by (-65.44, 3.39, 9.87), in both cases exactly that survey's own raw OBJ
+    coordinate of its first vertex. Skipping this correction left MRS_T1 (a small offset against its own
+    span) rendering close enough to pass the gate by coincidence, and BPT_T1 (an offset far larger than
+    the camera's own framing distance) rendering nothing at all: "no pixel is valid in both A's and B's
+    render" on every view, for every BPT_T1 survey in the batch.
+
     Raises:
-        SketchfabCopyError: when the model has no vertex to measure.
+        SketchfabCopyError: when the model has no vertex to measure, or its own transform rotates or
+            scales rather than only translating (_render_views's world axes are plain x, y, z unit
+            vectors, correct only when local and world share the same rotation).
     """
     count = len(model.vertices)
     if count == 0:
         raise SketchfabCopyError("the model has no vertex to compute a bounding box from")
+    transform = model.transform
+    if not _is_identity_rotation(transform.rotation(), ROTATION_IDENTITY_TOLERANCE):
+        raise SketchfabCopyError("the model's own transform rotates or scales; _render_views's world "
+                                  "axes assume it only translates (Metashape's own recentring on import)")
     stride = max(1, count // BOUNDS_SAMPLE_TARGET)
     min_x = min_y = min_z = None
     max_x = max_y = max_z = None
     for index in range(0, count, stride):
-        coord = model.vertices[index].coord
-        x, y, z = coord.x, coord.y, coord.z
+        world = transform.mulp(model.vertices[index].coord)
+        x, y, z = world.x, world.y, world.z
         min_x = x if min_x is None else min(min_x, x)
         max_x = x if max_x is None else max(max_x, x)
         min_y = y if min_y is None else min(min_y, y)
@@ -564,23 +594,32 @@ def _render_view_image(ms, model, view: dict):
 def paired_render_histograms(a_raw: bytes, b_raw: bytes, width: int, height: int, a_channels: int,
                              b_channels: int, full_scale: int, where: str) -> dict:
     """Per-channel histograms of A's and B's render, one pair of values per pixel counted only
-    where both are non-background (each side's own last band, its own render alpha, is > 0 in
-    both; render_views's own padding around the model, and any hole in it, reads 0 there on both
-    sides, so it is excluded from both, never compared), plus the summed per-pixel mean absolute
-    difference (averaged over the three colour channels, then over every valid pixel) the
-    review's own MAD_TOLERANCE_LEVELS gates.
+    where both are non-background, plus the summed per-pixel mean absolute difference (averaged
+    over the three colour channels, then over every valid pixel) the review's own
+    MAD_TOLERANCE_LEVELS gates.
+
+    Coverage must never depend on the source texture's own band count (review, the colour check
+    refusing every BPT_T1 survey: its delivered texture is 3-band RGB with no native alpha, unlike
+    MRS_T1's 4-band one, and Model.renderImage's own add_alpha, requested for both regardless,
+    still cannot promote a coverage band the texture never carried). Each side is read
+    independently, exactly as page_histograms's own older, texel-based check already reads a
+    page: a side with at least ALPHA_SAMPLES bands reads its own last one as alpha, present when
+    over 0; a side with exactly COLOUR_SAMPLES bands and no alpha at all instead falls back to a
+    background test, present when red, green or blue is over background_threshold. A render
+    showing nothing at all (the T20261107 incident's real cause, fixed in _model_bounds) reads
+    identically either way: still no valid pixel, never a false pass.
 
     Parameters:
         a_raw, b_raw: A.renderImage(...).tostring() and B's own, the same view's camera and
             calibration having rendered both, so they are pixel-aligned; no resampling or
             registration step is needed.
-        a_channels, b_channels: each render's own band count, at least 4 (colour, then alpha),
-            but not always equal between the two: a freshly rebaked texture can carry its own
-            extra band ahead of the render's own add_alpha one (a real survey's B came back
-            5-band against A's 4; Model.renderImage's add_alpha adds one band on top of
-            whatever the model's own texture already carries, not always a fixed RGBA). Each
-            side's own last band is read as its own alpha, the first three as red, green, blue,
-            whatever the total band count is.
+        a_channels, b_channels: each render's own band count, at least COLOUR_SAMPLES, but not
+            always equal between the two: a freshly rebaked texture can carry its own extra band
+            ahead of the render's own add_alpha one (a real survey's B came back 5-band against
+            A's 4; Model.renderImage's add_alpha adds one band on top of whatever the model's own
+            texture already carries, not always a fixed RGBA), and a texture with no native alpha
+            at all can render at exactly COLOUR_SAMPLES (see above). Each side's own last band is
+            read as its own alpha whenever it has one, the first three always red, green, blue.
 
     Returns:
         {"full_scale", "valid", "a": {"full_scale", "total", "valid", "r", "g", "b"},
@@ -588,15 +627,15 @@ def paired_render_histograms(a_raw: bytes, b_raw: bytes, width: int, height: int
         unchanged), "mad_sum"}.
 
     Raises:
-        SketchfabCopyError: for an unsupported full_scale, a channel count under 4 on either
-            side, or a buffer whose length does not match width, height, its own channel count
-            and full_scale.
+        SketchfabCopyError: for an unsupported full_scale, a channel count under COLOUR_SAMPLES
+            on either side, or a buffer whose length does not match width, height, its own
+            channel count and full_scale.
     """
     _check_full_scale(full_scale, where)
     for label, channels in (("A", a_channels), ("B", b_channels)):
-        if channels < ALPHA_SAMPLES:
-            raise SketchfabCopyError(f"{where}: {label}'s render must carry at least alpha "
-                                      f"({ALPHA_SAMPLES} bands), got {channels}")
+        if channels < COLOUR_SAMPLES:
+            raise SketchfabCopyError(f"{where}: {label}'s render must carry at least colour "
+                                      f"({COLOUR_SAMPLES} bands), got {channels}")
     typecode = TYPECODE_OF_FULL_SCALE[full_scale]
     for label, raw, channels in (("A", a_raw, a_channels), ("B", b_raw, b_channels)):
         expected_bytes = width * height * channels * BYTES_PER_SAMPLE[full_scale]
@@ -607,7 +646,9 @@ def paired_render_histograms(a_raw: bytes, b_raw: bytes, width: int, height: int
     a_samples, b_samples = array.array(typecode), array.array(typecode)
     a_samples.frombytes(a_raw)
     b_samples.frombytes(b_raw)
+    a_has_alpha, b_has_alpha = a_channels >= ALPHA_SAMPLES, b_channels >= ALPHA_SAMPLES
     a_alpha_offset, b_alpha_offset = a_channels - 1, b_channels - 1
+    threshold = background_threshold(full_scale)
     bins = full_scale + 1
     a_hist = {"r": [0] * bins, "g": [0] * bins, "b": [0] * bins}
     b_hist = {"r": [0] * bins, "g": [0] * bins, "b": [0] * bins}
@@ -615,11 +656,19 @@ def paired_render_histograms(a_raw: bytes, b_raw: bytes, width: int, height: int
     valid = 0
     for pixel in range(width * height):
         a_base, b_base = pixel * a_channels, pixel * b_channels
-        if a_samples[a_base + a_alpha_offset] <= 0 or b_samples[b_base + b_alpha_offset] <= 0:
-            continue
-        valid += 1
         a_r, a_g, a_b = a_samples[a_base], a_samples[a_base + 1], a_samples[a_base + 2]
         b_r, b_g, b_b = b_samples[b_base], b_samples[b_base + 1], b_samples[b_base + 2]
+        if a_has_alpha:
+            a_present = a_samples[a_base + a_alpha_offset] > 0
+        else:
+            a_present = a_r > threshold or a_g > threshold or a_b > threshold
+        if b_has_alpha:
+            b_present = b_samples[b_base + b_alpha_offset] > 0
+        else:
+            b_present = b_r > threshold or b_g > threshold or b_b > threshold
+        if not (a_present and b_present):
+            continue
+        valid += 1
         a_hist["r"][a_r] += 1
         a_hist["g"][a_g] += 1
         a_hist["b"][a_b] += 1

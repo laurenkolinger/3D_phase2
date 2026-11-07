@@ -34,7 +34,7 @@ def test_module_defaults_default_values():
     assert sketchfab["max_upload_mb"] == 200
     assert sketchfab["is_private"] is True
     assert sketchfab["is_draft"] is False
-    assert sketchfab["keyring_entry"] == "sketchfab_api_key"
+    assert sketchfab["keyring_entry"] == "sketchfab_token"
     assert sketchfab["tags"] == ["TCRMP", "coral reef", "3D model"]
 
 

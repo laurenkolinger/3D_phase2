@@ -167,6 +167,7 @@ def test_a_refused_upload_through_run_chunk_leaves_a_note_on_the_chunk(tmp_path,
     test_sketchfab_runs_after_model_export_and_colour_correction's own pattern), the chunk's own
     notes list, and the "note" event run_step emits, must both carry this failure; before the R1
     fix neither did, and the only event reaching the console was the "sketchfab" stage."""
+    monkeypatch.setattr(sketchfab_copy_module, "RENDER_IMAGE_PX", 48)  # the render check's own, not texture_size_px
     exporter = make_exporter(tmp_path, enabled=True, max_faces=100, texture_size_px=64)
     obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
     exporter.ms = fake_ms

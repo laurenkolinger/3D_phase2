@@ -80,6 +80,15 @@ def _clear_publish_call(monkeypatch):
     fake_ms.LAST_PUBLISH_CALL = None
 
 
+@pytest.fixture(autouse=True)
+def _small_render_check(monkeypatch):
+    """A small RENDER_IMAGE_PX for every test here: the real default (768) renders three views
+    of two models in pure Python on every call that reaches the colour check, which is what a
+    real survey needs for a meaningful comparison but is needless weight for this file's own
+    four-vertex fixture."""
+    monkeypatch.setattr(sc, "RENDER_IMAGE_PX", 48)
+
+
 def _stub_rest(monkeypatch, uid="abc123"):
     """Stub the REST lookup so a pipeline test never reaches the network."""
     monkeypatch.setattr(sc, "find_uploaded_model", lambda token, title, **kwargs: {"uid": uid})
@@ -277,6 +286,65 @@ def test_a_drifted_transfer_still_writes_the_colour_check_record_next_to_the_out
         on_disk = json.load(handle)
     assert on_disk["passed"] is False
     assert on_disk == result["colour_check"]
+
+
+# -- the render check is the gate; the texel histogram is kept as information only (docs/adr/0008) -
+
+def test_a_failing_texel_histogram_never_refuses_a_passing_render_check(tmp_path, monkeypatch):
+    """Review's own finding: the texel-weighted histogram can refuse a survey the rendered
+    appearance in fact matches (biased by how each UV layout spends its texels). Forcing a
+    failing texel_histogram here, with the render check otherwise passing unshifted, proves the
+    overall verdict follows the render check alone."""
+    monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
+    _stub_rest(monkeypatch)
+    failing_texel = {"passed": False, "reasons": ["channel r: mean differs by 80.0 levels (over 2.0)"]}
+    monkeypatch.setattr(sc, "compare_exported_colour", lambda *a, **k: failing_texel)
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"))
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert result["colour_check"]["passed"] is True
+    assert result["colour_check"]["texel_histogram"] == failing_texel
+    assert result["published"] is True
+    assert os.path.isfile(result["zip_path"])
+
+
+def test_a_passing_texel_histogram_never_saves_a_failing_render_check(tmp_path, monkeypatch):
+    """The other half of the same guarantee: a passing texel_histogram must never let a failing
+    render_check through."""
+    monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
+    _stub_rest(monkeypatch)
+    failing_render = {"passed": False, "reasons": ["top_down view, channel r: mean differs by 80.0 levels "
+                                                   "(over 2.0)"], "views": []}
+    monkeypatch.setattr(sc, "compare_rendered_views", lambda *a, **k: failing_render)
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"))
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert result["colour_check"]["passed"] is False
+    assert result["colour_check"]["texel_histogram"]["passed"] is True
+    assert result["published"] is False
+    assert result["zip_path"] is None
+
+
+def test_the_written_record_carries_both_the_render_check_and_the_texel_histogram(tmp_path, monkeypatch):
+    monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
+    _stub_rest(monkeypatch)
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"))
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    check = result["colour_check"]
+    assert check["passed"] is check["render_check"]["passed"]
+    assert check["reasons"] == check["render_check"]["reasons"]
+    assert {"top_down", "oblique_a", "oblique_b"} == {v["name"] for v in check["render_check"]["views"]}
+    assert "texel_histogram" in check and "channels" in check["texel_histogram"]
 
 
 # -- D3: every exception this module can foresee, and some it cannot, are caught -------------------

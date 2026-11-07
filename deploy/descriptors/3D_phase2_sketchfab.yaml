@@ -1,6 +1,6 @@
 name: 3D_phase2_sketchfab
-schema_version: "1.0.0"
-last_updated: "2026-11-06"
+schema_version: "2.0.0"
+last_updated: "2026-11-07"
 title: Sketchfab-ready copy (Voyager 2)
 description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Metashape by src/run_phase2.py,
   calling src/sketchfab_copy.py in the same running document, or, for a survey Voyager 2 already finished,
@@ -15,16 +15,21 @@ description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Me
   sketchfab.max_faces, given one UV page at sketchfab.texture_size_px, and textured by baking the delivered
   model''s own corrected pixels onto that new layout, never the photos, which would rebuild the texture
   uncorrected and undo the survey''s one brightness and contrast correction (dataset 3D_phase2_texture_tone).
-  The exported texture is checked against the delivered pages (src/sketchfab_copy.py''s colour check, per-
-  channel mean and 5th, 50th and 95th percentile, both sides compared on one 0-255 scale) before anything
-  is zipped; a survey whose check fails has no zip and no Sketchfab upload, only a note. A zip over
-  sketchfab.max_upload_mb is rebuilt at a smaller face count, up to 3 tries, before the survey is refused
-  with a reason. Switched off by default (sketchfab.enabled false) until Lauren adds the Sketchfab API
-  token to the keyring; a failure of any kind is a note on the survey, never a failed timepoint. Unless
-  told not to (the retroactive tool''s --dry-run), the same step also publishes the zip''s contents to
-  Sketchfab (Chunk.publishData), privately by default; the uploaded model''s uid and page URL, once
-  Sketchfab''s own processing finishes, reach the voyager2 row facts (sketchfab_url, sketchfab_uid,
-  sketchfab_uploaded_at, sketchfab_faces, sketchfab_texture_px, sketchfab_colour_check), not only this file.'
+  The copy is checked against the delivered model by rendering both from three matching camera views
+  (straight down over the whole model, plus two obliques along its own length) and comparing the rendered
+  pixels, per channel mean and 5th, 50th and 95th percentile plus a mean absolute pixel difference, all on
+  one 0-255 scale (src/sketchfab_copy.py''s render check, docs/adr/0008) before anything is zipped; a
+  survey whose check fails has no zip and no Sketchfab upload, only a note. An earlier texel-weighted
+  comparison of the two models'' own texture pages is recorded beside it as information only (it is biased
+  by how each UV layout spends its texels, so it never gates). A zip over sketchfab.max_upload_mb is
+  rebuilt at a smaller face count, up to 3 tries, before the survey is refused with a reason. The automatic
+  per-survey step is switched off by default (sketchfab.enabled false); the Sketchfab API token is in the
+  keyring (entry sketchfab_token), and tools/sketchfab_publish.py (the retroactive tool) publishes survey
+  by survey for now. A failure of any kind is a note on the survey, never a failed timepoint. Unless told
+  not to (the retroactive tool''s --dry-run), the same step also publishes the zip''s contents to Sketchfab
+  (Chunk.publishData), privately by default; the uploaded model''s uid and page URL, once Sketchfab''s own
+  processing finishes, reach the voyager2 row facts (sketchfab_url, sketchfab_uid, sketchfab_uploaded_at,
+  sketchfab_faces, sketchfab_texture_px, sketchfab_colour_check), not only this file.'
 module: 3D_phase2
 dataType: binary
 format: zip
@@ -72,9 +77,13 @@ schema:
   - name: colour_check
     type: object
     description: 'The comparison this zip''s texture was built from, written in full beside it at
-      {readable_id}_colour_check.json: passed, reasons (why, when not passed), scale (which side was
-      rescaled, in words), a_full_scale, b_full_scale, a_valid_texels, b_valid_texels, and channels (r, g, b,
-      each with mean_a, mean_b, mean_diff, and the same for the 5th, 50th and 95th percentile). The verdict
+      {readable_id}_colour_check.json: passed and reasons (why, when not passed) are the render check''s
+      own verdict (docs/adr/0008). render_check holds the per-view detail: views, a list of {name (top_down,
+      oblique_a or oblique_b), valid_pixels, mad (the mean absolute pixel difference, null when no pixel was
+      valid in both renders), channels (r, g, b, each with mean_a, mean_b, mean_diff, and the same for the
+      5th, 50th and 95th percentile)}. texel_histogram holds the earlier texture-page comparison (the same
+      per-channel shape, plus scale, a_full_scale, b_full_scale, a_valid_texels, b_valid_texels) as
+      information only; it never gates (it is biased by how each UV layout spends its texels). The verdict
       alone, "pass" or "fail", also reaches the voyager2 row facts as sketchfab_colour_check; never
       duplicated here beyond that one word.'
     constraints: {}

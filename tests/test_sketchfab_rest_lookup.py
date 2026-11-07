@@ -225,7 +225,7 @@ def test_the_default_timeout_is_a_couple_of_minutes_not_a_processing_wait():
 
 def test_a_401_names_the_keyring_entry():
     opener = opener_sequence(urllib.error.HTTPError("https://x", 401, "Unauthorized", {}, None))
-    with pytest.raises(sc.SketchfabCopyError, match="sketchfab_api_key"):
+    with pytest.raises(sc.SketchfabCopyError, match="sketchfab_token"):
         sc._api_get(sc.SKETCHFAB_ME_MODELS_URL, TOKEN, opener)
 
 

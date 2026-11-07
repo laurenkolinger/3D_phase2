@@ -10,10 +10,15 @@ Purpose: Build a Sketchfab-ready copy of one Voyager 2 survey's delivered,
     new layout (buildTexture's source_data=ModelData, source_asset=A's key,
     transfer_texture=True), never from the photos, which would rebuild the
     texture uncorrected and undo Voyager 2's one brightness and contrast
-    correction. The exported JPEG is then checked against A's own texture
-    pages (compare_exported_colour) before anything is zipped or published;
-    a fail writes the record and stops there. The temporary chunk is removed
-    before the caller saves the project either way.
+    correction. A and B are then rendered from three matching camera views
+    (compare_rendered_views; docs/adr/0008) and compared as a viewer would
+    see them, before anything is zipped or published; a fail writes the
+    record and stops there. The earlier texel-weighted comparison
+    (compare_exported_colour) is kept in the same record as information
+    only: it is biased by how each UV layout spends its texels, which once
+    produced a false refusal on a real survey whose rendered appearance in
+    fact matched. The temporary chunk is removed before the caller saves
+    the project either way.
 
     Two callers: step2_export.py's step_sketchfab imports this module
     directly and calls run_sketchfab_copy() on the document it already has
@@ -67,6 +72,7 @@ from __future__ import annotations
 import argparse
 import array
 import json
+import math
 import os
 import shutil
 import sys
@@ -353,6 +359,19 @@ def compare_colour(a_pages: list, b_page: dict) -> dict:
 
 # == reading an image through Metashape (the only Metashape-touching part of the check) =========
 
+def _image_raw(image, where: str) -> tuple:
+    """(raw bytes, width, height, channels, full_scale) of an already-decoded Metashape.Image,
+    file-read (Image.open) or rendered (Model.renderImage) alike.
+
+    Raises:
+        SketchfabCopyError: for a sample type other than 8- or 16-bit unsigned integer.
+    """
+    full_scale = {"U8": FULL_SCALE_U8, "U16": FULL_SCALE_U16}.get(image.data_type)
+    if full_scale is None:
+        raise SketchfabCopyError(f"{where}: samples are {image.data_type!r}; only U8 and U16 are read")
+    return image.tostring(), int(image.width), int(image.height), int(image.cn), full_scale
+
+
 def read_image_raw(ms, path: str) -> tuple:
     """(raw bytes, width, height, channels, full_scale) of an image file, decoded by Metashape.
 
@@ -364,11 +383,7 @@ def read_image_raw(ms, path: str) -> tuple:
         SketchfabCopyError: for a sample type other than 8- or 16-bit
             unsigned integer.
     """
-    image = ms.Image.open(path)
-    full_scale = {"U8": FULL_SCALE_U8, "U16": FULL_SCALE_U16}.get(image.data_type)
-    if full_scale is None:
-        raise SketchfabCopyError(f"{path}: samples are {image.data_type!r}; only U8 and U16 are read")
-    return image.tostring(), int(image.width), int(image.height), int(image.cn), full_scale
+    return _image_raw(ms.Image.open(path), path)
 
 
 def page_histograms_of_file(ms, path: str) -> dict:
@@ -378,10 +393,307 @@ def page_histograms_of_file(ms, path: str) -> dict:
 
 
 def compare_exported_colour(ms, a_texture_paths: list, b_texture_path: str) -> dict:
-    """compare_colour() of A's texture page files against B's one exported texture file."""
+    """compare_colour() of A's texture page files against B's one exported texture file.
+
+    Kept as information only (review, docs/adr/0008): this texel-weighted comparison is biased
+    by how each UV layout spends its texels, which produced a false refusal on a real survey;
+    compare_rendered_views is the gate now.
+    """
     a_pages = [page_histograms_of_file(ms, path) for path in a_texture_paths]
     b_page = page_histograms_of_file(ms, b_texture_path)
     return compare_colour(a_pages, b_page)
+
+
+# == the render-based colour check: compares A and B as a viewer would see them (the gate) ======
+#
+# Review (docs/adr/0008): the texel-weighted histogram above is biased by how each UV layout
+# spends its texels (B's decimated, re-baked layout packs the same surface into
+# different-sized atlas regions than A's delivered layout), which produced a false refusal on a
+# real survey (MRS_T1_2024ann) whose rendered appearance in fact matched to within a fraction of
+# a level. This check instead renders both models from the same three camera views with
+# Model.renderImage (verified by introspection against the real Metashape 2.2.2, like every
+# other Metashape call in this module; see its own docstring) and compares those rendered
+# pixels, which is what a viewer on Sketchfab actually sees.
+RENDER_IMAGE_PX = 768               # one view's own resolution, a side; this check reads pixels, never displays them
+# The three views' own distance or offset and height, each a multiple of the model's largest
+# bounding-box extent, so every view clears the model regardless of its own proportions.
+TOP_DOWN_DISTANCE_FACTOR = 1.6
+OBLIQUE_ALONG_FACTOR = 1.1
+OBLIQUE_UP_FACTOR = 0.7
+RENDER_FRAMING_MARGIN = 1.3          # 30% padding so the model never touches a frame edge
+# Evenly spaced vertex samples for a bounding box, not a full scan: a full scan of a
+# multi-million-vertex survey model would cost real seconds in pure Python for no gain, since a
+# photogrammetry mesh's extent is never held by an isolated spike only a sparse few vertices
+# could hold; this many evenly spaced samples finds the same extent a full scan would.
+BOUNDS_SAMPLE_TARGET = 20000
+# Lauren's tolerance for a per-pixel mean absolute difference (review's own named limit,
+# justified from its own reproduction numbers): two real surveys this check replaces a false
+# refusal for (MRS_T1_2024ann and MRS_T1_2025_pbl) rendered to a mean absolute difference of
+# 2.9 to 3.2 levels between a correct copy and its original (channel means within 0.27 levels,
+# every percentile within 1), entirely registration and anti-aliasing noise between two
+# different meshes and UV layouts of the same surface, not a colour fault. Doubling that
+# observed noise ceiling to 6.0 gives headroom for the same kind of noise on a different
+# survey's own geometry, while still catching a real colour shift: the channel means the first
+# of those two surveys' now-abandoned texel check read were already 4 to 5 levels off, which
+# combined with a 2.9-level noise floor would clear 6.0 by a wide margin were it a render-level
+# fault rather than a texel-layout one.
+MAD_TOLERANCE_LEVELS = 6.0
+
+
+def _vsub(a: tuple, b: tuple) -> tuple:
+    """a minus b, both (x, y, z) tuples."""
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _vadd(a: tuple, b: tuple) -> tuple:
+    """a plus b, both (x, y, z) tuples."""
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def _vscale(a: tuple, factor: float) -> tuple:
+    """a, an (x, y, z) tuple, scaled by factor."""
+    return (a[0] * factor, a[1] * factor, a[2] * factor)
+
+
+def _vcross(a: tuple, b: tuple) -> tuple:
+    """The cross product of a and b, both (x, y, z) tuples."""
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _vnorm(a: tuple) -> float:
+    """The length of a, an (x, y, z) tuple."""
+    return math.sqrt(a[0] ** 2 + a[1] ** 2 + a[2] ** 2)
+
+
+def _vnormalize(a: tuple, where: str) -> tuple:
+    """a, an (x, y, z) tuple, scaled to unit length.
+
+    Raises:
+        SketchfabCopyError: when a has zero length.
+    """
+    length = _vnorm(a)
+    if length <= 0:
+        raise SketchfabCopyError(f"{where}: cannot normalise a zero-length vector")
+    return (a[0] / length, a[1] / length, a[2] / length)
+
+
+def _model_bounds(model) -> tuple:
+    """((min_x, min_y, min_z), (max_x, max_y, max_z)) of model's vertices, world axes.
+
+    A stride-sampled scan (BOUNDS_SAMPLE_TARGET), not a full one: see its own comment.
+
+    Raises:
+        SketchfabCopyError: when the model has no vertex to measure.
+    """
+    count = len(model.vertices)
+    if count == 0:
+        raise SketchfabCopyError("the model has no vertex to compute a bounding box from")
+    stride = max(1, count // BOUNDS_SAMPLE_TARGET)
+    min_x = min_y = min_z = None
+    max_x = max_y = max_z = None
+    for index in range(0, count, stride):
+        coord = model.vertices[index].coord
+        x, y, z = coord.x, coord.y, coord.z
+        min_x = x if min_x is None else min(min_x, x)
+        max_x = x if max_x is None else max(max_x, x)
+        min_y = y if min_y is None else min(min_y, y)
+        max_y = y if max_y is None else max(max_y, y)
+        min_z = z if min_z is None else min(min_z, z)
+        max_z = z if max_z is None else max(max_z, z)
+    return (min_x, min_y, min_z), (max_x, max_y, max_z)
+
+
+def _render_views(bounds: tuple) -> list:
+    """Three camera views over a model's own bounding box, as plain numbers (no Metashape type):
+    straight down over the whole model, plus two obliques looking along its length, one from
+    each end.
+
+    The model's own bounding box decides which axis is which: the smallest extent is its
+    relief (up), the largest of the other two its length (a transect's own long axis), the
+    remaining one its width. Verified against a real TCRMP survey (MRS_T1_2023ann): a 5.71 m by
+    2.88 m by 1.04 m box, length by width by relief in that same order.
+
+    Parameters:
+        bounds: _model_bounds's own return shape.
+
+    Returns:
+        [{"name", "position", "right", "image_down", "forward", "f_px", "width_px",
+        "height_px"}, ...], one per RENDER_VIEW_NAMES entry, position/right/image_down/forward
+        each an (x, y, z) tuple in the model's own world axes.
+
+    Raises:
+        SketchfabCopyError: a degenerate (zero-volume) bounding box.
+    """
+    (min_x, min_y, min_z), (max_x, max_y, max_z) = bounds
+    center = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0, (min_z + max_z) / 2.0)
+    extents = {"x": max_x - min_x, "y": max_y - min_y, "z": max_z - min_z}
+    span = max(extents.values())
+    if span <= 0:
+        raise SketchfabCopyError("the model's bounding box has no extent to frame a render from")
+    axes_by_extent = sorted(extents, key=extents.get)
+    unit = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
+    up_axis = unit[axes_by_extent[0]]
+    length_axis = unit[axes_by_extent[2]]
+
+    def build(name: str, position: tuple, target: tuple, up_reference: tuple, distance: float) -> dict:
+        """One view's camera basis (a look-at construction) and focal length, named `name`."""
+        forward = _vnormalize(_vsub(target, position), f"{name} view")
+        right = _vnormalize(_vcross(forward, up_reference), f"{name} view")
+        image_down = _vcross(forward, right)
+        f_px = RENDER_IMAGE_PX * distance / (span * RENDER_FRAMING_MARGIN)
+        return {"name": name, "position": position, "right": right, "image_down": image_down,
+                "forward": forward, "f_px": f_px, "width_px": RENDER_IMAGE_PX, "height_px": RENDER_IMAGE_PX}
+
+    top_down_distance = span * TOP_DOWN_DISTANCE_FACTOR
+    views = [build("top_down", _vadd(center, _vscale(up_axis, top_down_distance)), center, length_axis,
+                   top_down_distance)]
+    for name, sign in (("oblique_a", 1.0), ("oblique_b", -1.0)):
+        offset = _vadd(_vscale(length_axis, span * OBLIQUE_ALONG_FACTOR * sign),
+                       _vscale(up_axis, span * OBLIQUE_UP_FACTOR))
+        position = _vadd(center, offset)
+        views.append(build(name, position, center, up_axis, _vnorm(_vsub(position, center))))
+    return views
+
+
+def _render_view_image(ms, model, view: dict):
+    """Model.renderImage of `model` from `view` (one of _render_views's own entries)."""
+    right, image_down, forward = view["right"], view["image_down"], view["forward"]
+    rotation = ms.Matrix([[right[0], image_down[0], forward[0]],
+                          [right[1], image_down[1], forward[1]],
+                          [right[2], image_down[2], forward[2]]])
+    transform = ms.Matrix.Translation(ms.Vector(list(view["position"]))) * ms.Matrix.Rotation(rotation)
+    calibration = ms.Calibration()
+    calibration.width, calibration.height, calibration.f = view["width_px"], view["height_px"], view["f_px"]
+    calibration.cx, calibration.cy = 0.0, 0.0
+    return model.renderImage(transform, calibration, cull_faces=False, add_alpha=True)
+
+
+def paired_render_histograms(a_raw: bytes, b_raw: bytes, width: int, height: int, a_channels: int,
+                             b_channels: int, full_scale: int, where: str) -> dict:
+    """Per-channel histograms of A's and B's render, one pair of values per pixel counted only
+    where both are non-background (each side's own last band, its own render alpha, is > 0 in
+    both; render_views's own padding around the model, and any hole in it, reads 0 there on both
+    sides, so it is excluded from both, never compared), plus the summed per-pixel mean absolute
+    difference (averaged over the three colour channels, then over every valid pixel) the
+    review's own MAD_TOLERANCE_LEVELS gates.
+
+    Parameters:
+        a_raw, b_raw: A.renderImage(...).tostring() and B's own, the same view's camera and
+            calibration having rendered both, so they are pixel-aligned; no resampling or
+            registration step is needed.
+        a_channels, b_channels: each render's own band count, at least 4 (colour, then alpha),
+            but not always equal between the two: a freshly rebaked texture can carry its own
+            extra band ahead of the render's own add_alpha one (a real survey's B came back
+            5-band against A's 4; Model.renderImage's add_alpha adds one band on top of
+            whatever the model's own texture already carries, not always a fixed RGBA). Each
+            side's own last band is read as its own alpha, the first three as red, green, blue,
+            whatever the total band count is.
+
+    Returns:
+        {"full_scale", "valid", "a": {"full_scale", "total", "valid", "r", "g", "b"},
+        "b": {...} (both page_histograms()-shaped, so _channel_comparison reads them
+        unchanged), "mad_sum"}.
+
+    Raises:
+        SketchfabCopyError: for an unsupported full_scale, a channel count under 4 on either
+            side, or a buffer whose length does not match width, height, its own channel count
+            and full_scale.
+    """
+    _check_full_scale(full_scale, where)
+    for label, channels in (("A", a_channels), ("B", b_channels)):
+        if channels < ALPHA_SAMPLES:
+            raise SketchfabCopyError(f"{where}: {label}'s render must carry at least alpha "
+                                      f"({ALPHA_SAMPLES} bands), got {channels}")
+    typecode = TYPECODE_OF_FULL_SCALE[full_scale]
+    for label, raw, channels in (("A", a_raw, a_channels), ("B", b_raw, b_channels)):
+        expected_bytes = width * height * channels * BYTES_PER_SAMPLE[full_scale]
+        if len(raw) != expected_bytes:
+            raise SketchfabCopyError(f"{where}: {label}'s render is {len(raw)} bytes, not a {width} by "
+                                      f"{height}, {channels}-band image at {full_scale + 1} levels "
+                                      f"(expected {expected_bytes} bytes)")
+    a_samples, b_samples = array.array(typecode), array.array(typecode)
+    a_samples.frombytes(a_raw)
+    b_samples.frombytes(b_raw)
+    a_alpha_offset, b_alpha_offset = a_channels - 1, b_channels - 1
+    bins = full_scale + 1
+    a_hist = {"r": [0] * bins, "g": [0] * bins, "b": [0] * bins}
+    b_hist = {"r": [0] * bins, "g": [0] * bins, "b": [0] * bins}
+    mad_sum = 0.0
+    valid = 0
+    for pixel in range(width * height):
+        a_base, b_base = pixel * a_channels, pixel * b_channels
+        if a_samples[a_base + a_alpha_offset] <= 0 or b_samples[b_base + b_alpha_offset] <= 0:
+            continue
+        valid += 1
+        a_r, a_g, a_b = a_samples[a_base], a_samples[a_base + 1], a_samples[a_base + 2]
+        b_r, b_g, b_b = b_samples[b_base], b_samples[b_base + 1], b_samples[b_base + 2]
+        a_hist["r"][a_r] += 1
+        a_hist["g"][a_g] += 1
+        a_hist["b"][a_b] += 1
+        b_hist["r"][b_r] += 1
+        b_hist["g"][b_g] += 1
+        b_hist["b"][b_b] += 1
+        mad_sum += (abs(a_r - b_r) + abs(a_g - b_g) + abs(a_b - b_b)) / 3.0
+    a_wrapped = {"full_scale": full_scale, "total": width * height, "valid": valid, **a_hist}
+    b_wrapped = {"full_scale": full_scale, "total": width * height, "valid": valid, **b_hist}
+    # Rescaled to the same 0-255 comparison scale channel_mean_255 and channel_percentile_255
+    # already use (scaling commutes with both the absolute difference and the mean, so summing
+    # the raw per-pixel differences first and rescaling once here, rather than on every sample,
+    # gives the identical, correctly scaled result for far less work): a 16-bit render's raw
+    # samples are 0-65535, and a mean absolute difference computed on them unscaled would read
+    # about 257 times too large against the mean and percentile values beside it.
+    mad_sum *= COMPARISON_FULL_SCALE / full_scale
+    return {"full_scale": full_scale, "valid": valid, "a": a_wrapped, "b": b_wrapped, "mad_sum": mad_sum}
+
+
+def compare_rendered_views(ms, model_a, model_b) -> dict:
+    """Compare model A against model B across the three views _render_views builds from A's own
+    bounding box (the gate; review, docs/adr/0008): a mismatch in any one view's per-channel
+    mean, percentile or mean absolute difference refuses the whole copy.
+
+    Returns:
+        {"passed", "reasons", "views": [{"name", "valid_pixels", "mad", "channels": {"r", "g",
+        "b": _channel_comparison's own shape}}, ...]}.
+    """
+    bounds = _model_bounds(model_a)
+    views = _render_views(bounds)
+    reasons = []
+    per_view = []
+    for view in views:
+        image_a = _render_view_image(ms, model_a, view)
+        image_b = _render_view_image(ms, model_b, view)
+        a_raw, width, height, a_channels, full_scale = _image_raw(image_a, f"{view['name']} view of A")
+        b_raw, b_width, b_height, b_channels, b_full_scale = _image_raw(image_b, f"{view['name']} view of B")
+        if (b_width, b_height) != (width, height):
+            raise SketchfabCopyError(f"{view['name']} view: A rendered {width} by {height}, B rendered "
+                                      f"{b_width} by {b_height}, from the same calibration")
+        if b_full_scale != full_scale:
+            raise SketchfabCopyError(f"{view['name']} view: A rendered at {full_scale + 1} levels, B at "
+                                      f"{b_full_scale + 1}")
+        paired = paired_render_histograms(a_raw, b_raw, width, height, a_channels, b_channels, full_scale,
+                                          f"{view['name']} view")
+        if paired["valid"] <= 0:
+            reasons.append(f"{view['name']} view: no pixel is valid in both A's and B's render")
+            per_view.append({"name": view["name"], "valid_pixels": 0, "mad": None, "channels": {}})
+            continue
+        channels_cmp = {name: _channel_comparison(paired["a"][name], full_scale, paired["b"][name], full_scale)
+                        for name in ("r", "g", "b")}
+        mad = round(paired["mad_sum"] / paired["valid"], 3)
+        for name, record in channels_cmp.items():
+            if record["mean_diff"] > MEAN_TOLERANCE_LEVELS:
+                reasons.append(f"{view['name']} view, channel {name}: mean differs by {record['mean_diff']} "
+                              f"levels (over {MEAN_TOLERANCE_LEVELS})")
+            for pct in PERCENTILES:
+                diff = record[f"p{pct}_diff"]
+                if diff > PERCENTILE_TOLERANCE_LEVELS:
+                    reasons.append(f"{view['name']} view, channel {name}: the {pct}th percentile differs by "
+                                  f"{diff} levels (over {PERCENTILE_TOLERANCE_LEVELS})")
+        if mad > MAD_TOLERANCE_LEVELS:
+            reasons.append(f"{view['name']} view: the mean absolute pixel difference is {mad} levels "
+                          f"(over {MAD_TOLERANCE_LEVELS})")
+        per_view.append({"name": view["name"], "valid_pixels": paired["valid"], "mad": mad,
+                         "channels": channels_cmp})
+    return {"passed": not reasons, "reasons": reasons, "views": per_view}
 
 
 # == naming the delivered OBJ's own texture pages (no Metashape, no numpy) ======================
@@ -677,8 +989,14 @@ def _build_check_zip_and_publish(ms, chunk, doc, plan: dict, settings: dict, rea
         result["retries"] = attempt
         # Review D2: the colour check runs, and is written to disk (review Note J), before
         # anything is zipped, so a failed check leaves no deliverable zip at the path the
-        # descriptor and the registry treat as the checked artifact.
-        check = compare_exported_colour(ms, a_texture_paths, variant["jpg"])
+        # descriptor and the registry treat as the checked artifact. compare_rendered_views is
+        # the gate (docs/adr/0008: the texel-weighted histogram is biased by how each UV layout
+        # spends its texels, which produced a false refusal on a real survey); the texel
+        # histogram is kept as information only, recorded beside it, never gating.
+        texel_histogram = compare_exported_colour(ms, a_texture_paths, variant["jpg"])
+        render_check = compare_rendered_views(ms, model_a, variant["model_b"])
+        check = {"passed": render_check["passed"], "reasons": render_check["reasons"],
+                "render_check": render_check, "texel_histogram": texel_histogram}
         result["colour_check"] = check
         atomic_write_text(check_path, json.dumps(check, indent=2) + "\n")
         if not check["passed"]:
@@ -746,7 +1064,7 @@ def _api_get(url: str, token: str, opener=None) -> dict:
     except urllib.error.HTTPError as exc:
         if exc.code == HTTP_UNAUTHORIZED:
             raise SketchfabCopyError("Sketchfab refused the token (401 unauthorized); check the keyring entry "
-                                      "sketchfab_api_key") from exc
+                                      "sketchfab_token") from exc
         raise SketchfabCopyError(f"Sketchfab's API answered {exc.code} for {url}: {exc.reason}") from exc
     except urllib.error.URLError as exc:
         raise SketchfabCopyError(f"Sketchfab's API could not be reached at {url}: {exc.reason}") from exc

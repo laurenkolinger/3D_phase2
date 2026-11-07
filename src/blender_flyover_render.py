@@ -75,6 +75,41 @@ CAMERA_CLIP_START_M = 0.02  # every camera this module creates uses this near cl
                             # designed camera height in that module respects, so no real pose this
                             # module ever draws is clipped away by the renderer
 
+# Colour management: Blender 5.2's own --factory-startup default is the AgX view transform, a
+# filmic tone curve meant for lit, HDR renders. Every material here is an UNLIT emission of the
+# survey's own already colour-corrected texture (Task W4: "the texture shown as captured, no
+# added lighting"), so AgX's own tone-mapping is not a stylistic choice here, it is a bug: it
+# washes out and cyan-shifts the one thing this renderer promises to show as captured (confirmed
+# directly against MRS_T1_2023ann's own source texture page; see
+# tests/test_blender_colour_management.py's own comparison). Standard, with no look, zero
+# exposure and unit gamma, is the one setting that makes Cycles write the emission shader's own
+# linear colour straight out, display-encoded for sRGB (TEXTURE_COLORSPACE below) and nothing
+# else, the literal passthrough this module's own docstring already promises.
+COLOUR_VIEW_TRANSFORM = "Standard"
+COLOUR_LOOK = "None"
+COLOUR_EXPOSURE = 0.0
+COLOUR_GAMMA = 1.0
+COLOUR_DISPLAY_DEVICE = "sRGB"
+TEXTURE_COLORSPACE = "sRGB"  # every delivered texture page is an 8-bit or 16-bit TIFF, sRGB-
+                            # encoded like an ordinary photo; Blender's own importer sometimes
+                            # guesses "Non-Color" for a 16-bit file, which is wrong here and
+                            # would ALSO distort the colour even with view_transform corrected,
+                            # so _make_unlit_emission sets this explicitly on every image it wires
+
+
+def _set_standard_colour_management(scene) -> None:
+    """Set `scene`'s own colour management so an unlit emission renders as a literal passthrough
+    of its own texture, not Blender's default AgX tone curve (see COLOUR_VIEW_TRANSFORM's own
+    docstring above for why). Called once by every function in this module that creates its own
+    scene (compute_mean_surface_colour, render_frames, measure_background_coverage), since each
+    configures bpy.context.scene independently and --factory-startup never carries this setting
+    over between them."""
+    scene.view_settings.view_transform = COLOUR_VIEW_TRANSFORM
+    scene.view_settings.look = COLOUR_LOOK
+    scene.view_settings.exposure = COLOUR_EXPOSURE
+    scene.view_settings.gamma = COLOUR_GAMMA
+    scene.display_settings.display_device = COLOUR_DISPLAY_DEVICE
+
 
 class FlyoverFramingError(RuntimeError):
     """Raised when a survey's own real mesh has no usable band at all (compute_band_and_planes):
@@ -317,6 +352,7 @@ def compute_mean_surface_colour(bbox_min: tuple, bbox_max: tuple,
     Falls back to a neutral mid-grey if the render somehow finds no opaque pixel at all.
     """
     scene = bpy.context.scene
+    _set_standard_colour_management(scene)
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
     scene.cycles.use_denoising = False
@@ -411,7 +447,17 @@ def add_backdrop_plane(band: tuple, z_top: float, z_bot: float, mean_colour: tup
 def _make_unlit_emission(obj) -> None:
     """Rewire every material slot on `obj` so its surface is an unlit Emission of the image
     texture Metashape's OBJ export already wired to Base Color (Task W4: "the texture shown as
-    captured, no added lighting"). A slot with no image texture node is left alone."""
+    captured, no added lighting"). A slot with no image texture node is left alone.
+
+    Each image's own colour space is set explicitly to TEXTURE_COLORSPACE (sRGB): every delivered
+    texture page is an 8-bit or 16-bit TIFF written the same way an ordinary sRGB photo is, but
+    Blender's own importer guesses a colour space from the file's own bit depth and extension, not
+    from how it was actually encoded, and can guess "Non-Color" for a 16-bit file, silently
+    skipping the sRGB decode this texture needs on its way into a (linear-space) emission shader.
+    Left unset, a page that guessed wrong renders with a visible colour shift even after
+    COLOUR_VIEW_TRANSFORM is corrected, since the two are independent stages (decode in, encode
+    out) of the same pipeline.
+    """
     for slot in obj.material_slots:
         material = slot.material
         if material is None or material.node_tree is None:
@@ -421,6 +467,7 @@ def _make_unlit_emission(obj) -> None:
         output_node = next((node for node in nodes if node.type == "OUTPUT_MATERIAL"), None)
         if image_node is None or output_node is None:
             continue
+        image_node.image.colorspace_settings.name = TEXTURE_COLORSPACE
         emission = nodes.new("ShaderNodeEmission")
         emission.inputs["Strength"].default_value = EMISSION_STRENGTH
         material.node_tree.links.new(image_node.outputs["Color"], emission.inputs["Color"])
@@ -460,6 +507,7 @@ def render_frames(occupancy_extent: tuple, z_top: float, terrain_profile: tuple,
     render call change per frame.
     """
     scene = bpy.context.scene
+    _set_standard_colour_management(scene)
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
     scene.cycles.use_denoising = False  # emission-only shading has no light-transport noise to clean
@@ -517,6 +565,7 @@ def measure_background_coverage(occupancy_extent: tuple, z_top: float, terrain_p
     alongside the camera path's own width-fit test suite rather than in place of it.
     """
     scene = bpy.context.scene
+    _set_standard_colour_management(scene)
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
     scene.cycles.use_denoising = False

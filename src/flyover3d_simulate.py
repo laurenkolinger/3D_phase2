@@ -1,17 +1,19 @@
 """
 Module: src/flyover3d_simulate.py
-Purpose: A pure-Python drawn simulation of the 3D flyover's camera choreography (round 10), for
+Purpose: A pure-Python drawn simulation of the 3D flyover's camera choreography (round 11), for
     Lauren to review before any real Blender render: "simulate this with a drawing of a 10x(1-2)
     square. I will review that simulation." Feeds flyover3d_path.camera_pose_at the exact inputs
     the real renderer (blender_flyover_render.py) would derive for a synthetic flat strip 10 m
-    long and 1.5 m wide: a band, two height planes, and an occupancy extent, found the same way
-    (shrink the full extent by BAND_SHRINK_M for the band; a thin slab between z_top and z_bot),
-    then draws each frame with Pillow, never with bpy: no Blender needed to review the
-    choreography itself, only the real mesh's own exact footprint later needs one.
+    long and 1.5 m wide: its own highest surface point and a flat terrain profile, found the same
+    way (compute_band_and_planes's own z_top; a constant-height profile, since this strip has no
+    real undulation to capture), then draws each frame with Pillow, never with bpy: no Blender
+    needed to review the choreography itself, only the real mesh's own exact footprint later
+    needs one.
 Inputs: none (the strip's own shape is this module's own STRIP_LONG_M / STRIP_SHORT_M).
 Outputs: one MP4 at the path main() is given, two panels per frame (the simulated camera view,
     left; a top-down map of the strip with the camera's own position, heading and field of view,
-    right) over a caption naming the current part of the flight and the time.
+    right) over a caption naming the current part of the flight, the time, and the diver altitude
+    the traverse is flying at.
 Environment: needs numpy and Pillow (never bpy, never rasterio): this is reviewed by eye, long
     before any real survey's own mesh is involved.
 """
@@ -33,15 +35,17 @@ import flyover3d_path
 STRIP_LONG_M = 10.0
 STRIP_SHORT_M = 1.5
 STRIP_Z_TOP = 0.0
-STRIP_Z_BOT = -0.05  # a thin slab: this strip is flat, so z_top and z_bot are not meaningfully
-                     # different real surfaces, but camera_pose_at requires z_bot strictly below
-                     # z_top (flyover3d_path.MIN_SLAB_THICKNESS_M-sized, matching
-                     # blender_flyover_render.compute_band_and_planes's own degenerate-band
-                     # fallback for a real, genuinely flat patch of reef)
-BAND_SHRINK_M = 0.03  # mirrors blender_flyover_render.BAND_SHRINK_M exactly (that module needs
-                      # bpy and cannot be imported here; the value is copied, never the function,
-                      # since one module's code is never imported across another's clone, the
-                      # same rule flyover.py's own module docstring states for to_display_uint8)
+
+# MRS_T1_2023ann's own real, recorded diver altitude during the original survey dive: Voyager 2's
+# step2 processing report (vicarius/_METADATA/3d/snapshots/MRS_T1_2023ann/step2/
+# MRS_T1_2023ann_step2.pdf, page 2, "Flying altitude: 68.5 cm"), the scale-calibrated, real-world
+# value (Voyager 1's own step1 report carries the same measurement before scale calibration, in
+# Metashape's own arbitrary local units, 6.48 m, not a real distance). No VICARIUS-maintained
+# structured file (the TCRMP 3D registry, row_facts.csv, the VIGIL manifest) carries this field;
+# it exists only as this one PDF's own text, found by a direct search of Voyager 1 and Voyager 2's
+# own code and outputs for this survey, not estimated or re-derived. Used here as the coordinator's
+# own named fallback source ("use the MRS_T1_2023ann value if you found one, otherwise 1.0 m").
+MRS_T1_2023ANN_DIVER_ALTITUDE_M = 0.685
 
 # -- the strip's own markings: light grey, a centre line, a cross line and number at every ------
 # metre, a green band at the start end (0 m), a red band at the far end (10 m)
@@ -61,10 +65,11 @@ CAMERA_VIEW_WIDTH_PX = 960
 CAMERA_VIEW_HEIGHT_PX = 540
 RAYTRACE_WIDTH_PX = 240
 RAYTRACE_HEIGHT_PX = 135
-CAMERA_CLIP_START_M = 0.02  # matches blender_flyover_render.CAMERA_CLIP_START_M (copied for the
-                           # same reason BAND_SHRINK_M is, above): a ray's own real 3D distance to
-                           # its hit point closer than this reads as a miss, the same near-clip
-                           # behaviour the real render's own camera has
+CAMERA_CLIP_START_M = 0.02  # matches blender_flyover_render.CAMERA_CLIP_START_M (copied, never
+                           # imported: one module's code never crosses another's clone, the same
+                           # rule flyover.py's own module docstring states for to_display_uint8):
+                           # a ray's own real 3D distance to its hit point closer than this reads
+                           # as a miss, the same near-clip behaviour the real render's own camera has
 
 # -- the right panel: a fixed top-down map of the whole strip -----------------------------------
 MAP_WIDTH_PX = 480
@@ -88,52 +93,46 @@ class FlyoverSimulateError(RuntimeError):
     """Raised when this module cannot produce the simulation (a missing font, a failed ffmpeg)."""
 
 
-def strip_band_and_occupancy_extent() -> Tuple[tuple, float, float, tuple]:
-    """(band, z_top, z_bot, occupancy_extent): the synthetic strip's own four values, found the
-    same way blender_flyover_render.compute_band_and_planes would for a real, perfectly solid,
-    perfectly flat rectangular patch of reef (the occupancy extent is the strip's own full
-    extent; the band is that extent shrunk by BAND_SHRINK_M on every side, same as a real,
-    perfectly solid heightfield's own largest occupied rectangle would be)."""
-    occupancy_extent = (0.0, STRIP_LONG_M, 0.0, STRIP_SHORT_M)
-    band = (BAND_SHRINK_M, STRIP_LONG_M - BAND_SHRINK_M,
-           BAND_SHRINK_M, STRIP_SHORT_M - BAND_SHRINK_M)
-    return band, STRIP_Z_TOP, STRIP_Z_BOT, occupancy_extent
+def strip_z_top_and_occupancy_extent() -> Tuple[float, tuple]:
+    """(z_top, occupancy_extent): the synthetic strip's own two values, found the same way
+    blender_flyover_render.compute_band_and_planes would for a real, perfectly solid, perfectly
+    flat rectangular patch of reef (the occupancy extent is the strip's own full extent; z_top is
+    its own flat height)."""
+    return STRIP_Z_TOP, (0.0, STRIP_LONG_M, 0.0, STRIP_SHORT_M)
+
+
+def strip_terrain_profile() -> tuple:
+    """A constant-height terrain_profile at STRIP_Z_TOP, flyover3d_path.TERRAIN_PROFILE_SAMPLE_
+    COUNT samples long: this strip is flat, with no real undulation for the traverse's own
+    terrain-following to capture (a real survey's own profile, with real variation, comes from
+    blender_flyover_render.py instead, which this pure-Python simulator never imports)."""
+    return tuple(STRIP_Z_TOP for _ in range(flyover3d_path.TERRAIN_PROFILE_SAMPLE_COUNT))
 
 
 def beat_name_at(t_s: float) -> str:
     """The current part of the flight's own plain-language name at `t_s` seconds into the loop,
-    for the caption line: the same beat boundaries flyover3d_path.camera_pose_at and
-    frame_is_exempt_from_full_frame_rule use, named for a person reading the simulation rather
-    than for the module's own internal variables.
+    for the caption line: the same beat boundaries flyover3d_path.camera_pose_at uses, named for
+    a person reading the simulation rather than for the module's own internal variables.
     """
     fp = flyover3d_path
     if t_s <= fp.TOPDOWN_START_S or t_s >= fp.TOTAL_DURATION_S:
         return "hold: the whole transect, top down"
     offset = t_s - fp.TOPDOWN_START_S
     f1 = fp.ORBIT_DOWN_S
-    f1b = fp.EARLY_EXEMPT_END_S
     f2 = f1 + fp.TRAVERSE_S
     f3 = f2 + fp.FLY_UP_S
     f4 = f3 + fp.TOPDOWN_PASS_S
-    f4b = f4 + fp.ORBIT_EASE_FRACTION * fp.ORBIT_AROUND_S
     f5 = f4 + fp.ORBIT_AROUND_S
-    f5b = fp.LATE_EXEMPT_START_S
     if offset < f1:
         return "descending to the end-on view"
-    if offset < f1b:
-        return "early traverse: easing down to reef eye level"
     if offset < f2:
-        return "traverse: gliding the full length at reef eye level"
+        return "traverse: gliding the full length at diver altitude"
     if offset < f3:
         return "climbing back to top down"
     if offset < f4:
         return "second top-down pass"
-    if offset < f4b:
-        return "easing into the orbit"
     if offset < f5:
         return "orbit: one full turn, oblique"
-    if offset < f5b:
-        return "zoom return: easing back toward top down"
     return "zoom return: arriving at the hold"
 
 
@@ -252,12 +251,11 @@ def _map_xy(world_x: float, world_y: float, scale: float, width_px: int, height_
 
 def frustum_ground_outline(pose: "flyover3d_path.CameraPose3D") -> list:
     """[(x, y), ...]: the world (x, y) points where `pose`'s own four frame-corner rays cross the
-    strip's own z = STRIP_Z_TOP plane (the same corners flyover3d_path.frame_is_provably_full
-    tests, here drawn rather than only checked), in the four-corner order
-    (bottom-left, bottom-right, top-right, top-left) that traces the frustum's own outline as a
-    closed quadrilateral. A corner ray that does not point downward at all, or that crosses the
-    plane behind the camera, is left out (an unusual, oblique pose looking past the horizon),
-    leaving a shorter, honestly incomplete outline rather than a fabricated point.
+    strip's own z = STRIP_Z_TOP plane, in the four-corner order (bottom-left, bottom-right,
+    top-right, top-left) that traces the frustum's own outline as a closed quadrilateral. A
+    corner ray that does not point downward at all, or that crosses the plane behind the camera,
+    is left out (an unusual, oblique pose looking past the horizon), leaving a shorter, honestly
+    incomplete outline rather than a fabricated point.
     """
     forward = flyover3d_path._forward_vector(pose.yaw_deg, pose.pitch_deg)
     right = flyover3d_path._right_vector(pose.yaw_deg)
@@ -338,10 +336,12 @@ def draw_top_down_map(pose: "flyover3d_path.CameraPose3D", font, width_px: int =
 
 # -- one full frame: the two panels, side by side, with the caption below -----------------------
 
-def build_frame(pose: "flyover3d_path.CameraPose3D", t_s: float, metre_font, caption_font) -> Image.Image:
+def build_frame(pose: "flyover3d_path.CameraPose3D", t_s: float, diver_altitude_m: float,
+               metre_font, caption_font) -> Image.Image:
     """One full simulation frame: the simulated camera view (left, CAMERA_VIEW_WIDTH_PX by
     CAMERA_VIEW_HEIGHT_PX), the top-down map (right), and a caption naming the current part of
-    the flight and the time, below both."""
+    the flight, the time, and `diver_altitude_m` (the altitude the traverse is flying at), below
+    both."""
     raytraced = render_camera_view(pose)
     left = Image.fromarray(raytraced, mode="RGB").resize(
         (CAMERA_VIEW_WIDTH_PX, CAMERA_VIEW_HEIGHT_PX), Image.NEAREST)
@@ -361,7 +361,8 @@ def build_frame(pose: "flyover3d_path.CameraPose3D", t_s: float, metre_font, cap
     frame.paste(right, (CAMERA_VIEW_WIDTH_PX + PANEL_GAP_PX, 0))
 
     draw = ImageDraw.Draw(frame)
-    caption = f"{beat_name_at(t_s)}   |   t = {t_s:5.2f} s"
+    caption = (f"{beat_name_at(t_s)}   |   t = {t_s:5.2f} s   |   "
+              f"diver altitude = {diver_altitude_m:.2f} m")
     draw.text((PANEL_GAP_PX, max(CAMERA_VIEW_HEIGHT_PX, MAP_HEIGHT_PX) + (CAPTION_HEIGHT_PX - CAPTION_FONT_PX) // 2),
              caption, font=caption_font, fill=CAPTION_RGB)
     return frame
@@ -379,16 +380,19 @@ def _font(size_px: int):
         raise FlyoverSimulateError(f"the font {FONT_PATH} is not installed: {exc}") from exc
 
 
-def simulate_frames():
+def simulate_frames(diver_altitude_m: float = MRS_T1_2023ANN_DIVER_ALTITUDE_M):
     """Yield one raw RGB24 frame (bytes) per flyover3d_path.TOTAL_FRAMES, in order, the
-    synthetic strip's own full simulation."""
-    band, z_top, z_bot, occupancy_extent = strip_band_and_occupancy_extent()
+    synthetic strip's own full simulation, with the traverse flying at `diver_altitude_m` (the
+    coordinator's own named default: MRS_T1_2023ann's own real, recorded altitude)."""
+    z_top, occupancy_extent = strip_z_top_and_occupancy_extent()
+    terrain_profile = strip_terrain_profile()
     metre_font = _font(METRE_LABEL_FONT_PX)
     caption_font = _font(CAPTION_FONT_PX)
     for frame_index in range(flyover3d_path.TOTAL_FRAMES):
         t_s = frame_index / flyover3d_path.FPS
-        pose = flyover3d_path.camera_pose_at(t_s, band, z_top, z_bot, occupancy_extent)
-        frame = build_frame(pose, t_s, metre_font, caption_font)
+        pose = flyover3d_path.camera_pose_at(t_s, occupancy_extent, z_top, terrain_profile,
+                                             diver_altitude_m)
+        frame = build_frame(pose, t_s, diver_altitude_m, metre_font, caption_font)
         yield frame.tobytes()
 
 
@@ -415,8 +419,9 @@ def _write_frames(stdin, frames) -> None:
             pass
 
 
-def render_simulation(out_path, ffmpeg: str = "/usr/bin/ffmpeg", timeout_s: float = 1800.0) -> None:
-    """Render every simulate_frames() frame to `out_path` as an H.264 MP4, at
+def render_simulation(out_path, diver_altitude_m: float = MRS_T1_2023ANN_DIVER_ALTITUDE_M,
+                      ffmpeg: str = "/usr/bin/ffmpeg", timeout_s: float = 1800.0) -> None:
+    """Render every simulate_frames(`diver_altitude_m`) frame to `out_path` as an H.264 MP4, at
     flyover3d_path.FPS, faststart (playable before fully downloaded).
 
     Raises:
@@ -442,7 +447,8 @@ def render_simulation(out_path, ffmpeg: str = "/usr/bin/ffmpeg", timeout_s: floa
             proc = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=log_file)
         except OSError as exc:
             raise FlyoverSimulateError(f"ffmpeg ({ffmpeg}) could not be started: {exc}") from exc
-        writer = threading.Thread(target=_write_frames, args=(proc.stdin, simulate_frames()), daemon=True)
+        writer = threading.Thread(target=_write_frames,
+                                  args=(proc.stdin, simulate_frames(diver_altitude_m)), daemon=True)
         writer.start()
         try:
             proc.wait(timeout=timeout_s)

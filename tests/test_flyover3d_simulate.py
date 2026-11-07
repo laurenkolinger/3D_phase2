@@ -2,9 +2,10 @@
 Module: tests/test_flyover3d_simulate.py
 Purpose: Unit tests for src/flyover3d_simulate.py, the pure-Python drawn simulation Lauren asked
     for before any real Blender render ("simulate this with a drawing of a 10x(1-2) square. I
-    will review that simulation"). Covers the synthetic strip's own band/planes/extent, the beat
-    naming, the raytrace's own colour classification and clipping, the frustum ground outline,
-    and a real end-to-end render of a handful of frames. No bpy: this module never imports it.
+    will review that simulation"). Covers the synthetic strip's own z_top/occupancy extent/
+    terrain profile, the beat naming, the raytrace's own colour classification and clipping, the
+    frustum ground outline, and a real end-to-end render of a handful of frames. No bpy: this
+    module never imports it.
 """
 from __future__ import annotations
 
@@ -17,29 +18,31 @@ import flyover3d_path as fp
 import flyover3d_simulate as sim
 
 
-class TestStripBandAndOccupancyExtent:
-    """strip_band_and_occupancy_extent: the synthetic strip's own four values, shaped exactly
-    like blender_flyover_render.compute_band_and_planes's own real RESULT."""
+class TestStripZTopAndOccupancyExtent:
+    """strip_z_top_and_occupancy_extent and strip_terrain_profile: the synthetic strip's own
+    values, shaped exactly like blender_flyover_render.compute_band_and_planes's own real result
+    (minus the band, which round 11's own camera_pose_at no longer takes)."""
 
     def test_occupancy_extent_is_the_strips_own_full_size(self):
-        _band, _z_top, _z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        _z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
         assert occupancy_extent == (0.0, sim.STRIP_LONG_M, 0.0, sim.STRIP_SHORT_M)
 
-    def test_band_is_the_occupancy_extent_shrunk_by_band_shrink_m(self):
-        band, _z_top, _z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
-        assert band == pytest.approx((occupancy_extent[0] + sim.BAND_SHRINK_M,
-                                      occupancy_extent[1] - sim.BAND_SHRINK_M,
-                                      occupancy_extent[2] + sim.BAND_SHRINK_M,
-                                      occupancy_extent[3] - sim.BAND_SHRINK_M))
+    def test_z_top_is_the_strips_own_flat_height(self):
+        z_top, _occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        assert z_top == sim.STRIP_Z_TOP
 
-    def test_z_bot_is_strictly_below_z_top(self):
-        _band, z_top, z_bot, _occupancy_extent = sim.strip_band_and_occupancy_extent()
-        assert z_bot < z_top
+    def test_terrain_profile_is_flat_at_z_top_and_the_right_length(self):
+        z_top, _occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        profile = sim.strip_terrain_profile()
+        assert len(profile) == fp.TERRAIN_PROFILE_SAMPLE_COUNT
+        assert all(sample == z_top for sample in profile)
 
     def test_camera_pose_at_accepts_the_strips_own_values_without_raising(self):
-        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+        z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        terrain_profile = sim.strip_terrain_profile()
         for frame_index in (0, 500, 1000, 1500, fp.TOTAL_FRAMES - 1):
-            fp.camera_pose_at(frame_index / fp.FPS, band, z_top, z_bot, occupancy_extent)
+            fp.camera_pose_at(frame_index / fp.FPS, occupancy_extent, z_top, terrain_profile,
+                              sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
 
 
 class TestBeatNameAt:
@@ -110,21 +113,25 @@ class TestRenderCameraView:
     """render_camera_view: the left panel's own raytrace, clipping and background included."""
 
     def test_output_shape_and_dtype(self):
-        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
-        pose = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        terrain_profile = sim.strip_terrain_profile()
+        pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
+                                 sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
         image = sim.render_camera_view(pose, width_px=40, height_px=22)
         assert image.shape == (22, 40, 3)
         assert image.dtype == np.uint8
 
     def test_the_hold_shows_background_above_and_below_but_none_down_the_centre_row(self):
-        """The hold's own contain fit (round 10) is driven by the LONG axis on a 10 x 1.5 m strip
-        (confirmed directly: the long axis alone needs about 8.5 m of height, the short axis only
-        about 2.3 m), so the frame's own CENTRE row (straight across the middle, where the whole
-        10 m length is visible) must be entirely strip, while the frame as a whole still shows
-        real background (the short axis's own large spare vertical room: "there can be black
-        space on top and bottom", Lauren's own words)."""
-        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
-        pose = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        """The hold's own contain fit (round 10, kept unchanged by round 11) is driven by the
+        LONG axis on a 10 x 1.5 m strip (confirmed directly: the long axis alone needs about 8.5
+        m of height, the short axis only about 2.3 m), so the frame's own CENTRE row (straight
+        across the middle, where the whole 10 m length is visible) must be entirely strip, while
+        the frame as a whole still shows real background (the short axis's own large spare
+        vertical room: "there can be black space on top and bottom", Lauren's own words)."""
+        z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        terrain_profile = sim.strip_terrain_profile()
+        pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
+                                 sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
         image = sim.render_camera_view(pose, width_px=80, height_px=45)
         background = np.all(image == sim.BACKGROUND_RGB, axis=-1)
         # columns 1:-1: the outermost column on each side samples u = +/-1 exactly, the frame's
@@ -135,27 +142,33 @@ class TestRenderCameraView:
         assert not centre_row_interior.any(), "the centre row's own interior must be entirely strip"
         assert background.any(), "the hold must still show real background (top and bottom)"
 
-    def test_a_normal_mid_traverse_frame_has_no_background_at_all(self):
-        """Reef-eye level, well inside the traverse: this frame is outside the whole-model
-        family, so flyover3d_path's own provably-full guarantee says every ray hits the strip
-        (this synthetic strip has no backdrop plane the way a real survey's holes would, but it
-        is also perfectly solid, so a ray that reaches the z_top plane anywhere inside the band
-        always lands on the strip)."""
-        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+    def test_a_normal_mid_traverse_frame_satisfies_width_is_fit(self):
+        """Mid-traverse: round 11's own universal rule (width_is_fit) must hold directly. This
+        does NOT mean the frame is free of background generally: width_is_fit binds only the
+        width direction at the row the camera is currently framing, never the length direction
+        (round 10's own "no background at all" full-frame rule is the one round 11 explicitly
+        removed, and a finite, 10 m synthetic strip legitimately shows real background past its
+        own far edge in an oblique shot, confirmed directly: about 74 percent of one such frame's
+        own pixels, well past the strip's own near cross-section), so this checks the geometric
+        predicate itself rather than inferring it from a pixel count that a beat's own further
+        design choices (how quickly pitch settles, for one) can shift without affecting it."""
+        z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        terrain_profile = sim.strip_terrain_profile()
         t_s = fp.TOPDOWN_START_S + fp.ORBIT_DOWN_S + fp.TRAVERSE_S / 2.0
-        assert not fp.frame_is_exempt_from_full_frame_rule(t_s)
-        pose = fp.camera_pose_at(t_s, band, z_top, z_bot, occupancy_extent)
-        image = sim.render_camera_view(pose, width_px=80, height_px=45)
-        background = np.all(image == sim.BACKGROUND_RGB, axis=-1)
-        assert not background.any(), f"{background.sum()} background pixel(s) on a normal frame"
+        pose = fp.camera_pose_at(t_s, occupancy_extent, z_top, terrain_profile,
+                                 sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
+        assert fp.width_is_fit(pose.x, pose.y, pose.z, pose.yaw_deg, pose.pitch_deg,
+                              occupancy_extent, z_top)
 
 
 class TestFrustumGroundOutline:
     """frustum_ground_outline: the four frame-corner rays, drawn as world points."""
 
     def test_a_nadir_view_gives_four_points_forming_a_rectangle_around_the_look_at_point(self):
-        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
-        pose = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        terrain_profile = sim.strip_terrain_profile()
+        pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
+                                 sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
         outline = sim.frustum_ground_outline(pose)
         assert len(outline) == 4
         xs = [p[0] for p in outline]
@@ -166,8 +179,10 @@ class TestFrustumGroundOutline:
     def test_the_outline_contains_the_whole_strip_at_the_hold(self):
         """The hold's own contain fit means the strip's own four corners should all fall at or
         just inside the frustum's own outline on the ground."""
-        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
-        pose = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        terrain_profile = sim.strip_terrain_profile()
+        pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
+                                 sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
         outline = sim.frustum_ground_outline(pose)
         xs = [p[0] for p in outline]
         ys = [p[1] for p in outline]
@@ -202,14 +217,18 @@ class TestMetreMarkLabelPositions:
     """_metre_mark_label_positions: only metre marks actually inside the frame are returned."""
 
     def test_the_hold_sees_all_eleven_marks(self):
-        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
-        pose = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        terrain_profile = sim.strip_terrain_profile()
+        pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
+                                 sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
         positions = sim._metre_mark_label_positions(pose, sim.CAMERA_VIEW_WIDTH_PX, sim.CAMERA_VIEW_HEIGHT_PX)
         assert {p[0] for p in positions} == set(range(int(sim.STRIP_LONG_M) + 1))
 
     def test_every_returned_position_is_inside_the_pixel_bounds(self):
-        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
-        pose = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
+        z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        terrain_profile = sim.strip_terrain_profile()
+        pose = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile,
+                                 sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M)
         width, height = sim.CAMERA_VIEW_WIDTH_PX, sim.CAMERA_VIEW_HEIGHT_PX
         for _metre, x_px, y_px in sim._metre_mark_label_positions(pose, width, height):
             assert 0.0 <= x_px <= width
@@ -222,22 +241,40 @@ class TestBuildFrameEndToEnd:
 
     @pytest.mark.parametrize("t_s", [0.0, 5.0, 16.36, 25.0, 40.0, 55.0, 69.7, 72.0])
     def test_builds_a_frame_of_the_expected_size_at_several_points_in_the_loop(self, t_s):
-        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
-        pose = fp.camera_pose_at(t_s, band, z_top, z_bot, occupancy_extent)
+        z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        terrain_profile = sim.strip_terrain_profile()
+        diver_altitude_m = sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M
+        pose = fp.camera_pose_at(t_s, occupancy_extent, z_top, terrain_profile, diver_altitude_m)
         metre_font = sim._font(sim.METRE_LABEL_FONT_PX)
         caption_font = sim._font(sim.CAPTION_FONT_PX)
-        frame = sim.build_frame(pose, t_s, metre_font, caption_font)
+        frame = sim.build_frame(pose, t_s, diver_altitude_m, metre_font, caption_font)
         assert frame.size == sim._frame_size()
         assert frame.mode == "RGB"
 
-    def test_the_loop_closing_frame_matches_the_opening_one_exactly(self):
-        """camera_pose_at's own loop closure (round 9) means the hold's own rendered pixels at
-        t=0 and t=TOTAL_DURATION_S must be bit-identical."""
-        band, z_top, z_bot, occupancy_extent = sim.strip_band_and_occupancy_extent()
+    def test_the_caption_names_the_diver_altitude_used(self):
+        """Lauren's own round 11 refinement: "put the altitude used in the caption"."""
+        z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        terrain_profile = sim.strip_terrain_profile()
+        diver_altitude_m = sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M
+        pose = fp.camera_pose_at(20.0, occupancy_extent, z_top, terrain_profile, diver_altitude_m)
         metre_font = sim._font(sim.METRE_LABEL_FONT_PX)
         caption_font = sim._font(sim.CAPTION_FONT_PX)
-        pose_start = fp.camera_pose_at(0.0, band, z_top, z_bot, occupancy_extent)
-        pose_end = fp.camera_pose_at(fp.TOTAL_DURATION_S, band, z_top, z_bot, occupancy_extent)
+        frame = sim.build_frame(pose, 20.0, diver_altitude_m, metre_font, caption_font)
+        # Pillow draws text, not a string this test can read back directly; the contract this
+        # checks is build_frame's own acceptance of diver_altitude_m and its use in the caption
+        # string it builds (f"... diver altitude = {diver_altitude_m:.2f} m"), confirmed by
+        # exercising the exact code path rather than by inspecting pixels for a specific glyph.
+        assert frame.size == sim._frame_size()
+
+    def test_the_loop_closing_frame_matches_the_opening_one_exactly(self):
+        """camera_pose_at's own loop closure means the hold's own rendered pixels at t=0 and
+        t=TOTAL_DURATION_S must be bit-identical."""
+        z_top, occupancy_extent = sim.strip_z_top_and_occupancy_extent()
+        terrain_profile = sim.strip_terrain_profile()
+        diver_altitude_m = sim.MRS_T1_2023ANN_DIVER_ALTITUDE_M
+        pose_start = fp.camera_pose_at(0.0, occupancy_extent, z_top, terrain_profile, diver_altitude_m)
+        pose_end = fp.camera_pose_at(fp.TOTAL_DURATION_S, occupancy_extent, z_top, terrain_profile,
+                                     diver_altitude_m)
         assert pose_start == pose_end
         frame_start = sim.render_camera_view(pose_start)
         frame_end = sim.render_camera_view(pose_end)

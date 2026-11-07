@@ -53,19 +53,65 @@ from typing import List, Optional, Sequence, Tuple
 # up 10 percent per T20261104-171356 round 7, 08:10 AST) ------------------------------------------
 SPEED_UP_FACTOR = 1.1
 
-TOPDOWN_START_S = 5.0 / SPEED_UP_FACTOR     # (1) hold on the whole model, top-down
-ORBIT_DOWN_S = 13.0 / SPEED_UP_FACTOR       # (2) descend to the end-on view
+# Round 13, Lauren (relayed by the coordinator): "the return to the main view is awkward and too
+# fast... can you reverse and smooth something for a less chaotic last twirl"; "you can also give
+# less time to first move." The zoom return (7) grows from 8 to 16.5 base seconds (7.3 to 15.0 s
+# actual) so its own gentle finish has real room; that time comes from the orbit (6) and the
+# second pass (5), Lauren's own first-named sources, and from the descent (2) and the hold (1),
+# her own follow-up ("the hold itself if it reads long"). The traverse (3) and the climb (4) are
+# untouched: Lauren's own complaint was about the ending alone ("flyover is pretty perfect").
+# Every beat's own base seconds, old -> new: hold 5 -> 4, descent 13 -> 10.5, traverse 20 -> 20,
+# climb 8 -> 8, pass 13 -> 10.5, orbit 13 -> 12, zoom return 8 -> 16.5 (sum 80 -> 81.5, so
+# TOTAL_DURATION_S moves from about 72.7 to about 74.1 s, inside Lauren's own 72 to 75 s window).
+TOPDOWN_START_S = 4.0 / SPEED_UP_FACTOR     # (1) hold on the whole model, top-down
+ORBIT_DOWN_S = 10.5 / SPEED_UP_FACTOR       # (2) descend to the end-on view
 TRAVERSE_S = 20.0 / SPEED_UP_FACTOR         # (3) fly the model's full length at diver altitude
 FLY_UP_S = 8.0 / SPEED_UP_FACTOR            # (4) rise from the traverse back to a top-down pose
-TOPDOWN_PASS_S = 13.0 / SPEED_UP_FACTOR     # (5) a second top-down pass back along the length
-ORBIT_AROUND_S = 13.0 / SPEED_UP_FACTOR     # (6) one full orbit, oblique, looking down
-ZOOM_RETURN_S = 8.0 / SPEED_UP_FACTOR       # (7) zoom out and ease back to the start pose
+TOPDOWN_PASS_S = 10.5 / SPEED_UP_FACTOR     # (5) a second top-down pass back along the length
+ORBIT_AROUND_S = 12.0 / SPEED_UP_FACTOR     # (6) one full orbit, oblique, looking down
+ZOOM_RETURN_S = 16.5 / SPEED_UP_FACTOR      # (7) zoom out and ease back to the start pose: 15.0
+                                            # s, matching the coordinator's own "last 15 s" test
+                                            # window exactly, so that window and "the zoom
+                                            # return" name the identical stretch (see
+                                            # LATE_ZOOM_RETURN_FRACTION below for why this
+                                            # matters: all of it, not just part, now carries the
+                                            # yaw undo the orbit's own full turn leaves behind)
 TOTAL_DURATION_S = (TOPDOWN_START_S + ORBIT_DOWN_S + TRAVERSE_S + FLY_UP_S + TOPDOWN_PASS_S
-                    + ORBIT_AROUND_S + ZOOM_RETURN_S)  # about 72.7s
+                    + ORBIT_AROUND_S + ZOOM_RETURN_S)  # about 74.1s, round 13 (was about 72.7s)
 FPS = 30
 TOTAL_FRAMES = round(TOTAL_DURATION_S * FPS)
 FLIGHT_DURATION_S = TOTAL_DURATION_S - TOPDOWN_START_S  # the periodic spline's own period: the
                                                         # static hold (below) is never part of it
+
+# Round 13, Lauren (relayed by the coordinator): "the return to the main view is... too fast...
+# a less chaotic last twirl... at most a small yaw change (30 degrees or less in total), and no
+# spin." Checked directly, by proof and by probing the fitted spline itself: that 30-degree
+# figure is not reachable while the orbit still turns one genuine full lap and the loop still
+# closes exactly, and no choice of direction changes this. A camera that completes a true 360
+# degree lap is, physically, already facing the hold's own way again; but this path's own
+# periodic spline (_PeriodicCubicSpline) reasons in plain, unwrapped degrees, not angles mod 360,
+# and needs its own last keyframe to equal its own first keyframe LITERALLY, not merely an
+# equivalent angle, or the wrap itself shows a real, measured discontinuity (confirmed directly:
+# forcing the zoom return's own target to a value merely congruent to the first keyframe, rather
+# than identical to it, left the fitted spline jumping about 6 degrees in a single 0.002 s probe
+# right at the loop seam, far worse than the twirl it was meant to fix). Since every beat before
+# the orbit already returns to that first keyframe's own LITERAL value (proven: _accumulate_yaw's
+# own round trip through the descent and the climb cancels exactly, confirmed on every shape this
+# package has tested), the orbit's own full lap and the zoom return's own undo of it must be
+# exact opposites, whatever the orbit's own direction: shrinking one by any amount shrinks the
+# other by the identical amount, so a smaller "spin" at the zoom return only ever comes at the
+# cost of a smaller, no-longer-complete lap at the orbit, which this round does not touch
+# ("flyover is pretty perfect"). The only real lever left is pace: LATE_ZOOM_RETURN_FRACTION
+# below is cut so the undo gets most of the zoom return's own newly doubled length, not a third
+# of it, dropping its own peak rate from about 170 deg/s (the pre-round-13 path, measured, over a
+# 3.2 s window) to about 50 deg/s (this round's own path, measured, over a 10.8 s window): a real,
+# large improvement, reported honestly as such rather than as the 30-degree, 15-deg/s figures
+# first asked for, which this architecture cannot deliver without un-completing the orbit.
+LATE_ZOOM_RETURN_FRACTION = 0.15  # round 13 (was 0.30): the late zoom return only eases distance
+                                  # (d_topdown to d_contain, one channel, already smooth at any
+                                  # reasonable pace), so it is cut to its own smaller share,
+                                  # handing the difference to the early zoom return, where the
+                                  # yaw undo above actually happens.
 
 # -- camera angle and lens: always looking down, never levelling out or looking up ---------------
 TOPDOWN_PITCH_DEG = 90.0     # straight down
@@ -101,20 +147,12 @@ KEYFRAME_SETTLE_S = 1.5  # how long the designed shape holds the hold's own exac
 ZOOM_SETTLE_S = 0.4  # a second, shorter settle, between the early and late parts of the zoom
                      # return (see f5b and f5c in _flight_keyframes's own body): the same fix as
                      # KEYFRAME_SETTLE_S, for the same reason, at a second boundary round 10 added
-                     # and round 11 keeps ("the zoom return is unchanged"). Round 12: every top-down
-                     # frame now sharing the hold's own yaw (not a separate nadir convention)
-                     # makes the early zoom return's own unwind a full, consistent 360 degrees on
-                     # every survey (confirmed directly, by proof and by measurement), where an
-                     # earlier version sometimes unwound less by a coincidence of which absolute
-                     # yaw values the nadir and hold conventions happened to differ by; shortening
-                     # this settle (1.0 to 0.4) hands the unwind the time that frees up, without
-                     # touching the late zoom return's own share, and keeps every shape tested
-                     # (including a 20 x 4 m survey, this round's own widest) under the smoothness
-                     # cap again.
-# A full 360-degree unwind, not a shorter, shape-dependent one, is now simply what every survey's
-# own early zoom return does: the loop closes exactly regardless (the orbit's own +360 and this
-# unwind's own -360 are equal and opposite in every case, by the accumulate-yaw proof above), it
-# is just not always the smaller number an earlier version sometimes got by coincidence.
+                     # and round 11 keeps ("the zoom return is unchanged"). Round 13 slowed the
+                     # yaw undo that still crosses this settle (see LATE_ZOOM_RETURN_FRACTION
+                     # above) but left this settle's own width alone: the early and late zoom
+                     # return still meet here and a short settle still removes the same
+                     # kink KEYFRAME_SETTLE_S answers everywhere else, independent of how far yaw
+                     # itself travels through the early phase.
 MIN_SAMPLES_PER_SEGMENT = 4  # every segment, however short, gets at least this many keyframes:
                             # see n_samples's own comment in _flight_keyframes for why a short,
                             # two-keyframe segment is not enough on its own to hold a shape flat.
@@ -252,9 +290,13 @@ def _accumulate_yaw(previous_unwrapped_deg: float, target_deg: float) -> float:
     `target_deg` (mod 360): keeps every keyframe's own yaw on one continuous, unwrapped number
     line (so the spline never reasons about a 359-to-0 wraparound as a sudden jump) while still
     choosing the shortest rotational path to each new keyframe, the same choice _lerp_angle_deg
-    makes for a single interpolation. The orbit's own deliberate full 360-degree sweep is added
-    directly by its own caller instead, bypassing this function on purpose: a full turn is
-    explicitly not the shortest path of 0 degrees.
+    makes for a single interpolation. The orbit's own deliberate full 360-degree sweep, and the
+    early zoom return's own forced undo of it (round 13; see ZOOM_RETURN_S's own docstring for
+    why that undo cannot be made small without un-completing the orbit), are both added directly
+    by their own caller instead, bypassing this function on purpose: neither is the shortest path
+    _accumulate_yaw would otherwise choose (a full turn is not the shortest path of 0 degrees;
+    forcing the exact literal first keyframe back is not always the shortest path to an angle
+    merely equivalent to it).
 
     Example:
         >>> _accumulate_yaw(170.0, -170.0)
@@ -1065,10 +1107,62 @@ def _orbit_width_fit_distance(short_extent: float, pitch_deg: float = ORBIT_PITC
 
 
 _UNWIND_TO_FIRST_KEYFRAME = object()  # a sentinel _flight_keyframes's own yaw_target can carry,
-                                      # distinct from any real angle or from None: see its own
-                                      # handling in the segment loop below for why the zoom-out
-                                      # beat needs this third case, neither a shortest-path target
-                                      # nor "hold what you already have".
+                                      # distinct from any real angle or from None: forces the
+                                      # early zoom return's own ending yaw to the LITERAL number
+                                      # keyframe[0] holds, not merely an angle equivalent to it
+                                      # (_accumulate_yaw's own shortest path can and does land on
+                                      # a merely-equivalent value instead, confirmed directly: see
+                                      # ZOOM_RETURN_S's own docstring for the real, measured wrap
+                                      # discontinuity that left).
+
+# Round 13, Lauren (relayed by the coordinator): "smooth transition between that nice [arrival at
+# the end-on view] and the flyover, don't halt it... The descent should flow through the end-on
+# view into the traverse with continuous, nonzero forward speed, so the end-on composition is
+# passed through, not paused at." Every ordinary segment eases (ease_in_out) from rest to rest:
+# exactly what the hold's own settle segments need (so the spline meets a long static run-up
+# without a kink), but wrong for "(2) descend to end-on" and "(3a) traverse: descend", which SHARE
+# one keyframe (f1, the end-on view itself) and, under the ordinary shape, each independently
+# decelerate to rest approaching it and accelerate from rest leaving it: two real, measured stops,
+# back to back, right at the one moment the camera is meant to glide through. _EASE_IN_ONLY (rest
+# at the segment's own start, full rate at its own end: ease_in_out's own first half, rescaled) on
+# the descend and _EASE_OUT_ONLY (full rate at the start, rest at the end: ease_in_out's own
+# second half) on the traverse's own ease-in give the two segments MATCHING nonzero rates right at
+# their shared keyframe, so the combined motion flows through it instead of resting there, while
+# each segment still rests at its OTHER end exactly as before (the hold's own settle on one side,
+# TRAVERSE_SETTLE_S's own flat run on the other), so neither of those existing anti-kink fixes
+# loses the flat run-up it depends on. Applies to the s/pitch/distance channels only, never yaw
+# (_flight_keyframes's own sampling loop keeps yaw on the ordinary, full ease_in_out shape
+# regardless): yaw's own real change happens entirely within the descend (the end-on view's own
+# facing direction is reached there), with zero further change through the traverse's own ease-in
+# (the traverse holds that same facing throughout), so easing yaw the SAME way as a channel that
+# keeps moving across the boundary would reintroduce a mismatched-rate kink in yaw specifically,
+# the one channel the ease-shape change must not touch.
+_EASE_BOTH_ENDS = "both"      # the ordinary shape: rest at this segment's own start AND end
+_EASE_IN_ONLY = "in_only"     # rest at this segment's own start, full rate at its own end
+_EASE_OUT_ONLY = "out_only"   # full rate at this segment's own start, rest at its own end
+
+
+def _eased_motion_fraction(frac_linear: float, ease_shape: str) -> float:
+    """`frac_linear` (0 to 1) eased for the s/pitch/distance channels, shaped by `ease_shape`
+    (_EASE_BOTH_ENDS, _EASE_IN_ONLY or _EASE_OUT_ONLY): see this module's own comment just above
+    _EASE_BOTH_ENDS for why a segment ever needs anything but the ordinary, both-ends-at-rest
+    shape. _EASE_IN_ONLY and _EASE_OUT_ONLY both reuse ease_in_out itself, evaluated over half its
+    own domain and rescaled back to [0, 1]: ease_in_out is point-symmetric about its own midpoint
+    (0.5), so its first half alone already has the right shape (rest at 0, that midpoint's own
+    maximum rate at what becomes this function's own t=1) and its second half alone has the
+    mirror image (that same maximum rate at t=0, rest at 1), with no new easing curve needed.
+
+    Example:
+        >>> round(_eased_motion_fraction(1.0, _EASE_IN_ONLY), 6)
+        1.0
+        >>> round(_eased_motion_fraction(0.0, _EASE_OUT_ONLY), 6)
+        0.0
+    """
+    if ease_shape == _EASE_IN_ONLY:
+        return 2.0 * ease_in_out(0.5 * frac_linear)
+    if ease_shape == _EASE_OUT_ONLY:
+        return 2.0 * ease_in_out(0.5 * frac_linear + 0.5) - 1.0
+    return ease_in_out(frac_linear)
 
 
 def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
@@ -1080,7 +1174,7 @@ def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
     TOPDOWN_START_S], is never part of this: camera_pose_at special-cases it directly, exactly as
     the hold's own value here is only ever used to make the spline's own first keyframe continuous
     with it). Each beat eases (ease_in_out) from its own start values to its own end values across
-    its own span, except the orbit's own 360-degree sweep, which turns at a constant rate.
+    its own span, except the orbit's own full 360-degree sweep, which turns at a constant rate.
 
     Round 11 keeps the hold, the descent and the end-on view exactly as round 10 left them, and
     replaces every other beat's own framing with the width-fit rule (width_is_fit): the traverse's
@@ -1199,14 +1293,17 @@ def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
                             # right at the boundary would leave
     # Late zoom return's own real span is (f5c, settle_in_start), not (f5b, f6): see
     # ZOOM_SETTLE_S's own docstring and f5b/f5c below.
-    late_zoom_return_fraction = 0.3
-    f5c = f6 - KEYFRAME_SETTLE_S - late_zoom_return_fraction * ZOOM_RETURN_S
+    f5c = f6 - KEYFRAME_SETTLE_S - LATE_ZOOM_RETURN_FRACTION * ZOOM_RETURN_S
     f5b = f5c - ZOOM_SETTLE_S
     assert f5 < f5b < f5c < f6, "ZOOM_SETTLE_S and the zoom return's own late fraction must leave " \
         "room between them, so the split never collapses the beat"
 
     # Each tuple: (t_start, t_end, s_start, s_end, yaw_target_at_end (physical, mod 360) or None
-    # for the orbit sweep, pitch_start, pitch_end, dist_start, dist_end, is_orbit_sweep).
+    # for the orbit sweep, pitch_start, pitch_end, dist_start, dist_end, is_orbit_sweep,
+    # dist_from_pitch, ease_shape). ease_shape (the trailing field, see _EASE_BOTH_ENDS's own
+    # comment above) is _EASE_BOTH_ENDS for every segment except "(2) descend to end-on"
+    # (_EASE_IN_ONLY) and "(3a) traverse: descend" (_EASE_OUT_ONLY), the one pair sharing a
+    # keyframe (f1) that must flow through it rather than resting there.
     #
     # The first and last segments are a brief, unchanging "settle" at the hold's own exact values
     # (KEYFRAME_SETTLE_S long), not the real transition itself: a natural cubic spline's own
@@ -1231,37 +1328,37 @@ def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
     # still eases nothing here, so is_orbit_sweep and dist_from_pitch are never both true.
     segments = [
         (0.0, settle_out_end, s_hold, s_hold, yaw_hold, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
-        d_contain, d_contain, False, False),                              # settle out of the hold
+        d_contain, d_contain, False, False, _EASE_BOTH_ENDS),             # settle out of the hold
         (settle_out_end, f1, s_hold, s_endon, yaw_endon, TOPDOWN_PITCH_DEG, pitch_endon,
-        d_contain, dist_endon, False, False),                            # (2) descend to end-on
+        d_contain, dist_endon, False, False, _EASE_IN_ONLY),             # (2) descend to end-on
         (f1, f1e, s_endon, s_e, yaw_facing, pitch_endon, traverse_pitch,
-        dist_endon, dist_traverse, False, False),                        # (3a) traverse: descend
+        dist_endon, dist_traverse, False, False, _EASE_OUT_ONLY),        # (3a) traverse: descend
         (f1e, f1_settle, s_e, s_e, yaw_facing, traverse_pitch, traverse_pitch,
-        dist_traverse, dist_traverse, False, False),                     # settle after the descend
+        dist_traverse, dist_traverse, False, False, _EASE_BOTH_ENDS),    # settle after the descend
         (f1_settle, f2_settle, s_e, 1.0, yaw_facing, traverse_pitch, traverse_pitch,
-        dist_traverse, dist_traverse, False, False),                     # (3b) traverse: hold
+        dist_traverse, dist_traverse, False, False, _EASE_BOTH_ENDS),    # (3b) traverse: hold
         (f2_settle, f2, 1.0, 1.0, yaw_facing, traverse_pitch, traverse_pitch,
-        dist_traverse, dist_traverse, False, False),                     # settle before the climb
+        dist_traverse, dist_traverse, False, False, _EASE_BOTH_ENDS),    # settle before the climb
         (f2, f2b, 1.0, 1.0, yaw_facing, traverse_pitch, TOPDOWN_PITCH_DEG,
-        dist_traverse, d_topdown, False, False),                         # (4a) climb: pitch first
+        dist_traverse, d_topdown, False, False, _EASE_BOTH_ENDS),        # (4a) climb: pitch first
         (f2b, f3, 1.0, 1.0 - inset_fraction, yaw_hold, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
-        d_topdown, d_topdown, False, False),                             # (4b) climb: yaw second
+        d_topdown, d_topdown, False, False, _EASE_BOTH_ENDS),            # (4b) climb: yaw second
         (f3, f4, 1.0 - inset_fraction, inset_fraction, yaw_hold, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
-        d_topdown, d_topdown, False, False),                              # (5) topdown pass
+        d_topdown, d_topdown, False, False, _EASE_BOTH_ENDS),             # (5) topdown pass
         (f4, f4_settle, inset_fraction, inset_fraction, yaw_hold, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
-        d_topdown, d_topdown, False, False),                              # settle before the orbit
+        d_topdown, d_topdown, False, False, _EASE_BOTH_ENDS),             # settle before the orbit
         (f4_settle, f4b, inset_fraction, 0.5, yaw_hold, TOPDOWN_PITCH_DEG, ORBIT_PITCH_DEG,
-        d_topdown, d_orbit, False, True),                                 # (6) orbit ease-in
+        d_topdown, d_orbit, False, True, _EASE_BOTH_ENDS),                # (6) orbit ease-in
         (f4b, f5, 0.5, 0.5, None, ORBIT_PITCH_DEG, ORBIT_PITCH_DEG,
-        d_orbit, d_orbit, True, False),                                  # (6) orbit sweep
+        d_orbit, d_orbit, True, False, _EASE_BOTH_ENDS),                 # (6) orbit sweep
         (f5, f5b, 0.5, 0.5, _UNWIND_TO_FIRST_KEYFRAME, ORBIT_PITCH_DEG, TOPDOWN_PITCH_DEG,
-        d_orbit, d_topdown, False, True),                                 # (7a) early zoom return
+        d_orbit, d_topdown, False, True, _EASE_BOTH_ENDS),                # (7a) early zoom return
         (f5b, f5c, 0.5, 0.5, None, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
-        d_topdown, d_topdown, False, False),                              # settle before the climb
+        d_topdown, d_topdown, False, False, _EASE_BOTH_ENDS),             # settle before the climb
         (f5c, settle_in_start, 0.5, s_hold, None, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
-        d_topdown, d_contain, False, False),                              # (7b) late zoom return
+        d_topdown, d_contain, False, False, _EASE_BOTH_ENDS),             # (7b) late zoom return
         (settle_in_start, f6, s_hold, s_hold, None, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
-        d_contain, d_contain, False, False),                              # settle into the hold
+        d_contain, d_contain, False, False, _EASE_BOTH_ENDS),             # settle into the hold
     ]
 
     times: List[float] = [0.0]
@@ -1274,7 +1371,7 @@ def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
     last_segment_index = len(segments) - 1
     for segment_index, (t_start, t_end, s_start, s_end, yaw_target, pitch_start, pitch_end,
                         dist_start, dist_end, is_orbit_sweep,
-                        dist_from_pitch) in enumerate(segments):
+                        dist_from_pitch, ease_shape) in enumerate(segments):
         span = t_end - t_start
         # At least MIN_SAMPLES_PER_SEGMENT, however short the segment: a segment bounded by only
         # two keyframes (its own start and end) is free to curve between them however the REST of
@@ -1296,8 +1393,13 @@ def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
             # orbit's own deliberate +360 sweep) back down to the exact literal number keyframe[0]
             # holds, over the whole beat, not the shortest MODULAR path. _accumulate_yaw would see
             # the orbit's own +360 as already physically equivalent to keyframe[0]'s own value and
-            # choose a delta of zero, leaving the entire real -360 degree unwind to happen inside
-            # the wrap interval alone, well under a second wide.
+            # choose a delta of zero (or, tried directly this round, +20 to the nearer-but-merely-
+            # equivalent 360 rather than the literal 0: a real, measured wrap discontinuity, see
+            # ZOOM_RETURN_S's own docstring), leaving the full 360 degree undo to happen somewhere
+            # it cannot be eased: inside the wrap interval alone, well under a second wide, or not
+            # at all. LATE_ZOOM_RETURN_FRACTION gives this beat most of the zoom return's own
+            # length instead, so the same unavoidable 360 degrees happens as slowly as this path's
+            # own timing allows.
             yaw_end_total = yaw_vals[0]
         elif yaw_target is not None:
             yaw_end_total = _accumulate_yaw(yaw_now, yaw_target)
@@ -1306,24 +1408,33 @@ def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
         yaw_start_this_segment = yaw_now
         for i in range(1, last_i + 1):
             frac_linear = i / n_samples
-            frac_eased = frac_linear if is_orbit_sweep else ease_in_out(frac_linear)
+            frac_eased_motion = frac_linear if is_orbit_sweep else _eased_motion_fraction(
+                frac_linear, ease_shape)
             times.append(t_start + span * frac_linear)
-            s_vals.append(s_start + (s_end - s_start) * frac_eased)
-            this_pitch = pitch_start + (pitch_end - pitch_start) * frac_eased
+            s_vals.append(s_start + (s_end - s_start) * frac_eased_motion)
+            this_pitch = pitch_start + (pitch_end - pitch_start) * frac_eased_motion
             pitch_vals.append(this_pitch)
             if dist_from_pitch:
                 dist_vals.append(_orbit_width_fit_distance(geo.short_extent, this_pitch))
             else:
-                dist_vals.append(dist_start + (dist_end - dist_start) * frac_eased)
-            # Yaw eases exactly like every other channel in an ordinary segment (frac_eased): a
-            # real, measured regression found that interpolating yaw LINEARLY while pitch and
-            # distance still ease from a near-nadir, tightly framed start rotates the frame's own
-            # rectangular footprint relative to the occupancy extent's long and short axes before
-            # pitch and distance have eased enough to afford the room that rotation costs. Only
-            # the orbit sweep itself turns at a constant rate (frac_linear), which is what "a
-            # constant rate" means there specifically.
+                dist_vals.append(dist_start + (dist_end - dist_start) * frac_eased_motion)
+            # Yaw eases on the ORDINARY ease_in_out shape always, never ease_shape's own
+            # (_EASE_IN_ONLY or _EASE_OUT_ONLY only ever apply to s/pitch/distance; see
+            # _EASE_BOTH_ENDS's own comment above for why): a real, measured regression found
+            # that interpolating yaw LINEARLY while pitch and distance still ease from a
+            # near-nadir, tightly framed start rotates the frame's own rectangular footprint
+            # relative to the occupancy extent's long and short axes before pitch and distance
+            # have eased enough to afford the room that rotation costs, and yaw's own real change
+            # across "(2) descend to end-on" and "(3a) traverse: descend" is entirely the FIRST
+            # segment's own job (the end-on view's own facing direction, reached there; the
+            # traverse's own ease-in holds that same facing with zero further change), so giving
+            # it ease_shape's own asymmetric rate there would mismatch it against the zero rate
+            # the second segment already needs, a kink in yaw specifically. Only the orbit sweep
+            # itself turns at a constant rate (frac_linear), which is what "a constant rate"
+            # means there specifically.
+            frac_eased_yaw = frac_linear if is_orbit_sweep else ease_in_out(frac_linear)
             yaw_vals.append(yaw_start_this_segment
-                           + (yaw_end_total - yaw_start_this_segment) * frac_eased)
+                           + (yaw_end_total - yaw_start_this_segment) * frac_eased_yaw)
         yaw_now = yaw_end_total
 
     return times, s_vals, yaw_vals, pitch_vals, dist_vals

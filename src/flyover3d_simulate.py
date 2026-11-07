@@ -123,7 +123,7 @@ def beat_name_at(t_s: float) -> str:
     f3 = f2 + fp.FLY_UP_S
     f4 = f3 + fp.TOPDOWN_PASS_S
     f5 = f4 + fp.ORBIT_AROUND_S
-    if offset < f1:
+    if offset <= f1:
         return "descending to the end-on view"
     if offset < f2:
         return "traverse: gliding the full length at diver altitude"

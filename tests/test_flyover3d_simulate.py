@@ -65,8 +65,15 @@ class TestBeatNameAt:
 
     def test_the_name_changes_monotonically_from_hold_through_the_beats_and_back(self):
         """A coarse ordering check: the name at t=0 (hold) differs from mid-traverse, which
-        differs from the orbit, which differs from the final zoom-return-arriving name."""
-        names = [sim.beat_name_at(t) for t in (0.0, 25.0, 60.0, fp.TOTAL_DURATION_S - 1.0)]
+        differs from mid-orbit, which differs from the final zoom-return-arriving name. Round
+        13: probe points are computed from flyover3d_path's own beat constants, not hardcoded
+        raw seconds, so a future timing change (round 13 itself moved every boundary after the
+        hold) cannot silently collapse two of these onto the same, now-longer beat the way a
+        fixed "60.0" did against this round's own doubled zoom return."""
+        mid_traverse = fp.TOPDOWN_START_S + fp.TRAVERSE_START_S + fp.TRAVERSE_S / 2.0
+        mid_orbit = fp.TOPDOWN_START_S + fp.ZOOM_RETURN_START_S - fp.ORBIT_AROUND_S / 2.0
+        near_the_end = fp.TOTAL_DURATION_S - 1.0
+        names = [sim.beat_name_at(t) for t in (0.0, mid_traverse, mid_orbit, near_the_end)]
         assert len(set(names)) == len(names)  # every one of these four moments reads differently
 
 

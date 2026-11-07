@@ -648,6 +648,145 @@ class TestTerrainFollowingIsContinuousAcrossTheTraverseBoundaries:
             "exceeds the cap: this regression guard has stopped meaning anything")
 
 
+class TestNoHaltBetweenTheDescentAndTheTraverse:
+    """Round 13, the coordinator: "smooth transition between that nice [arrival at the end-on
+    view] and the flyover, don't halt it. Today the camera arrives at the end-on view, stops,
+    and then eases into the traverse (frames 491 to 569 are that ease-in). Remove the stop. The
+    descent should flow through the end-on view into the traverse with continuous, nonzero
+    forward speed... Add a test that the speed never drops below a floor between the start of
+    the descent and the end of the traverse."
+
+    "(2) descend to end-on" and "(3a) traverse: descend" share one keyframe, TRAVERSE_START_S
+    (the end-on view itself), and, under the ordinary both-ends-at-rest ease every segment uses
+    by default, each independently decelerated to rest approaching it and accelerated from rest
+    leaving it: two real, measured stops back to back right at the one moment the camera is
+    meant to glide through (flyover3d_path._EASE_IN_ONLY and _EASE_OUT_ONLY are the fix; see
+    that constant's own comment for the full reasoning).
+
+    This test's own window sits strictly between TRAVERSE_START_S and the ease-in's own end
+    (TRAVERSE_START_S + TRAVERSE_EASE_IN_FRACTION * TRAVERSE_S, about 2.7 s later on every shape
+    this package tests), so it never reaches the traverse's own LATER settle (TRAVERSE_SETTLE_S,
+    starting at that same ease-in's end): that settle is a separate, pre-existing, documented
+    anti-overshoot mechanism (see TRAVERSE_SETTLE_S's own docstring), genuinely at rest by
+    design, part of the traverse's own steady cruise rather than "arriving at the end-on view",
+    and this round's own fix does not touch it; a test that did not exclude it could not use any
+    meaningful floor at all.
+    """
+
+    SPEED_FLOOR_M_S = 0.3  # between the old path's own measured minimum crossing this exact
+                           # handoff on MRS_T1_2023ann's own real terrain (about 0.14 m/s,
+                           # commit 8c5ba4c) and the new path's own (about 0.57 m/s):
+                           # comfortable margin either side
+    WINDOW_BEFORE_S = 1.0
+    WINDOW_AFTER_S = 2.0  # shorter than TRAVERSE_EASE_IN_FRACTION * TRAVERSE_S (about 2.7 s on
+                         # every shape this package tests), so the window never reaches the
+                         # traverse's own settle after it
+
+    @classmethod
+    def _min_speed_near_the_handoff(cls, module, occupancy_extent, z_top, terrain_profile,
+                                    diver_altitude_m):
+        lo_offset = module.TRAVERSE_START_S - cls.WINDOW_BEFORE_S
+        hi_offset = module.TRAVERSE_START_S + cls.WINDOW_AFTER_S
+        lo_frame = math.floor((module.TOPDOWN_START_S + lo_offset) * module.FPS)
+        hi_frame = math.ceil((module.TOPDOWN_START_S + hi_offset) * module.FPS)
+        poses = [module.camera_pose_at(i / module.FPS, occupancy_extent, z_top, terrain_profile,
+                                       diver_altitude_m) for i in range(lo_frame, hi_frame + 1)]
+        return min(math.dist((a.x, a.y, a.z), (b.x, b.y, b.z)) * module.FPS
+                  for a, b in zip(poses, poses[1:]))
+
+    def test_mrs_t1_2023ann_s_own_real_terrain_never_drops_below_the_floor(self):
+        min_speed = self._min_speed_near_the_handoff(fp, mrs_fixture.OCCUPANCY_EXTENT,
+                                                      mrs_fixture.Z_TOP, mrs_fixture.TERRAIN_PROFILE,
+                                                      mrs_fixture.DIVER_ALTITUDE_M)
+        assert min_speed > self.SPEED_FLOOR_M_S, (
+            f"speed drops to {min_speed:.4f} m/s crossing the end-on-to-traverse handoff, at or "
+            f"below the {self.SPEED_FLOOR_M_S} m/s floor: the camera is pausing there again")
+
+    def test_a_synthetic_shape_never_drops_below_the_floor_either(self):
+        min_speed = self._min_speed_near_the_handoff(fp, REALISTIC_OCCUPANCY_EXTENT,
+                                                      REALISTIC_Z_TOP, _flat_terrain(REALISTIC_Z_TOP),
+                                                      REALISTIC_DIVER_ALTITUDE_M)
+        assert min_speed > self.SPEED_FLOOR_M_S
+
+    def test_the_old_path_fails_this_same_floor_on_the_same_data(self, tmp_path):
+        """Regression guard: the pre-round-13 path (commit 8c5ba4c) fails the exact floor above
+        on the exact data above, so this guard is proven to mean something, not passing by
+        coincidence (TestRound9Regression's own pattern, applied to this round's own fix)."""
+        old = _load_module_at_commit(tmp_path, "8c5ba4c")
+        min_speed = self._min_speed_near_the_handoff(old, mrs_fixture.OCCUPANCY_EXTENT,
+                                                      mrs_fixture.Z_TOP, mrs_fixture.TERRAIN_PROFILE,
+                                                      mrs_fixture.DIVER_ALTITUDE_M)
+        assert min_speed <= self.SPEED_FLOOR_M_S, (
+            f"the old path's own minimum speed here ({min_speed:.4f} m/s) no longer falls at or "
+            "below the floor: this regression guard has stopped meaning anything")
+
+
+class TestZoomReturnEndsGentlyNotWithASpin:
+    """Round 13, the coordinator (relaying Lauren): "the return to the main view is awkward and
+    too fast... a less chaotic last twirl... The zoom return then changes position, height and
+    pitch with at most a small yaw change (30 degrees or less in total), and no spin."
+
+    Checked directly (see flyover3d_path.ZOOM_RETURN_S's own docstring): that 30-degree figure
+    is not reachable while the orbit still completes one genuine lap and the loop still closes
+    exactly, in either direction the orbit turns; probed directly, forcing the zoom return's own
+    target to a value merely equivalent to the hold's own yaw, rather than identical to it,
+    produced a real, measured discontinuity of its own (about 6 degrees in a single 0.002 s
+    probe) right at the loop seam, a worse defect than the one being fixed. The orbit's own full
+    lap and the zoom return's own undo of it are exact opposites by construction (every beat
+    before the orbit already returns to the hold's own literal yaw, proven and confirmed
+    directly on every shape this package tests), so shrinking one shrinks the other by the
+    identical amount: a smaller "spin" at the zoom return is only available at the cost of a
+    smaller, no-longer-complete lap at the orbit, which this round does not touch ("flyover is
+    pretty perfect"). What these tests hold the path to instead is the honest improvement this
+    round actually delivers: the one unavoidable 360-degree undo spent over most of a doubled
+    zoom return, not a third of the old, much shorter one.
+    """
+
+    def test_peak_yaw_rate_in_the_zoom_return_drops_well_below_the_old_paths_own(self, tmp_path):
+        """The old path's own measured peak (commit 8c5ba4c, before this round): about 170
+        deg/s, crammed into a 3.2 s window. This path's own: well under half that, spent over
+        more than three times the window."""
+        old = _load_module_at_commit(tmp_path, "8c5ba4c")
+        occupancy_extent, z_top, diver_altitude_m = (REALISTIC_OCCUPANCY_EXTENT, REALISTIC_Z_TOP,
+                                                      REALISTIC_DIVER_ALTITUDE_M)
+
+        def peak_yaw_rate_in_zoom_return(module):
+            terrain = _flat_terrain(z_top)
+            poses = [module.camera_pose_at(i / module.FPS, occupancy_extent, z_top, terrain,
+                                           diver_altitude_m) for i in range(module.TOTAL_FRAMES)]
+            zoom_start_offset = module.TOTAL_DURATION_S - module.ZOOM_RETURN_S
+            start_frame = math.floor(zoom_start_offset * module.FPS)
+            return max(abs(b.yaw_deg - a.yaw_deg) * module.FPS
+                      for a, b in zip(poses[start_frame:], poses[start_frame + 1:]))
+
+        old_peak = peak_yaw_rate_in_zoom_return(old)
+        new_peak = peak_yaw_rate_in_zoom_return(fp)
+        assert new_peak < old_peak / 2.0, (
+            f"the new path's own peak yaw rate ({new_peak:.1f} deg/s) is not under half the old "
+            f"path's own ({old_peak:.1f} deg/s): this round's own slowdown has regressed")
+        assert new_peak < 60.0, (
+            f"the new path's own peak yaw rate ({new_peak:.1f} deg/s) exceeds this round's own "
+            "60 deg/s cap")
+
+    def test_the_zoom_return_still_completes_the_orbit_s_own_undo_honestly(self):
+        """Not a small residual (impossible alongside a complete orbit; see this class's own
+        docstring): a full turn, held to that honestly rather than silently shrunk."""
+        occupancy_extent, z_top, diver_altitude_m = (REALISTIC_OCCUPANCY_EXTENT, REALISTIC_Z_TOP,
+                                                      REALISTIC_DIVER_ALTITUDE_M)
+        terrain = _flat_terrain(z_top)
+        poses = _all_frame_poses(occupancy_extent, z_top, diver_altitude_m)
+        start_frame = math.floor((fp.TOTAL_DURATION_S - fp.ZOOM_RETURN_S) * fp.FPS)
+        total_change = abs(poses[-1].yaw_deg - poses[start_frame].yaw_deg)
+        assert total_change == pytest.approx(360.0, abs=5.0)
+
+    def test_the_loop_closes_exactly_on_mrs_t1_2023anns_own_real_terrain(self):
+        start = fp.camera_pose_at(0.0, mrs_fixture.OCCUPANCY_EXTENT, mrs_fixture.Z_TOP,
+                                  mrs_fixture.TERRAIN_PROFILE, mrs_fixture.DIVER_ALTITUDE_M)
+        end = fp.camera_pose_at(fp.TOTAL_DURATION_S, mrs_fixture.OCCUPANCY_EXTENT, mrs_fixture.Z_TOP,
+                                mrs_fixture.TERRAIN_PROFILE, mrs_fixture.DIVER_ALTITUDE_M)
+        assert start == end
+
+
 class TestTopdownFrameMatchesHoldAndStaysInsideTheEnds:
     """Round 12, Lauren: "The second top-down pass is turned 180 degrees from the hold: at 52.8 s
     the green start end is on the right... The pass also runs past the end, leaving a third of

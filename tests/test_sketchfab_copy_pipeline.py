@@ -1,0 +1,325 @@
+"""
+Module: tests/test_sketchfab_copy_pipeline.py
+Purpose: src/sketchfab_copy.py's Metashape-side pipeline (run_sketchfab_copy):
+    importModel, copy, decimate, buildUV, buildTexture, the colour check,
+    export, zip and publish, wired together against the fake Metashape.
+    The colour check's own statistics are proven correct, independent of
+    Metashape, in tests/test_sketchfab_colour_check.py; this file proves
+    the wiring: real data flows from A to B through the actual calls, is
+    written to real files, read back, and gates the zip and the publish
+    call exactly as it should, and the temporary chunk never survives.
+Inputs: a tiny real OBJ and MTL fixture this file writes per test, with a
+    texture page registered through the fake's register_test_image.
+Outputs: none outside tmp_path.
+Environment: runs under the default test Python
+    (/mnt/rip/vicarius_drive/vicarius_ui_os/.venv/bin/python); the fake
+    Metashape stands in for the real one, so no card or process is touched.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+CLONE = Path(__file__).resolve().parent.parent
+SRC = CLONE / "src"
+FAKE = CLONE / "tests" / "fake_metashape"
+sys.path.insert(0, str(SRC))
+sys.path.insert(0, str(FAKE))
+
+import sketchfab_copy as sc  # noqa: E402
+import Metashape as fake_ms  # noqa: E402
+
+READABLE_ID = "MRS_T1_2023ann"
+A_FILL = (90, 110, 130)
+
+
+def write_obj_fixture(folder: Path, readable_id: str, faces: int = 4, texture_fill=A_FILL) -> str:
+    """A tiny real OBJ + MTL with `faces` faces and one registered texture page; returns the OBJ path."""
+    folder.mkdir(parents=True, exist_ok=True)
+    obj_path = folder / f"{readable_id}.obj"
+    mtl_path = folder / f"{readable_id}.mtl"
+    tif_path = folder / f"{readable_id}.tif"
+    lines = ["v 0 0 0", "v 1 0 0", "v 0 1 0"]
+    faces_lines = ["f 1 2 3"] * faces
+    obj_path.write_text("\n".join(lines + faces_lines) + "\n", encoding="utf-8")
+    mtl_path.write_text("newmtl m\nmap_Kd " + tif_path.name + "\n", encoding="utf-8")
+    fake_ms.register_test_image(str(tif_path), 8, 8, texture_fill, channels=3, full_scale=255)
+    return str(obj_path)
+
+
+def base_settings(**overrides) -> dict:
+    """A validated-shape sketchfab settings block, small and fast for a test."""
+    settings = {"enabled": True, "max_faces": 100, "texture_size_px": 64, "max_upload_mb": 200,
+               "is_private": True, "is_draft": False, "keyring_entry": "sketchfab_api_key",
+               "tags": ["TCRMP", "coral reef"]}
+    settings.update(overrides)
+    return settings
+
+
+def base_plan(obj_path: str, output_folder: str, **overrides) -> dict:
+    plan = {"readable_id": READABLE_ID, "obj_path": obj_path, "output_folder": output_folder,
+           "settings": base_settings(), "publish": True, "title": "MRS T1 2023 Annual",
+           "description": "A TCRMP 3D reef survey.", "tags": ["TCRMP"]}
+    plan.update(overrides)
+    return plan
+
+
+@pytest.fixture(autouse=True)
+def _clear_publish_call(monkeypatch):
+    """LAST_PUBLISH_CALL and the token env var never leak between tests."""
+    fake_ms.LAST_PUBLISH_CALL = None
+    monkeypatch.delenv(sc.SKETCHFAB_TOKEN_ENV, raising=False)
+    monkeypatch.delenv("FAKE_MS_SKETCHFAB_SHIFT", raising=False)
+    yield
+    fake_ms.LAST_PUBLISH_CALL = None
+
+
+def _stub_rest(monkeypatch, uid="abc123"):
+    """Stub the REST lookup so a pipeline test never reaches the network."""
+    monkeypatch.setattr(sc, "find_uploaded_model", lambda token, title, opener=None: {"uid": uid})
+    monkeypatch.setattr(sc, "wait_for_processing", lambda token, uid, **kwargs: {"uid": uid})
+
+
+# -- switched off: no Metashape call at all ------------------------------------------------------
+
+def test_switched_off_touches_no_chunk_and_returns_a_note(tmp_path):
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"), settings=base_settings(enabled=False))
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert result["enabled"] is False
+    assert "switched off" in result["note"]
+    assert doc.chunks == []
+
+
+# -- a missing delivered OBJ is a note, not a crash -----------------------------------------------
+
+def test_a_missing_obj_is_a_note(tmp_path):
+    doc = fake_ms.Document()
+    plan = base_plan(str(tmp_path / "nope.obj"), str(tmp_path / "out"))
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert result["published"] is False
+    assert "does not exist" in result["note"]
+    assert doc.chunks == []
+
+
+# -- the temporary chunk never survives, success or failure --------------------------------------
+
+@pytest.mark.parametrize("publish,token", [(True, "tok"), (False, ""), (True, "")])
+def test_the_temporary_chunk_is_always_removed(tmp_path, monkeypatch, publish, token):
+    if token:
+        monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, token)
+    _stub_rest(monkeypatch)
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"), publish=publish)
+
+    sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert doc.chunks == []
+
+
+# -- the colour-correct path: build, pass, zip, publish -------------------------------------------
+
+def test_a_correct_transfer_passes_zips_and_publishes(tmp_path, monkeypatch):
+    monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok-12345")
+    _stub_rest(monkeypatch, uid="uid-999")
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"))
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert result["colour_check"]["passed"] is True
+    assert result["note"] is None
+    assert result["published"] is True
+    assert result["sketchfab_uid"] == "uid-999"
+    assert result["sketchfab_url"].endswith("uid-999")
+    assert result["sketchfab_uploaded_at"]
+    assert result["faces"] <= base_settings()["max_faces"]
+    assert os.path.isfile(result["zip_path"])
+    with zipfile.ZipFile(result["zip_path"]) as archive:
+        names = sorted(os.path.basename(n) for n in archive.namelist())
+        assert names == sorted(os.path.basename(p) for p in result["files"])
+        assert any(n.endswith(".obj") for n in names)
+        assert any(n.endswith(".mtl") for n in names)
+        assert any(n.endswith(".jpg") for n in names)
+    assert fake_ms.LAST_PUBLISH_CALL["token"] == "tok-12345"
+    assert fake_ms.LAST_PUBLISH_CALL["is_private"] is True
+    assert fake_ms.LAST_PUBLISH_CALL["service"] == fake_ms.ServiceType.ServiceSketchfab
+    assert fake_ms.LAST_PUBLISH_CALL["source_data"] == fake_ms.DataSource.ModelData
+
+
+def test_building_from_photos_would_be_caught_by_the_colour_check(tmp_path):
+    """A sanity check on the fake itself: a buildTexture sourced from images (the path the real
+    Sketchfab copy never takes) produces a texture visibly different from A's, so the colour
+    check this module runs would refuse it. Exercises the fake's two source paths directly,
+    beneath run_sketchfab_copy (which always passes ModelData), to prove the fake can tell them
+    apart at all."""
+    doc = fake_ms.Document()
+    chunk = doc.addChunk()
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    chunk.importModel(path=obj_path, format=fake_ms.ModelFormat.ModelFormatOBJ, replace_asset=True)
+    model_a = chunk.model
+    model_b = model_a.copy()
+    chunk.model = model_b
+    chunk.buildTexture(texture_size=64, source_data=fake_ms.DataSource.ImagesData, transfer_texture=False)
+    out = tmp_path / "b.obj"
+    chunk.exportModel(path=str(out), model=model_b.key, format=fake_ms.ModelFormat.ModelFormatOBJ,
+                      texture_format=fake_ms.ImageFormat.ImageFormatJPEG, save_texture=True)
+    b_jpg = str(out)[:-4] + ".jpg"
+    a_tif = str(tmp_path / "models" / READABLE_ID / f"{READABLE_ID}.tif")
+    check = sc.compare_exported_colour(fake_ms, [a_tif], b_jpg)
+    assert check["passed"] is False
+
+
+def test_a_drifted_transfer_fails_the_colour_check_and_is_never_published(tmp_path, monkeypatch):
+    monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
+    monkeypatch.setenv("FAKE_MS_SKETCHFAB_SHIFT", "Chunk 1")   # the first chunk addChunk() mints in a fresh doc
+    _stub_rest(monkeypatch)
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"))
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert result["colour_check"]["passed"] is False
+    assert "colour check failed" in result["note"]
+    assert result["published"] is False
+    assert result["zip_path"] is None
+    assert fake_ms.LAST_PUBLISH_CALL is None
+
+
+# -- publish gating: dry run and a missing token --------------------------------------------------
+
+def test_publish_false_builds_and_checks_but_never_calls_publishdata(tmp_path, monkeypatch):
+    monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")  # present, but publish=False must still skip it
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"), publish=False)
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert result["published"] is False
+    assert "not published" in result["note"]
+    assert fake_ms.LAST_PUBLISH_CALL is None
+    assert os.path.isfile(result["zip_path"])  # built and checked regardless
+
+
+def test_no_token_in_the_environment_skips_publish_with_a_note(tmp_path):
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"))
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert result["published"] is False
+    assert sc.SKETCHFAB_TOKEN_ENV in result["note"]
+    assert fake_ms.LAST_PUBLISH_CALL is None
+
+
+# -- the zip-size retry: at most 3 tries, calibrated against the fake's own measured sizes --------
+
+def test_zip_oversized_on_every_try_is_refused_after_three_tries(tmp_path):
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID, faces=50)
+    doc = fake_ms.Document()
+    tiny_cap = 0.000001  # smaller than any non-empty zip could ever be
+    # max_faces well above MIN_RETRY_FACE_COUNT so _retry_face_counts actually proposes all
+    # three tries, rather than stopping early because a smaller candidate hit the floor.
+    plan = base_plan(obj_path, str(tmp_path / "out"),
+                     settings=base_settings(max_faces=100_000, max_upload_mb=tiny_cap))
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert result["published"] is False
+    assert "over the" in result["note"] and "MB limit" in result["note"]
+    assert result["retries"] == sc.ZIP_SIZE_RETRY_MAX_TRIES - 1
+
+
+def test_zip_too_big_at_full_size_but_fitting_after_one_retry_succeeds(tmp_path, monkeypatch):
+    """Calibrated against the fake's own measured sizes (never a guessed compression ratio): build
+    once at max_faces and once at the first retry's smaller face count, then set max_upload_mb
+    strictly between the two measured zip sizes, so the pipeline must retry exactly once and
+    then succeed."""
+    monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
+    _stub_rest(monkeypatch)
+    big_faces = 20000
+    small_faces = int(big_faces * sc.ZIP_SIZE_RETRY_FACE_FACTOR)
+
+    def zip_bytes_at(face_count: int, tag: str) -> int:
+        calib_dir = tmp_path / f"calib_{tag}"
+        obj = write_obj_fixture(calib_dir / "models" / READABLE_ID, READABLE_ID, faces=face_count)
+        calib_doc = fake_ms.Document()
+        calib_chunk = calib_doc.addChunk()
+        calib_chunk.importModel(path=obj, format=fake_ms.ModelFormat.ModelFormatOBJ, replace_asset=True)
+        model_a = calib_chunk.model
+        work = calib_dir / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        variant = sc._build_variant(fake_ms, calib_chunk, model_a, base_settings(max_faces=face_count),
+                                    face_count, str(work), READABLE_ID)
+        return variant["zip_bytes"]
+
+    big_zip_bytes = zip_bytes_at(big_faces, "big")
+    small_zip_bytes = zip_bytes_at(small_faces, "small")
+    assert small_zip_bytes < big_zip_bytes, "the calibration needs a real size difference to test against"
+    cap_mb = (big_zip_bytes + small_zip_bytes) / 2 / 1_000_000
+
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID, faces=big_faces)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"),
+                     settings=base_settings(max_faces=big_faces, max_upload_mb=cap_mb))
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert result["retries"] == 1
+    assert result["published"] is True
+    assert result["zip_bytes"] <= cap_mb * 1_000_000
+
+
+def test_retry_face_counts_are_strictly_decreasing_and_at_most_three():
+    counts = sc._retry_face_counts(1_000_000)
+    assert len(counts) <= sc.ZIP_SIZE_RETRY_MAX_TRIES
+    assert counts[0] == 1_000_000
+    assert all(b < a for a, b in zip(counts, counts[1:]))
+    assert all(c >= sc.MIN_RETRY_FACE_COUNT for c in counts)
+
+
+def test_retry_face_counts_never_retries_below_the_floor_twice():
+    """A model near MIN_RETRY_FACE_COUNT stops proposing new tries once a candidate would not
+    actually shrink further (the floor was already reached)."""
+    counts = sc._retry_face_counts(sc.MIN_RETRY_FACE_COUNT + 1)
+    assert len(counts) <= 2
+
+
+# -- the token never reaches a written file --------------------------------------------------------
+
+def test_the_token_never_appears_in_any_file_this_module_writes(tmp_path, monkeypatch):
+    secret = "sk_live_not_a_real_token_9f8e7d6c5b4a"
+    monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, secret)
+    _stub_rest(monkeypatch)
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    out_root = tmp_path / "out"
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(out_root))
+
+    sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    scanned = 0
+    for root, _dirs, files in os.walk(out_root):
+        for name in files:
+            scanned += 1
+            path = os.path.join(root, name)
+            try:
+                content = Path(path).read_bytes()
+            except OSError:
+                continue
+            assert secret.encode() not in content, f"the token appeared in {path}"
+    assert scanned > 0  # the walk actually looked at something

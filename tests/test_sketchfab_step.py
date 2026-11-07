@@ -31,13 +31,14 @@ READABLE_ID = "MRS_T1_2024ann"
 MODEL_EXPORT = {"path": "/x/models/MRS_T1_2024ann/MRS_T1_2024ann.obj", "files": {}}
 
 
-def make_exporter(tmp_path: Path, **sketchfab_overrides) -> step2_export.Exporter:
+def make_exporter(tmp_path: Path, run_kind: str = "driver", **sketchfab_overrides) -> step2_export.Exporter:
     """A minimal real Exporter over a real output folder, sketchfab overridden for the test."""
     full_params, _version = params_module.load()
     full_params["sketchfab"] = dict(full_params["sketchfab"], **sketchfab_overrides)
     output = tmp_path / "MRS_T1_3doutput"
     output.mkdir(parents=True, exist_ok=True)
-    return step2_export.Exporter(ms=None, plan={"params": full_params, "output_folder": str(output)})
+    return step2_export.Exporter(ms=None, plan={"params": full_params, "output_folder": str(output),
+                                               "run_kind": run_kind})
 
 
 # -- run_chunk's ordering ---------------------------------------------------------------------------
@@ -128,6 +129,58 @@ def test_an_unanticipated_failure_inside_the_pipeline_is_still_only_a_note(tmp_p
     record = exporter.step_sketchfab(READABLE_ID, {})
     assert record["published"] is False
     assert "failed unexpectedly" in record["note"]
+
+
+# -- review Note F: a test run never publishes ------------------------------------------------------
+
+def _capture_plan(monkeypatch):
+    """Stub sketchfab_copy.run_sketchfab_copy to capture the plan step_sketchfab built it, rather
+    than running the real pipeline (which needs a real OBJ, MTL and texture page, covered
+    end to end in tests/test_sketchfab_copy_pipeline.py; this file's own concern is the plan
+    step_sketchfab hands it, not the build itself)."""
+    captured = {}
+
+    def fake_run_sketchfab_copy(ms, doc, plan):
+        captured["plan"] = plan
+        return {"published": False, "faces": None, "files": {}, "note": "stub"}
+
+    monkeypatch.setattr(step2_export.sketchfab_copy, "run_sketchfab_copy", fake_run_sketchfab_copy)
+    return captured
+
+
+def test_a_test_run_never_publishes_even_when_sketchfab_is_otherwise_ready(tmp_path, monkeypatch):
+    """A test run (run_kind="test") still builds and checks, but must never add a model to the
+    real Sketchfab account, regardless of sketchfab.enabled or the OBJ's own state."""
+    exporter = make_exporter(tmp_path, run_kind="test", enabled=True)
+    captured = _capture_plan(monkeypatch)
+
+    exporter.step_sketchfab(READABLE_ID, MODEL_EXPORT)
+
+    assert captured["plan"]["publish"] is False
+
+
+def test_a_driver_run_is_allowed_to_publish(tmp_path, monkeypatch):
+    """The other half of the same check: a driver run (run_kind="driver", what a real Voyager 2
+    turn always carries) still sets publish=True, so the fix does not disable publishing
+    altogether."""
+    exporter = make_exporter(tmp_path, run_kind="driver", enabled=True)
+    captured = _capture_plan(monkeypatch)
+
+    exporter.step_sketchfab(READABLE_ID, MODEL_EXPORT)
+
+    assert captured["plan"]["publish"] is True
+
+
+def test_a_plan_with_no_recognised_run_kind_fails_safe_toward_never_publishing(tmp_path, monkeypatch):
+    """A plan naming neither "driver" nor "test" (missing, blank, or a future value this build
+    does not know about) must never be read as license to publish."""
+    exporter = make_exporter(tmp_path, enabled=True)
+    exporter.plan.pop("run_kind", None)
+    captured = _capture_plan(monkeypatch)
+
+    exporter.step_sketchfab(READABLE_ID, MODEL_EXPORT)
+
+    assert captured["plan"]["publish"] is False
 
 
 def test_a_successful_record_lets_a_later_resume_skip_rebuilding(tmp_path):

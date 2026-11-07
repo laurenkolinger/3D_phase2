@@ -74,6 +74,14 @@ EXIT_REFUSED = 3
 EXIT_PAUSED = 42
 PLAN_KEYS = ("psx", "processing_folder", "output_folder", "ids", "params", "limits", "run_id",
              "run_folder", "run_kind", "scale_utils_dir", "force", "pause_sentinel", "gpu_mask", "psx_out")
+# manifest_out.RUN_KINDS ("driver", "test"); defined again here, matching run_phase2.py's own
+# DRIVER_RUN_KIND and TEST_RUN_KIND, rather than imported, because this file runs inside
+# Metashape's embedded Python, a separate process from run_phase2.py's (review Note F: a test
+# run must never publish to the real Sketchfab account). step_sketchfab checks for
+# DRIVER_RUN_KIND, not against TEST_RUN_KIND, so a plan carrying neither (missing, blank, or an
+# unrecognised run_kind) fails safe toward never publishing rather than toward publishing.
+DRIVER_RUN_KIND = "driver"
+TEST_RUN_KIND = "test"
 RUN_STATE = "_run_state.json"
 RESULTS_SUBDIR = os.path.join("logs", "step2_results")
 # Stamped into the resume record: products recorded under another layout (the
@@ -968,7 +976,11 @@ class Exporter:
         before anything is zipped or published. A nice-to-have, the same guarantee
         step_flyover keeps: this method never raises ChunkFailed, so a copy that is switched
         off, whose colour check fails, whose zip never fits sketchfab.max_upload_mb, or whose
-        publish is refused only ever costs the survey a note, never the turn.
+        publish is refused only ever costs the survey a note, never the turn. Only a driver run
+        (self.plan.get("run_kind") == DRIVER_RUN_KIND) publishes; a test run, or a plan carrying
+        no recognised run_kind at all, still builds and checks but never publishes (review Note
+        F): a test run is not a real survey's turn, and must never add a model to the real
+        Sketchfab account.
         sketchfab_copy.py adds its own temporary chunk to this document for the work and
         removes it again before returning (its own `finally`), so nothing it does changes
         what save_working_copy() saves afterwards.
@@ -981,7 +993,8 @@ class Exporter:
         """
         settings = self.params["sketchfab"]
         plan = {"readable_id": readable_id, "obj_path": model_export.get("path"), "output_folder": self.out,
-                "settings": settings, "publish": True, "title": readable_id,
+                "settings": settings, "publish": self.plan.get("run_kind") == DRIVER_RUN_KIND,
+                "title": readable_id,
                 "description": f"A TCRMP 3D reef survey, {readable_id}, built by VICARIUS Voyager 2.",
                 "tags": settings["tags"]}
         try:

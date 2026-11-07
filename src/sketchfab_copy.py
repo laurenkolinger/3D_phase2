@@ -90,8 +90,10 @@ PLAN_KEYS = ("readable_id", "obj_path", "output_folder", "settings", "publish", 
 
 # -- where the Sketchfab API token travels ---------------------------------------------------
 # Lauren's rule: the token reaches this process only through this environment variable, never a
-# command-line argument, a log line, the plan JSON, or a test fixture (checked by
-# tests/test_sketchfab_token_never_logged.py, which greps every file this module writes).
+# command-line argument, a log line, or the plan JSON. Checked by grepping every file a build
+# writes: tests/test_sketchfab_copy_pipeline.py's
+# test_the_token_never_appears_in_any_file_this_module_writes and
+# tests/test_sketchfab_publish_tool.py's test_the_token_never_appears_in_the_plan_or_the_log.
 SKETCHFAB_TOKEN_ENV = "VICARIUS_SKETCHFAB_TOKEN"
 
 # -- the colour check: pure Python, no numpy ---------------------------------------------------
@@ -583,7 +585,7 @@ def run_sketchfab_copy(ms, doc, plan: dict) -> dict:
                           token=token, is_private=settings["is_private"], is_draft=settings["is_draft"])
         try:
             found = find_uploaded_model(token, plan["title"])
-            status = wait_for_processing(token, found["uid"])
+            wait_for_processing(token, found["uid"])  # blocks until Sketchfab's own processing is done
         except SketchfabCopyError as exc:
             result["note"] = f"published, but the Sketchfab link could not be confirmed: {exc}"
             return result

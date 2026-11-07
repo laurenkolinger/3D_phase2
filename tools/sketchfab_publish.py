@@ -76,9 +76,10 @@ SKETCHFAB_OUTPUT_SUBFOLDER = "sketchfab"
 # The driver's own service account for every read-only Shelf fetch (CLAUDE.md: "the raw video
 # archive shares ... are read-only for every agent and for the driver_svc account"); the identity
 # file path below is this tool's own default and is unverified against a real NAS login, since
-# no model has yet needed the Shelf fetch path for real (the brief's integration run uses a
-# survey already on local staging). Override with --ssh-identity or SKETCHFAB_SSH_IDENTITY if it
-# differs; flagged as open in this build's report.
+# no survey has yet needed the Shelf-fetch path for real (this build's integration run used a
+# survey still on local staging, so only find_on_voyager2_stage was exercised against real data).
+# Override with the SKETCHFAB_SSH_IDENTITY environment variable if it differs; flagged as open in
+# this build's report.
 SSH_USER_DEFAULT = "driver_svc"
 SSH_IDENTITY_ENV = "SKETCHFAB_SSH_IDENTITY"
 SSH_IDENTITY_DEFAULT = str(Path.home() / ".ssh" / "driver_svc_ed25519")

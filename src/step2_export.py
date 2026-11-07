@@ -53,6 +53,7 @@ import signal
 import subprocess
 import sys
 import time
+from typing import Optional
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -64,6 +65,7 @@ import measures  # noqa: E402
 import preview  # noqa: E402
 import raster_extent  # noqa: E402
 import sketchfab_copy  # noqa: E402
+import sketchfab_metadata  # noqa: E402
 import space_check  # noqa: E402
 import tiff_check  # noqa: E402
 from fileio import atomic_write_text  # noqa: E402
@@ -966,7 +968,7 @@ class Exporter:
                 "held_back": record.get("held_back"), "before": record.get("before"),
                 "seconds": round(now_s() - started, 1)}
 
-    def step_sketchfab(self, readable_id: str, model_export: dict) -> dict:
+    def step_sketchfab(self, readable_id: str, model_export: dict, scan: Optional[dict] = None) -> dict:
         """Build and, unless told not to, publish one survey's Sketchfab-ready copy.
 
         Lauren's ruling: this is built with Metashape's own Python API, never Blender, and
@@ -987,16 +989,28 @@ class Exporter:
 
         Parameters:
             model_export: step_model's own result record, read for the delivered OBJ's path.
+            scan: run_chunk's own measurement record, for the description's scale error and
+                coverage lines (tally.row_facts reads the identical dict, once this turn's own
+                Metashape child has exited, for the registry's own voyager2 facts). The title
+                falls back to this survey's bare site code, and the description leaves out the
+                filmed date: self.plan carries neither original_videos nor the platform's site
+                code table (review, known and accepted; tools/sketchfab_publish.py's own
+                retroactive path has both, from the registry directly).
 
         Returns:
             sketchfab_copy.run_sketchfab_copy's own result dict (see its docstring).
         """
         settings = self.params["sketchfab"]
+        scan = scan or {}
+        length_m, width_m = sketchfab_metadata.coverage_length_and_width(scan.get("scan_extent"))
+        title = sketchfab_metadata.build_title(readable_id, {})
+        description = sketchfab_metadata.build_description(
+            coverage_area_m2=scan.get("scan_area_m2"), coverage_length_m=length_m, coverage_width_m=width_m,
+            scale_error_pct=scan.get("scale_error_pct"), scale_error_mm=scan.get("scale_error_mm"),
+            target_faces=settings.get("max_faces"), texture_size_px=settings.get("texture_size_px"))
         plan = {"readable_id": readable_id, "obj_path": model_export.get("path"), "output_folder": self.out,
                 "settings": settings, "publish": self.plan.get("run_kind") == DRIVER_RUN_KIND,
-                "title": readable_id,
-                "description": f"A TCRMP 3D reef survey, {readable_id}, built by VICARIUS Voyager 2.",
-                "tags": settings["tags"]}
+                "title": title, "description": description, "tags": settings["tags"]}
         try:
             record = sketchfab_copy.run_sketchfab_copy(self.ms, self.doc, plan)
         except Exception as exc:  # silent-ok: a Sketchfab copy failure is a note, never a ChunkFailed (Lauren's ruling)
@@ -1350,8 +1364,8 @@ class Exporter:
             # calling it at all while the setting is off would put a "sketchfab" stage on every
             # real survey's registry row forever. With the setting off a turn must be
             # indistinguishable from one that never had this step.
-            self.run_step(result, "sketchfab", readable_id, lambda: self.step_sketchfab(readable_id, model_export),
-                         mode)
+            self.run_step(result, "sketchfab", readable_id,
+                         lambda: self.step_sketchfab(readable_id, model_export, scan), mode)
         self.run_step(result, "markers", readable_id, lambda: self.step_markers(readable_id, chunk, ortho), mode)
         self.run_step(result, "report", readable_id, lambda: self.step_report(readable_id, chunk, ortho), mode)
         self.run_step(result, "manual_edit_report", readable_id, lambda: self.step_manual_edit_report(readable_id), mode,

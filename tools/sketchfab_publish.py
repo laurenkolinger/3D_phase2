@@ -62,12 +62,14 @@ from typing import Optional
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
+import flyover  # noqa: E402
 import locations  # noqa: E402
 import params as params_mod  # noqa: E402
 import registry_client  # noqa: E402
 import run_phase2  # noqa: E402
 import sketchfab_copy  # noqa: E402
 import sketchfab_lookup  # noqa: E402
+import sketchfab_metadata  # noqa: E402
 import tally  # noqa: E402
 
 AST = timezone(timedelta(hours=-4))
@@ -283,11 +285,82 @@ def _stage_copy_is_verified_complete(model_folder: Path, readable_id: str) -> bo
     return isinstance(data, dict) and data.get("complete") is True
 
 
+def _fact_float(readable_id: str, key: str) -> Optional[float]:
+    """registry_client.fact_value(readable_id, key) as a float, or None when absent or unparsable
+    (the registry stores every fact as text; this tool never shows a bad parse as a 0 or a crash)."""
+    value = registry_client.fact_value(readable_id, key)
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _coverage_facts(readable_id: str) -> tuple:
+    """(area_m2, length_m, width_m) for the description, each possibly None.
+
+    Reads the newer coverage_area_m2, coverage_length_m and coverage_width_m facts first
+    (tally.row_facts's own plainer names, survey-4 T20261104-170423); a survey processed before
+    those shipped and never retallied since (found true of MRS_T1_2024ann itself, built 2026-09)
+    carries only the older scan_area_m2 and scan_extent they were derived from, so this falls
+    back to deriving the same span from scan_extent with sketchfab_metadata.coverage_length_and_width when
+    the newer facts are missing, rather than silently reporting less than the registry holds.
+    """
+    area = _fact_float(readable_id, "coverage_area_m2")
+    length = _fact_float(readable_id, "coverage_length_m")
+    width = _fact_float(readable_id, "coverage_width_m")
+    if area is None:
+        area = _fact_float(readable_id, "scan_area_m2")
+    if length is None or width is None:
+        raw_extent = registry_client.fact_value(readable_id, "scan_extent")
+        if raw_extent:
+            try:
+                derived_length, derived_width = sketchfab_metadata.coverage_length_and_width(
+                    json.loads(raw_extent))
+            except (ValueError, TypeError):
+                derived_length, derived_width = None, None
+            length = derived_length if length is None else length
+            width = derived_width if width is None else width
+    return area, length, width
+
+
+def title_and_description(row: dict, readable_id: str, settings: dict, site_names: dict) -> tuple:
+    """(title, description) for readable_id: sketchfab_metadata.build_title and build_description,
+    fed from `row` (the registry's own core columns: original_videos, for the filmed date) and
+    its voyager2 facts (scale_error_pct, scale_error_mm, and _coverage_facts's own area, length
+    and width). target_faces and texture_size_px come from `settings`, the decimation and texture
+    target this copy was built to, not a promise about the exact delivered count: a zip over
+    sketchfab.max_upload_mb can be rebuilt at a smaller face count (up to 3 tries) after this
+    plan, hence this description, is already built (review: known, accepted; see this tool's own
+    report for the alternative, publishing title and description only after the zip is final).
+    A fact this function could not find is simply left out (sketchfab_metadata's own rule).
+    """
+    area_m2, length_m, width_m = _coverage_facts(readable_id)
+    description = sketchfab_metadata.build_description(
+        date_filmed=sketchfab_metadata.filmed_date_words(row.get("original_videos")),
+        coverage_area_m2=area_m2, coverage_length_m=length_m, coverage_width_m=width_m,
+        scale_error_pct=_fact_float(readable_id, "scale_error_pct"),
+        scale_error_mm=_fact_float(readable_id, "scale_error_mm"),
+        target_faces=settings.get("max_faces"), texture_size_px=settings.get("texture_size_px"))
+    return sketchfab_metadata.build_title(readable_id, site_names), description
+
+
 def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dry_run: bool,
-                   timeout_s: float, ssh_run=None, run=None, stage_root: Optional[Path] = None) -> dict:
+                   timeout_s: float, site_names: Optional[dict] = None,
+                   reference_angle: Optional[tuple] = None, ssh_run=None, run=None,
+                   stage_root: Optional[Path] = None) -> dict:
     """Build, and (unless dry_run) publish, one survey's Sketchfab copy; never raises.
 
     Parameters:
+        site_names: the platform's own site code table (flyover.read_site_names's own shape),
+            for the title and description; {} by default (every title then falls back to the
+            bare site code, build_title's own rule), since a caller that does not care about the
+            exact title text (most of this file's own tests) need not read that CSV at all.
+        reference_angle: reference_long_axis's own return shape, for the orientation PATCH; None
+            (the default) applies shading and a black background to a real publish but no
+            orientation at all, which every test in this file but the ones naming it directly is
+            written to expect.
         ssh_run: the Shelf-fetch command runner (tests pass a stand-in).
         run: the Metashape subprocess runner; None means subprocess.run (tests pass a stand-in).
         stage_root: the Voyager 2 stage to search for a local copy before trying the Shelf;
@@ -299,6 +372,7 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
         "sketchfab_url"}.
     """
     run = run or subprocess.run
+    site_names = site_names if site_names is not None else {}
     readable_id = row["readable_id"]
     record = {"readable_id": readable_id, "status": None, "reason": "", "sketchfab_url": None}
     out = output_root / readable_id
@@ -342,9 +416,9 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
             raise ToolRefusal(f"{readable_id}: no {obj_path}")
         log(f"model folder is {model_folder}")
         publish = not dry_run
+        title, description = title_and_description(row, readable_id, settings, site_names)
         plan = {"readable_id": readable_id, "obj_path": str(obj_path), "output_folder": str(out),
-               "settings": settings, "publish": publish, "title": readable_id,
-               "description": f"A TCRMP 3D reef survey, {readable_id}, built by VICARIUS Voyager 2.",
+               "settings": settings, "publish": publish, "title": title, "description": description,
                "tags": settings["tags"]}
         plan_path, result_path = out / PLAN_NAME, out / RESULT_NAME
         plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
@@ -402,6 +476,15 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
                     outcome["sketchfab_url"] = sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid=found["uid"])
                 except sketchfab_copy.SketchfabCopyError as exc:
                     log(f"published, link pending: {exc}")
+            if outcome.get("sketchfab_uid"):
+                # Shading and a black background apply to every published model regardless;
+                # orientation only when reference_angle is given and this survey's own OBJ (the
+                # same model_folder already resolved above) yields a long axis to compare it to.
+                try:
+                    apply_viewer_options(token, outcome["sketchfab_uid"], row, output_root, reference_angle,
+                                         log=log, ssh_run=ssh_run, stage_root=stage_root)
+                except sketchfab_copy.SketchfabCopyError as exc:
+                    log(f"viewer options not applied: {exc}")
             registry_client.configure(test_run=False)
             registry_client.facts(readable_id, sketchfab_copy.registry_facts(outcome))
             record["status"] = "published"
@@ -477,6 +560,104 @@ def resolve_pending_links(rows: list, settings: dict, output_root: Path) -> list
     return records
 
 
+REFERENCE_READABLE_ID = "MRS_T1_2024ann"  # Lauren's own screenshot: treated as its native, unrotated view
+BACKGROUND_BLACK = {"color": "#000000"}
+
+
+def reference_long_axis(output_root: Path, ssh_run=None, stage_root: Optional[Path] = None) -> Optional[tuple]:
+    """(angle_degrees, vertical_axis_index) of REFERENCE_READABLE_ID's own delivered OBJ: every
+    other model's own orientation PATCH is computed against this. None when the reference's own
+    row, model folder or OBJ cannot be found or read; never fatal to a caller, since shading and
+    background still apply to every model with no orientation at all in that case.
+    """
+    try:
+        rows = registry_client.rows_for(ids=[REFERENCE_READABLE_ID])
+        model_folder = resolve_model_folder(rows[0], REFERENCE_READABLE_ID, output_root, ssh_run=ssh_run,
+                                            stage_root=stage_root)
+        vertices = sketchfab_metadata.read_obj_vertices(str(model_folder / f"{REFERENCE_READABLE_ID}.obj"))
+        return sketchfab_metadata.long_axis_angle_degrees(vertices)
+    except (KeyError, ToolRefusal, sketchfab_copy.SketchfabCopyError, registry_client.RegistryUnavailable):
+        return None
+
+
+def apply_viewer_options(token: str, uid: str, row: dict, output_root: Path, reference_angle: Optional[tuple],
+                         log=None, ssh_run=None, stage_root: Optional[Path] = None) -> None:
+    """PATCH shading (shadeless) and a black background onto uid, always; an orientation that
+    matches this survey's own long axis to reference_angle's, only when reference_angle is given
+    and this survey's own OBJ can be found and read (see sketchfab_metadata's own module-level
+    review comment on what that match does, and does not, confirm). A failure to read this
+    survey's own OBJ, or to compute its angle, is logged (never raised) and simply leaves
+    orientation out: shading and background still PATCH through regardless.
+    """
+    log = log or (lambda message: None)
+    readable_id = row["readable_id"]
+    orientation = None
+    if reference_angle is not None:
+        try:
+            model_folder = resolve_model_folder(row, readable_id, output_root, ssh_run=ssh_run,
+                                                stage_root=stage_root)
+            vertices = sketchfab_metadata.read_obj_vertices(str(model_folder / f"{readable_id}.obj"))
+            model_angle, model_axis = sketchfab_metadata.long_axis_angle_degrees(vertices)
+            orientation = sketchfab_metadata.orientation_option(reference_angle[0], reference_angle[1],
+                                                                 model_angle, model_axis)
+        except (ToolRefusal, sketchfab_copy.SketchfabCopyError) as exc:
+            log(f"orientation not computed for {readable_id}: {exc}")
+    sketchfab_lookup.patch_model_options(token, uid, shading=sketchfab_lookup.SHADING_SHADELESS,
+                                         background=BACKGROUND_BLACK, orientation=orientation)
+
+
+def update_metadata_for_survey(row: dict, settings: dict, site_names: dict, token: str, output_root: Path,
+                               reference_angle: Optional[tuple]) -> dict:
+    """PATCH the current title, description, tags and viewer options onto readable_id's already-
+    published Sketchfab model, with no Metashape run at all.
+
+    Finds the model by its own recorded sketchfab_uid when the registry has one; when it does
+    not (every survey published before this review, whose link may or may not have resolved
+    either), falls back to the title it was actually published under: a survey's own readable_id,
+    every publish's title before this review. That lookup's own created_after floor is
+    sketchfab_uploaded_at, the same as every other lookup in this file.
+
+    Returns:
+        {"readable_id", "status" ("updated", "refused"), "reason", "sketchfab_url"}.
+    """
+    readable_id = row["readable_id"]
+    record = {"readable_id": readable_id, "status": None, "reason": "", "sketchfab_url": None}
+    uploaded_at = registry_client.fact_value(readable_id, "sketchfab_uploaded_at")
+    if not uploaded_at:
+        record.update(status="refused", reason="no sketchfab_uploaded_at recorded; nothing to update")
+        return record
+    uid = registry_client.fact_value(readable_id, "sketchfab_uid")
+    try:
+        if not uid:
+            created_after = sketchfab_lookup.created_after_from_uploaded_at(uploaded_at)
+            found = sketchfab_lookup.find_uploaded_model(token, readable_id, created_after=created_after)
+            uid = found["uid"]
+        title, description = title_and_description(row, readable_id, settings, site_names)
+        sketchfab_lookup.patch_model_metadata(token, uid, title, description, settings["tags"])
+        apply_viewer_options(token, uid, row, output_root, reference_angle)
+        record.update(status="updated", sketchfab_url=sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid=uid))
+    except sketchfab_copy.SketchfabCopyError as exc:
+        record.update(status="refused", reason=str(exc))
+    return record
+
+
+def update_metadata(rows: list, settings: dict, site_names: dict, output_root: Path) -> list:
+    """update_metadata_for_survey for each of `rows`, reading the Sketchfab token once and the
+    reference's own long axis once (never either when `rows` is empty, so a run that finds
+    nothing to update never even needs the keyring or the reference survey's own OBJ).
+
+    Raises:
+        ToolRefusal: the keyring's own message, when `rows` is non-empty and the token cannot be
+            read.
+    """
+    if not rows:
+        return []
+    token = read_sketchfab_token(settings["keyring_entry"])
+    reference_angle = reference_long_axis(output_root)
+    return [update_metadata_for_survey(row, settings, site_names, token, output_root, reference_angle)
+           for row in rows]
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The command line."""
     parser = argparse.ArgumentParser(description="Build, and unless told not to publish, a Sketchfab-ready "
@@ -492,6 +673,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resolve-links", action="store_true",
                         help="look up and record the Sketchfab link for a survey already published whose "
                              "sketchfab_url is still empty; no Metashape run")
+    parser.add_argument("--update-metadata", action="store_true",
+                        help="PATCH the current title, description and tags onto every survey already "
+                             "published; no Metashape run")
     parser.add_argument("--params-file", default="", help="a voyagerparams version file with a voyager2 "
                                                            "block, for its sketchfab: settings")
     parser.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S,
@@ -542,6 +726,24 @@ def main(argv: Optional[list] = None) -> int:
         _report(records)
         failed = [r for r in records if r["status"] == "refused"]
         return EXIT_FAILED if failed else EXIT_OK
+    if args.update_metadata:
+        try:
+            rows = registry_client.rows_for(ids=ids) if ids else registry_client.published_sketchfab_rows()
+        except (KeyError, registry_client.RegistryUnavailable) as exc:
+            print(f"sketchfab_publish refused: {exc}", file=sys.stderr)
+            return EXIT_REFUSED
+        if not rows:
+            print("sketchfab_publish: no published survey to update")
+            return EXIT_OK
+        site_names = flyover.read_site_names(flyover.DEFAULT_SITE_TABLE)
+        try:
+            records = update_metadata(rows, settings, site_names, output_root)
+        except ToolRefusal as exc:
+            print(f"sketchfab_publish refused: {exc}", file=sys.stderr)
+            return EXIT_REFUSED
+        _report(records)
+        failed = [r for r in records if r["status"] == "refused"]
+        return EXIT_FAILED if failed else EXIT_OK
     try:
         rows = registry_client.rows_for(ids=ids) if ids else registry_client.finished_voyager2_rows()
     except (KeyError, registry_client.RegistryUnavailable) as exc:
@@ -550,8 +752,10 @@ def main(argv: Optional[list] = None) -> int:
     if not rows:
         print("sketchfab_publish: no finished Voyager 2 survey to publish")
         return EXIT_OK
-    records = [process_survey(row, settings, output_root, args.force, args.dry_run, args.timeout_s)
-              for row in rows]
+    site_names = flyover.read_site_names(flyover.DEFAULT_SITE_TABLE)
+    reference_angle = reference_long_axis(output_root)
+    records = [process_survey(row, settings, output_root, args.force, args.dry_run, args.timeout_s, site_names,
+                              reference_angle) for row in rows]
     _report(records)
     failed = [r for r in records if r["status"] in ("failed", "refused")]
     return EXIT_FAILED if failed else EXIT_OK

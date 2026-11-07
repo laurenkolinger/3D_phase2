@@ -148,3 +148,43 @@ def test_pending_sketchfab_links_excludes_a_survey_that_never_finished_step2(tmp
     registry_client.update(READABLE_ID, step2_status="running")
 
     assert registry_client.pending_sketchfab_links() == []
+
+
+# -- published_sketchfab_rows: --update-metadata sweeps this ---------------------------------
+
+def test_published_sketchfab_rows_is_empty_before_any_upload(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    assert registry_client.published_sketchfab_rows() == []
+
+
+def test_published_sketchfab_rows_includes_a_link_already_resolved(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+                                        "sketchfab_url": "https://sketchfab.com/3d-models/abc"})
+    rows = registry_client.published_sketchfab_rows()
+    assert [r["readable_id"] for r in rows] == [READABLE_ID]
+
+
+def test_published_sketchfab_rows_includes_a_link_still_pending(tmp_path, monkeypatch):
+    """Unlike pending_sketchfab_links, --update-metadata still wants a survey whose link has not
+    resolved yet: its metadata can still be corrected by title (the old readable-id one)."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+    rows = registry_client.published_sketchfab_rows()
+    assert [r["readable_id"] for r in rows] == [READABLE_ID]
+
+
+def test_published_sketchfab_rows_excludes_a_survey_never_uploaded(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.update(OTHER_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+    rows = registry_client.published_sketchfab_rows()
+    assert [r["readable_id"] for r in rows] == [READABLE_ID]

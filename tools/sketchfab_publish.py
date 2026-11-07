@@ -57,6 +57,7 @@ import params as params_mod  # noqa: E402
 import registry_client  # noqa: E402
 import run_phase2  # noqa: E402
 import sketchfab_copy  # noqa: E402
+import tally  # noqa: E402
 
 AST = timezone(timedelta(hours=-4))
 SCRIPT = SRC / "sketchfab_copy.py"
@@ -164,32 +165,37 @@ def resolve_model_folder(row: dict, readable_id: str, fetch_root: Path, ssh_run=
                          stage_root: Optional[Path] = None) -> Path:
     """The local folder holding <readable_id>.obj, its .mtl and texture pages.
 
-    Checked in this order: any batch_v2_*/turn*/<SITE>_<T#>_3doutput/models/<readable_id>/ still on
-    the Voyager 2 stage (newest batch first), because the registry's own output_location is
-    updated to the Shelf path at deposit time, often well before the local copy is actually
-    cleared, so that field alone cannot say whether a usable local copy still exists; then
-    output_location itself when it is still a local path (not yet deposited); then, when
+    Checked in this order (review D7: a stage copy is never trusted ahead of the registry's own
+    record of the delivered copy, and is never trusted at all unless its own turn finished this
+    chunk): output_location itself when it is still a local path (not yet deposited to the
+    Shelf); then any batch_v2_*/turn*/<SITE>_<T#>_3doutput/models/<readable_id>/ still on the
+    Voyager 2 stage (newest batch first), but only when verified complete (see
+    _stage_copy_is_verified_complete) -- a newer turn that re-ran this transect and is still in
+    progress, or failed after the model export, leaves this folder with a half-written or
+    uncorrected OBJ, which must never be mistaken for the one output_location names; then, when
     output_location is a Shelf path (host:/...), a fetch from there into
     `fetch_root`/<readable_id>/_fetched_model/ (once; a later call with the same fetch_root reuses
     it rather than pulling again).
 
     Raises:
-        ToolRefusal: no output_location recorded, or neither a usable local folder nor a Shelf
+        ToolRefusal: no output_location recorded, or neither a verified local folder nor a Shelf
             path is available.
     """
-    local = find_on_voyager2_stage(readable_id, row.get("site", ""), row.get("transect", ""), stage_root)
-    if local is not None:
-        return local
     location = (row.get("output_location") or "").strip()
-    if not location:
-        raise ToolRefusal(f"{readable_id}: the registry records no output_location, and no local copy "
-                          f"of it is on the Voyager 2 stage; cannot find its model folder")
-    if not run_phase2.SHELF_STRING.match(location):
+    if location and not run_phase2.SHELF_STRING.match(location):
         local = Path(location) / "models" / readable_id
         if local.is_dir():
             return local
-        raise ToolRefusal(f"{readable_id}: {local} is not on local staging, and output_location "
-                          f"({location}) is not a Shelf path to fetch it from instead")
+    stage = find_on_voyager2_stage(readable_id, row.get("site", ""), row.get("transect", ""), stage_root)
+    if stage is not None and _stage_copy_is_verified_complete(stage, readable_id):
+        return stage
+    if not location:
+        raise ToolRefusal(f"{readable_id}: the registry records no output_location, and no verified "
+                          f"local copy of it is on the Voyager 2 stage; cannot find its model folder")
+    if not run_phase2.SHELF_STRING.match(location):
+        raise ToolRefusal(f"{readable_id}: {Path(location) / 'models' / readable_id} is not on local "
+                          f"staging, and output_location ({location}) is not a Shelf path to fetch it "
+                          f"from instead")
     host, _sep, remote_output = location.partition(":")
     dest = fetch_root / readable_id / FETCHED_MODEL_DIRNAME
     if not (dest / f"{readable_id}.obj").is_file():
@@ -201,7 +207,8 @@ def find_on_voyager2_stage(readable_id: str, site: str, transect: str,
                           stage_root: Optional[Path] = None) -> Optional[Path]:
     """The newest batch_v2_*/turn*/<SITE>_<T#>_3doutput/models/<readable_id>/ still on the Voyager 2
     stage that actually holds the delivered OBJ, or None when no site and transect are known
-    (an empty glob is never attempted) or none is found there.
+    (an empty glob is never attempted) or none is found there. Whether that turn actually
+    finished this chunk is _stage_copy_is_verified_complete's question, not this one's.
 
     Parameters:
         stage_root: locations.stage_root() by default; tests pass a stand-in.
@@ -216,6 +223,30 @@ def find_on_voyager2_stage(readable_id: str, site: str, transect: str,
     if not candidates:
         return None
     return max(candidates, key=lambda p: p.relative_to(stage_root).parts[0])
+
+
+def _stage_copy_is_verified_complete(model_folder: Path, readable_id: str) -> bool:
+    """Whether `model_folder` (.../<SITE>_<T#>_3doutput/models/<readable_id>) is this chunk's
+    delivered, corrected copy, never a half-written or uncorrected leftover of a turn still in
+    progress or that failed partway through (review D7).
+
+    The turn that built `model_folder` also wrote its own
+    logs/step2_results/<readable_id>.json two levels up (tally.RESULTS_SUBDIR, beside the
+    `models/` folder), with "complete": true set only once every one of this chunk's step 2
+    products, including the one colour correction every survey gets, finished without a
+    ChunkFailed (src/step2_export.py, Run.run_chunk's own last line); the Sketchfab copy itself
+    runs only after that correction, so a complete chunk's pages are always the corrected ones.
+
+    Returns:
+        False, never an exception, for a missing, unreadable or malformed results file, or one
+        that still reads complete: false.
+    """
+    results_path = model_folder.parent.parent / tally.RESULTS_SUBDIR / f"{readable_id}.json"
+    try:
+        data = json.loads(results_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("complete") is True
 
 
 def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dry_run: bool,
@@ -252,7 +283,7 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
         # have listed; refuse unless this survey's own step2_status reads complete and no real
         # Voyager 2 turn currently holds it (a turn in progress can leave models/<id>/ with an
         # uncorrected OBJ, which a stage copy found below could otherwise publish).
-        if (row.get("step2_status") or "") != "complete":
+        if (row.get("step2_status") or "") != registry_client.STEP2_COMPLETE:
             raise ToolRefusal(f"{readable_id}: step2_status is {row.get('step2_status')!r}, not complete; "
                               f"refusing to publish from an unfinished or failed turn")
         holding = registry_client.real_turn_holding([readable_id])

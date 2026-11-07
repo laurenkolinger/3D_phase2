@@ -150,24 +150,113 @@ def test_find_on_voyager2_stage_prefers_the_newest_batch(tmp_path):
     assert sp.find_on_voyager2_stage(READABLE_ID, "MRS", "T1", stage_root=tmp_path) == newer
 
 
-def test_resolve_model_folder_prefers_a_local_stage_copy_over_a_shelf_output_location(tmp_path):
-    """The real-world case this fix was for: the registry's output_location is already a Shelf
-    path (updated at deposit time) while the local copy is still on the Voyager 2 stage,
-    uncleared; resolve_model_folder must use the local copy and never touch the (stubbed, and in
-    this test asserted-unreached) Shelf."""
+def _write_step2_result(model_dir: Path, readable_id: str, complete: bool) -> None:
+    """model_dir's own turn's logs/step2_results/<readable_id>.json, two levels up from
+    models/<readable_id> (tally.RESULTS_SUBDIR), the way step2_export.py's Run.run_chunk writes
+    it at the end of a real chunk."""
+    results_dir = model_dir.parent.parent / "logs" / "step2_results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    (results_dir / f"{readable_id}.json").write_text(
+        json.dumps({"id": readable_id, "complete": complete}), encoding="utf-8")
+
+
+def test_resolve_model_folder_prefers_a_verified_stage_copy_over_a_shelf_output_location(tmp_path):
+    """A stage copy whose own turn finished this chunk (review D7's own verification) is still
+    preferred over a Shelf fetch: the registry's output_location is already a Shelf path
+    (updated at deposit time) while the local copy is still on the Voyager 2 stage, uncleared;
+    resolve_model_folder must use the local copy and never touch the (stubbed, and in this test
+    asserted-unreached) Shelf."""
     stage = tmp_path / "stage"
     model_dir = stage / "batch_v2_20261103-212345" / "turn001" / "MRS_T1_3doutput" / "models" / READABLE_ID
     model_dir.mkdir(parents=True)
     (model_dir / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    _write_step2_result(model_dir, READABLE_ID, complete=True)
     row = {"site": "MRS", "transect": "T1", "output_location": "146.226.147.140:/volume6/driver_deposits/x"}
 
     def must_not_fetch(*_a, **_k):
-        raise AssertionError("the Shelf must not be reached when a local copy is on the stage")
+        raise AssertionError("the Shelf must not be reached when a verified local copy is on the stage")
 
     found = sp.resolve_model_folder(row, READABLE_ID, tmp_path / "fetch_root", ssh_run=must_not_fetch,
                                     stage_root=stage)
 
     assert found == model_dir
+
+
+def test_resolve_model_folder_never_trusts_an_unverified_stage_copy(tmp_path):
+    """Review D7's own reproduction: a newer turn that re-ran this transect and is still in
+    progress, or failed after the model export, leaves models/<readable_id>/ on the stage with a
+    half-written or uncorrected OBJ and no logs/step2_results/<readable_id>.json saying complete.
+    That copy must never be published in place of the one output_location names: resolve_model_folder
+    falls through to the Shelf fetch instead of returning it."""
+    stage = tmp_path / "stage"
+    model_dir = stage / "batch_v2_20261103-212345" / "turn001" / "MRS_T1_3doutput" / "models" / READABLE_ID
+    model_dir.mkdir(parents=True)
+    (model_dir / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    # No logs/step2_results/<id>.json at all: a turn still in progress has not written one yet.
+    row = {"site": "MRS", "transect": "T1", "output_location": "146.226.147.140:/volume6/driver_deposits/x"}
+    fetched = {}
+
+    def fake_fetch(command, **kwargs):
+        fetched["reached"] = True
+        dest = Path(command[-1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    found = sp.resolve_model_folder(row, READABLE_ID, tmp_path / "fetch_root", ssh_run=fake_fetch,
+                                    stage_root=stage)
+
+    assert fetched.get("reached") is True
+    assert found != model_dir
+
+
+def test_resolve_model_folder_never_trusts_a_stage_copy_marked_incomplete(tmp_path):
+    """The same reproduction, but the turn did write a results file before failing: complete is
+    explicitly false (the ChunkFailed path step2_export.py's own run_chunk takes), which must
+    read exactly like no results file at all."""
+    stage = tmp_path / "stage"
+    model_dir = stage / "batch_v2_20261103-212345" / "turn001" / "MRS_T1_3doutput" / "models" / READABLE_ID
+    model_dir.mkdir(parents=True)
+    (model_dir / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    _write_step2_result(model_dir, READABLE_ID, complete=False)
+    row = {"site": "MRS", "transect": "T1", "output_location": "146.226.147.140:/volume6/driver_deposits/x"}
+
+    def fake_fetch(command, **kwargs):
+        dest = Path(command[-1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    found = sp.resolve_model_folder(row, READABLE_ID, tmp_path / "fetch_root", ssh_run=fake_fetch,
+                                    stage_root=stage)
+
+    assert found != model_dir
+
+
+# -- _stage_copy_is_verified_complete ------------------------------------------------------------------
+
+def test_verified_complete_is_false_with_no_results_file(tmp_path):
+    model_dir = tmp_path / "MRS_T1_3doutput" / "models" / READABLE_ID
+    model_dir.mkdir(parents=True)
+    assert sp._stage_copy_is_verified_complete(model_dir, READABLE_ID) is False
+
+
+def test_verified_complete_is_false_on_malformed_json(tmp_path):
+    model_dir = tmp_path / "MRS_T1_3doutput" / "models" / READABLE_ID
+    model_dir.mkdir(parents=True)
+    results_dir = model_dir.parent.parent / "logs" / "step2_results"
+    results_dir.mkdir(parents=True)
+    (results_dir / f"{READABLE_ID}.json").write_text("{not valid json", encoding="utf-8")
+    assert sp._stage_copy_is_verified_complete(model_dir, READABLE_ID) is False
+
+
+def test_verified_complete_is_true_only_when_the_results_file_says_so(tmp_path):
+    model_dir = tmp_path / "MRS_T1_3doutput" / "models" / READABLE_ID
+    model_dir.mkdir(parents=True)
+    _write_step2_result(model_dir, READABLE_ID, complete=False)
+    assert sp._stage_copy_is_verified_complete(model_dir, READABLE_ID) is False
+    _write_step2_result(model_dir, READABLE_ID, complete=True)
+    assert sp._stage_copy_is_verified_complete(model_dir, READABLE_ID) is True
 
 
 def test_resolve_model_folder_does_not_fetch_twice(tmp_path):

@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -155,6 +156,37 @@ def test_a_correct_transfer_passes_zips_and_publishes(tmp_path, monkeypatch):
     assert fake_ms.LAST_PUBLISH_CALL["token"] == "tok-12345"
     assert fake_ms.LAST_PUBLISH_CALL["is_private"] is True
     assert fake_ms.LAST_PUBLISH_CALL["service"] == fake_ms.ServiceType.ServiceSketchfab
+
+
+def test_the_lookup_floor_run_sketchfab_copy_passes_is_utc_not_the_ast_uploaded_at(tmp_path, monkeypatch):
+    """Review R2: run_sketchfab_copy must floor find_uploaded_model's lookup on now_utc_iso(),
+    never now_ast_iso() (the same instant sketchfab_uploaded_at carries, with a -04:00 offset
+    that reads hours later than the UTC clock Sketchfab's own createdAt uses, which could let a
+    republish match an older model of the same title). Capturing the real created_after argument
+    the pipeline hands find_uploaded_model, rather than stubbing find_uploaded_model away
+    entirely (as _stub_rest does for the other publish tests), is what proves the wiring itself,
+    not just that find_uploaded_model behaves once given the right floor."""
+    monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok-12345")
+    captured = {}
+
+    def fake_find_uploaded_model(token, title, **kwargs):
+        captured["created_after"] = kwargs.get("created_after")
+        return {"uid": "uid-999"}
+    monkeypatch.setattr(sc, "find_uploaded_model", fake_find_uploaded_model)
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"))
+
+    before = datetime.now(timezone.utc)
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+    after = datetime.now(timezone.utc)
+
+    assert result["published"] is True
+    floor = captured["created_after"]
+    assert floor != result["sketchfab_uploaded_at"]  # never the AST string, even as text
+    assert floor[-6:] not in ("-04:00", "+00:00")  # no offset suffix, the way createdAt reads
+    floor_dt = datetime.strptime(floor, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    assert before - timedelta(seconds=5) <= floor_dt <= after + timedelta(seconds=5)
     assert fake_ms.LAST_PUBLISH_CALL["source_data"] == fake_ms.DataSource.ModelData
 
 
@@ -199,6 +231,32 @@ def test_a_drifted_transfer_fails_the_colour_check_and_is_never_published(tmp_pa
     # Review D2: a failed colour check must leave no deliverable zip on disk at all, not merely
     # an unset zip_path in the returned result.
     expected_zip = os.path.join(str(tmp_path / "out"), "sketchfab", READABLE_ID, f"{READABLE_ID}_sketchfab.zip")
+    assert not os.path.exists(expected_zip)
+
+
+def test_a_zip_from_an_earlier_passing_build_does_not_survive_a_later_failed_check(tmp_path, monkeypatch):
+    """Review N1's own reproduction: a first run passes and zips; a later run in the same output
+    folder (the same survey rebuilt: a later Voyager 2 turn, or the retroactive tool rerun by
+    hand) drifts and fails its check. The zip from the earlier, passing run must not still be on
+    disk afterward: a deliverable zip at this path is supposed to be proof the colour check that
+    is beside it passed, and before this fix it was not."""
+    monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
+    _stub_rest(monkeypatch)
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    out = str(tmp_path / "out")
+    expected_zip = os.path.join(out, "sketchfab", READABLE_ID, f"{READABLE_ID}_sketchfab.zip")
+
+    first_doc = fake_ms.Document()
+    first_result = sc.run_sketchfab_copy(fake_ms, first_doc, base_plan(obj_path, out))
+    assert first_result["published"] is True
+    assert os.path.isfile(expected_zip)  # the earlier, passing run's own zip
+
+    monkeypatch.setenv("FAKE_MS_SKETCHFAB_SHIFT", "Chunk 1")  # a fresh doc's first chunk again
+    second_doc = fake_ms.Document()
+    second_result = sc.run_sketchfab_copy(fake_ms, second_doc, base_plan(obj_path, out))
+
+    assert second_result["colour_check"]["passed"] is False
+    assert second_result["published"] is False
     assert not os.path.exists(expected_zip)
 
 

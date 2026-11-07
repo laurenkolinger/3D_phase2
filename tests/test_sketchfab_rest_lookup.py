@@ -128,6 +128,40 @@ def test_with_both_an_old_and_a_new_model_the_new_one_wins():
     assert found["uid"] == "new"
 
 
+# -- R2: created_after must be UTC, the same timezone createdAt is in -------------------------------
+
+def test_an_ast_floor_wrongly_accepts_a_model_two_hours_older_by_the_utc_clock():
+    """Review R2's own reproduction: a publish floor of 2026-11-07T00:10:00-04:00 (00:10 AST,
+    04:10 UTC) wrongly accepts a model Sketchfab itself says was created at 2026-11-07T01:30:00
+    (UTC, 2 h 40 min before the real floor), because created_after here is compared as plain
+    text: the AST string's offset suffix sorts after the UTC string's bare hour digits. This
+    pins the bug run_sketchfab_copy no longer reproduces now that it passes now_utc_iso(), not
+    now_ast_iso(), as the floor; find_uploaded_model itself does not know about timezones at
+    all, so a caller handing it an AST string reproduces the bug this way."""
+    opener = opener_sequence({"results": [{"name": "x", "uid": "two-hours-old",
+                                          "createdAt": "2026-11-07T01:30:00"}]})
+    found = sc.find_uploaded_model(TOKEN, "x", created_after="2026-11-07T00:10:00-04:00", opener=opener)
+    assert found["uid"] == "two-hours-old"  # the bug: an older model still passes an AST floor
+
+
+def test_the_same_model_is_correctly_rejected_by_the_equivalent_utc_floor():
+    """The fix: now_utc_iso()'s own format for the same instant (2026-11-07T00:10:00-04:00 is
+    2026-11-07T04:10:00 UTC) correctly rejects the model from the test above, since it really
+    was created 2 h 40 min earlier."""
+    opener = opener_sequence({"results": [{"name": "x", "uid": "two-hours-old",
+                                          "createdAt": "2026-11-07T01:30:00"}]})
+    with pytest.raises(sc.SketchfabCopyError, match="no Sketchfab model named"):
+        sc.find_uploaded_model(TOKEN, "x", created_after="2026-11-07T04:10:00", opener=opener,
+                               sleep=lambda s: None, timeout_s=0)
+
+
+def test_now_utc_iso_has_no_offset_suffix_unlike_now_ast_iso():
+    """now_utc_iso() must read the same way Sketchfab's own createdAt does (no offset), never
+    with AST's trailing -04:00 (review R2)."""
+    assert sc.now_utc_iso()[-6:] not in ("-04:00", "+00:00")
+    assert "T" in sc.now_utc_iso()
+
+
 # -- D4: pages through the account's models -----------------------------------------------------------
 
 def test_the_match_is_found_on_a_later_page():

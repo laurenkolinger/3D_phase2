@@ -998,10 +998,19 @@ class Exporter:
                 "description": f"A TCRMP 3D reef survey, {readable_id}, built by VICARIUS Voyager 2.",
                 "tags": settings["tags"]}
         try:
-            return sketchfab_copy.run_sketchfab_copy(self.ms, self.doc, plan)
+            record = sketchfab_copy.run_sketchfab_copy(self.ms, self.doc, plan)
         except Exception as exc:  # silent-ok: a Sketchfab copy failure is a note, never a ChunkFailed (Lauren's ruling)
             return {"enabled": settings.get("enabled", False), "published": False, "files": {},
                     "note": f"the Sketchfab copy of {readable_id} failed unexpectedly ({type(exc).__name__}): {exc}"}
+        if record.get("error") and not record.get("note"):
+            # Review R1: run_sketchfab_copy's own catch-all (review D3) returns an "error" field
+            # but leaves "note" untouched, and run_step (this method's own caller, by way of
+            # run_chunk) reads only "note" to decide what reaches the chunk's notes, the console
+            # and the atlas; without this, a refused upload, a missing page or any other
+            # Metashape error run_sketchfab_copy did not foresee reached this far and then
+            # vanished, with nothing said anywhere.
+            record["note"] = f"the Sketchfab copy of {readable_id} failed: {record['error']}"
+        return record
 
     def step_markers(self, readable_id: str, chunk, ortho) -> dict:
         """Write the markers CSV: chunk and world coordinates, and orthomosaic pixels from its world file."""

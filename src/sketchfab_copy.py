@@ -437,31 +437,40 @@ def registry_facts(outcome: dict) -> dict:
     Metashape has returned a result at all), so a turn or a retroactive run
     where the step never ran adds nothing here at all.
 
-    sketchfab_url and sketchfab_uid are included only when they hold a real
-    value. A publish whose link lookup is still pending (outcome["published"]
-    true, outcome["sketchfab_url"] still None) must never blank an earlier
-    publish's resolved link: without this, a rerun's pending lookup would
-    erase the very link the retroactive tool's skip-unless-force check
-    relies on, causing it to publish a duplicate (review D1, D4).
-    sketchfab_uploaded_at is included whenever this attempt published, link
-    pending or not, since it names a genuinely new event; sketchfab_faces,
-    sketchfab_texture_px and sketchfab_colour_check are included whenever
-    the step built anything at all, published or not, since they describe
-    this attempt, not an external link that could be mistakenly erased.
+    sketchfab_url and sketchfab_uid are written only when this attempt
+    resolved a real link, and are explicitly cleared (written None, not
+    omitted) whenever this attempt published but the link is still pending
+    (review N2): a pending publish's own sketchfab_uploaded_at names a
+    genuinely new event, and must never be paired with an older link beside
+    it, which would show as a current-looking Open control pointing at a
+    stale model. sketchfab_uploaded_at is included whenever this attempt
+    published, link pending or not. sketchfab_faces, sketchfab_texture_px
+    and sketchfab_colour_check are included whenever the step actually built
+    something this attempt (they describe this attempt, not an external
+    link that could be mistakenly erased), but omitted entirely on an
+    outcome carrying an "error" (review R1, N2): a crash run_sketchfab_copy
+    did not foresee has no build data of its own, and writing None over
+    them would blank an earlier successful attempt's recorded faces and
+    verdict for a reason that has nothing to do with that attempt.
 
     Returns:
         A dict of only the keys that should actually be written; a caller
         passes it straight to registry_client.facts() without filtering.
     """
-    check = outcome.get("colour_check") if isinstance(outcome.get("colour_check"), dict) else None
-    facts = {"sketchfab_faces": outcome.get("faces"), "sketchfab_texture_px": outcome.get("texture_px"),
-             "sketchfab_colour_check": ("pass" if check["passed"] else "fail") if check else None}
+    facts = {}
+    if not outcome.get("error"):
+        check = outcome.get("colour_check") if isinstance(outcome.get("colour_check"), dict) else None
+        facts["sketchfab_faces"] = outcome.get("faces")
+        facts["sketchfab_texture_px"] = outcome.get("texture_px")
+        facts["sketchfab_colour_check"] = ("pass" if check["passed"] else "fail") if check else None
     if outcome.get("published"):
         facts["sketchfab_uploaded_at"] = outcome.get("sketchfab_uploaded_at")
         if outcome.get("sketchfab_url"):
             facts["sketchfab_url"] = outcome["sketchfab_url"]
-        if outcome.get("sketchfab_uid"):
-            facts["sketchfab_uid"] = outcome["sketchfab_uid"]
+            facts["sketchfab_uid"] = outcome.get("sketchfab_uid")
+        else:
+            facts["sketchfab_url"] = None
+            facts["sketchfab_uid"] = None
     return facts
 
 
@@ -475,6 +484,16 @@ def now_ast_iso() -> str:
     fact does.
     """
     return datetime.now(AST).isoformat(timespec="seconds")
+
+
+def now_utc_iso() -> str:
+    """The current time in UTC, ISO 8601 with no offset (2026-04-22T18:35:02): Sketchfab's own
+    createdAt format (review R2), never AST's -04:00 string. Used only for find_uploaded_model's
+    created_after floor, a lexical comparison against createdAt that is only correct when both
+    sides are the same timezone; sketchfab_uploaded_at, the registry-facing fact, stays AST
+    (now_ast_iso) because every other *_at fact in VICARIUS is AST.
+    """
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def _retry_face_counts(start: int) -> list:
@@ -514,6 +533,15 @@ def _build_variant(ms, chunk, model_a, settings: dict, face_count: int, folder: 
     Returns:
         {"model_b", "faces", "obj", "mtl", "jpg", "files", "stem"}.
     """
+    stem = os.path.join(folder, readable_id + "_sketchfab")
+    zip_path = stem + ".zip"
+    if os.path.isfile(zip_path):
+        # Review N1: a zip from an earlier passing build (this survey's own prior run, or an
+        # earlier, larger attempt within this same run's own retry loop) must never survive a
+        # later failed check in the same folder; removing it before this attempt's own work even
+        # starts means the only way a zip exists here afterward is _zip_variant having written it
+        # for what this attempt actually built and passed.
+        os.remove(zip_path)
     model_b = model_a.copy()
     chunk.model = model_b
     chunk.decimateModel(face_count=face_count, model=model_b.key, replace_asset=True)
@@ -521,7 +549,6 @@ def _build_variant(ms, chunk, model_a, settings: dict, face_count: int, folder: 
                  texture_size=settings["texture_size_px"])
     chunk.buildTexture(texture_size=settings["texture_size_px"], source_data=ms.DataSource.ModelData,
                        source_asset=model_a.key, transfer_texture=True)
-    stem = os.path.join(folder, readable_id + "_sketchfab")
     obj_path = stem + ".obj"
     chunk.exportModel(path=obj_path, model=model_b.key, format=ms.ModelFormat.ModelFormatOBJ, binary=False,
                       texture_format=ms.ImageFormat.ImageFormatJPEG, save_texture=True, save_uv=True,
@@ -679,17 +706,20 @@ def _build_check_zip_and_publish(ms, chunk, doc, plan: dict, settings: dict, rea
                            f"checked, not published")
         return result
     chunk.model = variant["model_b"]
-    publish_started = now_ast_iso()
+    publish_started, lookup_floor = now_ast_iso(), now_utc_iso()
     chunk.publishData(service=ms.ServiceType.ServiceSketchfab, source_data=ms.DataSource.ModelData,
                       title=plan["title"], description=plan["description"], tags=_tags_string(plan["tags"]),
                       token=token, is_private=settings["is_private"], is_draft=settings["is_draft"])
     # Review D4: publishData already returned without raising, so the model exists on Sketchfab
     # from here on; "published" and "sketchfab_uploaded_at" are set now, before the lookup below
     # is even attempted, so a lookup failure can never make this attempt look like it never
-    # happened (which would let a later rerun upload a duplicate).
+    # happened (which would let a later rerun upload a duplicate). sketchfab_uploaded_at keeps the
+    # AST stamp (every other *_at registry fact is AST); the lookup below is floored on the UTC
+    # stamp instead (review R2), since it is compared lexically against Sketchfab's own UTC
+    # createdAt, and an AST string there could read as hours earlier than it really is.
     result.update(published=True, sketchfab_uploaded_at=publish_started)
     try:
-        found = find_uploaded_model(token, plan["title"], created_after=publish_started)
+        found = find_uploaded_model(token, plan["title"], created_after=lookup_floor)
     except SketchfabCopyError as exc:
         result["note"] = f"published, link pending: {exc}"
         return result
@@ -732,6 +762,10 @@ def _newest_match(url: str, token: str, title: str, created_after: str, opener) 
     Paging, rather than trusting the first page to be newest-first, and the created_after floor
     together keep this from picking an older model of the same title in an account that already
     has one (review D4: "after a --force rerun it can pick the older model of the same title").
+    `created_after` and Sketchfab's own `createdAt` are compared as plain text, so both must be
+    the same timezone, UTC (review R2): callers pass now_utc_iso(), never now_ast_iso(), or an
+    AST string reads as hours earlier than it really is and a genuinely older model passes the
+    floor.
     """
     best = None
     for _page in range(SKETCHFAB_LOOKUP_MAX_PAGES):
@@ -762,9 +796,10 @@ def find_uploaded_model(token: str, title: str, created_after: str = "", opener=
     finished; it is never a wait for Sketchfab's processing itself (see SKETCHFAB_LOOKUP_TIMEOUT_S).
 
     Parameters:
-        created_after: an ISO timestamp (string-sortable); a model named `title` but created
-            earlier than this is never matched, which is what keeps a republish from picking an
-            older model of the same name.
+        created_after: a UTC ISO timestamp with no offset, string-sortable against Sketchfab's
+            own createdAt (now_utc_iso(); review R2, never now_ast_iso()'s -04:00 string); a
+            model named `title` but created earlier than this is never matched, which is what
+            keeps a republish from picking an older model of the same name.
         opener: urllib.request.urlopen by default; tests pass a stub.
         sleep: time.sleep by default; tests pass a stub.
 

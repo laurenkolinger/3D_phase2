@@ -8,11 +8,19 @@ Purpose: step2_export.py's own wiring of the Sketchfab copy step, as
     turn indistinguishable from one that never had the step (no run_step
     call, no stage event, no note, step_sketchfab itself never reached);
     any failure, anticipated or not, comes back as a note on the step,
-    never a raised ChunkFailed; a verified record is reused on resume.
-Inputs: folders made under pytest's tmp_path.
+    never a raised ChunkFailed (review R1: an outcome carrying "error" but
+    no "note" of its own, the shape run_sketchfab_copy's own catch-all
+    (review D3) returns, must still become a note here, or run_step's own
+    note-surfacing, which reads only "note", never learns of it); a
+    verified record is reused on resume.
+Inputs: folders made under pytest's tmp_path; one test needs the fake
+    Metashape module and a tiny real OBJ/MTL/texture fixture, built the
+    same way tests/test_sketchfab_copy_pipeline.py does, to drive a real
+    publishData failure all the way through run_chunk.
 Outputs: none outside tmp_path.
-Environment: needs no Metashape, real or fake; runs under the default test
-    Python (/mnt/rip/vicarius_drive/vicarius_ui_os/.venv/bin/python).
+Environment: every test but one needs no Metashape, real or fake; runs
+    under the default test Python
+    (/mnt/rip/vicarius_drive/vicarius_ui_os/.venv/bin/python).
 """
 from __future__ import annotations
 
@@ -22,13 +30,31 @@ from pathlib import Path
 
 CLONE = Path(__file__).resolve().parents[1]
 SRC = CLONE / "src"
+FAKE = CLONE / "tests" / "fake_metashape"
 sys.path.insert(0, str(SRC))
+sys.path.insert(0, str(FAKE))
 
 import params as params_module  # noqa: E402
+import sketchfab_copy as sketchfab_copy_module  # noqa: E402
 import step2_export  # noqa: E402
+import Metashape as fake_ms  # noqa: E402
 
 READABLE_ID = "MRS_T1_2024ann"
 MODEL_EXPORT = {"path": "/x/models/MRS_T1_2024ann/MRS_T1_2024ann.obj", "files": {}}
+
+
+def write_obj_fixture(folder: Path, readable_id: str) -> str:
+    """A tiny real OBJ + MTL with one registered texture page; returns the OBJ path. Mirrors
+    tests/test_sketchfab_copy_pipeline.py's own helper, kept local so this file stays
+    self-contained and needs the fake Metashape only for the one test that calls this."""
+    folder.mkdir(parents=True, exist_ok=True)
+    obj_path = folder / f"{readable_id}.obj"
+    mtl_path = folder / f"{readable_id}.mtl"
+    tif_path = folder / f"{readable_id}.tif"
+    obj_path.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+    mtl_path.write_text("newmtl m\nmap_Kd " + tif_path.name + "\n", encoding="utf-8")
+    fake_ms.register_test_image(str(tif_path), 8, 8, (90, 110, 130), channels=3, full_scale=255)
+    return str(obj_path)
 
 
 def make_exporter(tmp_path: Path, run_kind: str = "driver", **sketchfab_overrides) -> step2_export.Exporter:
@@ -129,6 +155,53 @@ def test_an_unanticipated_failure_inside_the_pipeline_is_still_only_a_note(tmp_p
     record = exporter.step_sketchfab(READABLE_ID, {})
     assert record["published"] is False
     assert "failed unexpectedly" in record["note"]
+
+
+# -- review R1: a Metashape error run_sketchfab_copy itself caught (review D3) still becomes a note -
+
+def test_a_refused_upload_through_run_chunk_leaves_a_note_on_the_chunk(tmp_path, monkeypatch):
+    """Reproduces the review's own scenario: publishData raises "Upload failed: 401 Unauthorized"
+    (a refused token, here any ordinary exception stands in); run_sketchfab_copy's own catch-all
+    (review D3) turns that into result["error"] with "note" left untouched. Driven through the
+    real run_chunk/run_step/step_sketchfab wiring (every other step stubbed, matching
+    test_sketchfab_runs_after_model_export_and_colour_correction's own pattern), the chunk's own
+    notes list, and the "note" event run_step emits, must both carry this failure; before the R1
+    fix neither did, and the only event reaching the console was the "sketchfab" stage."""
+    exporter = make_exporter(tmp_path, enabled=True, max_faces=100, texture_size_px=64)
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    exporter.ms = fake_ms
+    exporter.doc = fake_ms.Document()
+    monkeypatch.setenv(sketchfab_copy_module.SKETCHFAB_TOKEN_ENV, "tok-not-real")
+
+    def boom(self, *args, **kwargs):
+        raise RuntimeError("Upload failed: 401 Unauthorized")
+    monkeypatch.setattr(fake_ms.Chunk, "publishData", boom)
+
+    def record_call(name, extra=None):
+        def step(*_args, **_kwargs):
+            return dict(extra or {}, files={})
+        return step
+
+    exporter.build_dem = lambda *a, **k: None
+    exporter.save_working_copy = lambda: None
+    exporter.step_dem = record_call("dem_export")
+    exporter.step_ortho = record_call("ortho", {"path": "ortho.tif", "resolution_m": 0.001, "width_px": 10,
+                                                "height_px": 10, "tfw": "x.tfw"})
+    exporter.step_model = record_call("model_export", {"path": obj_path})
+    exporter.step_colour_correction = record_call("colour_correction")
+    exporter.step_markers = record_call("markers")
+    exporter.step_report = record_call("report")
+    exporter.step_manual_edit_report = record_call("manual_edit_report")
+    exporter.step_preview = record_call("preview")
+    events_seen = []
+    monkeypatch.setattr(step2_export.events, "emit",
+                        lambda kind, **kw: events_seen.append((kind, kw)))
+
+    result = exporter.run_chunk(READABLE_ID, chunk=None, scan={"photos_missing": 0}, mode="fresh")
+
+    assert any("Upload failed: 401 Unauthorized" in note for note in result["notes"])
+    note_events = [kw["text"] for kind, kw in events_seen if kind == "note"]
+    assert any("Upload failed: 401 Unauthorized" in text for text in note_events)
 
 
 # -- review Note F: a test run never publishes ------------------------------------------------------

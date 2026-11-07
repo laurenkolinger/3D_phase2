@@ -2,11 +2,18 @@
 Module: tests/test_sketchfab_tally_facts.py
 Purpose: tally.row_facts() surfaces the sketchfab_* registry facts from one
     timepoint's "sketchfab" step result, only when the step actually ran
-    this turn, and never blanks an earlier publish's resolved link
-    (review D1: "with the step off, every survey still gets six blank
-    Sketchfab facts, and a recorded Sketchfab link is erased"). Every
-    value produced passes the 3D registry's own value rule (text or
-    numbers, never a bare bool); the same discipline
+    this turn (review D1: "with the step off, every survey still gets six
+    blank Sketchfab facts, and a recorded Sketchfab link is erased"). What
+    an unresolved or absent attempt does to an existing fact is not one
+    rule but three, each pinned here: the step not running this turn at
+    all leaves every sketchfab_* fact untouched (D1); a publish whose link
+    lookup is still pending clears the older url and uid explicitly, so a
+    new upload date is never shown beside a stale link (review N2,
+    reversing the first pass's "leave the older link alone"); an outcome
+    carrying "error" (review R1, D3's catch-all) leaves faces, texture_px
+    and the colour verdict untouched, since a crash has no build data of
+    its own to report. Every value produced passes the 3D registry's own
+    value rule (text or numbers, never a bare bool); the same discipline
     tests/test_tone_facts_registry.py already holds the tone_* facts to.
 Inputs: none outside this file; the registry's own value rule, and the
     scratch-registry survival test, run only when the 3D registry library
@@ -57,17 +64,19 @@ def test_a_published_copy_surfaces_every_fact():
     assert facts["sketchfab_colour_check"] == "pass"
 
 
-def test_a_published_copy_with_a_pending_link_never_blanks_url_or_uid():
-    """published true, link not yet resolved (review D4): sketchfab_uploaded_at updates, but
-    sketchfab_url and sketchfab_uid are left out entirely rather than written as null, so a
-    caller merging this into the registry can never erase an earlier resolved link with one."""
+def test_a_published_copy_with_a_pending_link_clears_the_older_url_and_uid():
+    """published true, link not yet resolved (review D4): sketchfab_uploaded_at updates to this
+    attempt's new timestamp, and sketchfab_url/sketchfab_uid are written explicitly null (review
+    N2, reversing the first pass's "leave them out"), never left holding an older link: an older
+    link beside this new upload date would read, in the atlas, as a confirmed copy of the survey
+    this attempt just made, when it is really a stale link to a different upload."""
     step = {"published": True, "sketchfab_url": None, "sketchfab_uid": None,
            "sketchfab_uploaded_at": "2026-11-06T14:35:02-04:00", "faces": 1000000, "texture_px": 8192,
            "colour_check": {"passed": True}, "note": "published, link pending: ..."}
     facts, _links, _units = tally.row_facts(result_with_sketchfab(step), "ref", (None, 0), RUN)
     assert facts["sketchfab_uploaded_at"] == "2026-11-06T14:35:02-04:00"
-    assert "sketchfab_url" not in facts
-    assert "sketchfab_uid" not in facts
+    assert facts["sketchfab_url"] is None
+    assert facts["sketchfab_uid"] is None
 
 
 def test_a_failed_colour_check_reads_as_the_text_fail_never_a_bool():
@@ -94,6 +103,20 @@ def test_a_step_that_never_reached_the_colour_check_leaves_the_verdict_null():
     facts, _links, _units = tally.row_facts(result_with_sketchfab(step), "ref", (None, 0), RUN)
     assert facts["sketchfab_colour_check"] is None
     assert facts["sketchfab_faces"] is None
+
+
+def test_an_error_outcome_omits_faces_and_colour_check_rather_than_blanking_them():
+    """review R1 and N2: run_sketchfab_copy's own catch-all (review D3) returns an outcome
+    carrying "error" with no build data of its own (the crash happened before a variant was
+    ever built); sketchfab_faces, sketchfab_texture_px and sketchfab_colour_check must be left
+    out of the facts entirely here, never written as null, so an unrelated crash on a later turn
+    can never blank an earlier successful attempt's recorded faces and verdict."""
+    step = {"published": False, "error": "RuntimeError: decimateModel failed",
+           "note": "the Sketchfab copy of X failed: RuntimeError: decimateModel failed"}
+    facts, _links, _units = tally.row_facts(result_with_sketchfab(step), "ref", (None, 0), RUN)
+    assert "sketchfab_faces" not in facts
+    assert "sketchfab_texture_px" not in facts
+    assert "sketchfab_colour_check" not in facts
 
 
 def test_sketchfab_faces_and_texture_px_carry_a_count_unit():
@@ -161,9 +184,11 @@ def test_a_sketchfab_off_tally_never_erases_an_earlier_published_link(tmp_path, 
     assert registry_client.fact_value(READABLE_ID, "sketchfab_uid") == "already-there"
 
 
-def test_a_pending_link_tally_never_erases_an_earlier_resolved_link(tmp_path, monkeypatch):
-    """A later run published again (sketchfab_uploaded_at updates) but this time the link lookup
-    is pending (review D4): the earlier resolved url and uid must survive."""
+def test_a_pending_link_tally_clears_an_earlier_resolved_link(tmp_path, monkeypatch):
+    """A later run published again (sketchfab_uploaded_at updates to a new timestamp) but this
+    time the link lookup is pending (review D4): the earlier resolved url and uid must be
+    cleared, not kept (review N2), so the registry never pairs a new upload date with an older
+    model's link."""
     fake_project.make_world(tmp_path, monkeypatch)
     registry_client.configure(test_run=False)
     registry_client.facts(READABLE_ID, {"sketchfab_url": "https://sketchfab.com/3d-models/first",
@@ -175,6 +200,22 @@ def test_a_pending_link_tally_never_erases_an_earlier_resolved_link(tmp_path, mo
     facts, links, units = tally.row_facts(result_with_sketchfab(step), "ref", (None, 0), RUN)
     registry_client.facts(READABLE_ID, facts, links=links, units=units)
 
-    assert registry_client.fact_value(READABLE_ID, "sketchfab_url") == "https://sketchfab.com/3d-models/first"
-    assert registry_client.fact_value(READABLE_ID, "sketchfab_uid") == "first"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_url") is None
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_uid") is None
     assert registry_client.fact_value(READABLE_ID, "sketchfab_uploaded_at") == "2026-11-07T09:00:00-04:00"
+
+
+def test_an_error_outcome_tally_never_erases_an_earlier_recorded_faces_and_verdict(tmp_path, monkeypatch):
+    """Registry-level reproduction of the R1/N2 guarantee: an earlier successful build recorded
+    its faces and a passing verdict; a later turn's unrelated crash (an outcome carrying "error",
+    no build data of its own) must leave them exactly as they were."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"sketchfab_faces": 487213, "sketchfab_colour_check": "pass"})
+    step = {"published": False, "error": "RuntimeError: x", "note": "the Sketchfab copy of X failed: x"}
+
+    facts, links, units = tally.row_facts(result_with_sketchfab(step), "ref", (None, 0), RUN)
+    registry_client.facts(READABLE_ID, facts, links=links, units=units)
+
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_faces") == "487213"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_colour_check") == "pass"

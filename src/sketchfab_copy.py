@@ -42,13 +42,16 @@ Outputs: sketchfab/<readable_id>/<readable_id>_sketchfab.{obj,mtl,jpg} and
     comparison, all under the plan's output folder; the function's own
     return dict (see run_sketchfab_copy) carries everything a caller needs
     to record (faces, texture size, the colour check, and, once published,
-    the Sketchfab uid, page URL and upload time). Never raises for an
-    anticipated failure (a missing OBJ, a colour check failure, a missing or
-    rejected token, a Sketchfab API error): every one becomes
-    result["error"] or a non-publishing result["note"], so step2_export.py's
-    caller can fold it into a note rather than failing the survey, and this
-    file's own CLI can still always write its result JSON and report a
-    plain exit code.
+    the upload time). The Sketchfab uid and page URL are never resolved
+    here: Metashape's own embedded Python has no ssl module, so no https://
+    call can run inside it; the ordinary-Python caller resolves them with
+    src/sketchfab_lookup.py once this process (or step2_export.py's own
+    Metashape child) has exited. Never raises for an anticipated failure (a
+    missing OBJ, a colour check failure, a missing or rejected token, a
+    Sketchfab API error): every one becomes result["error"] or a
+    non-publishing result["note"], so step2_export.py's caller can fold it
+    into a note rather than failing the survey, and this file's own CLI can
+    still always write its result JSON and report a plain exit code.
 
 Verified against the real Metashape 2.2.2 Python API (introspection on this
 machine, no project data needed; see this module's own call sites for the
@@ -76,9 +79,6 @@ import math
 import os
 import shutil
 import sys
-import time
-import urllib.error
-import urllib.request
 import zipfile
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -139,23 +139,16 @@ ZIP_SIZE_RETRY_MAX_TRIES = 3
 ZIP_SIZE_RETRY_FACE_FACTOR = 0.6         # each retry's face target: 60 percent of the one before
 MIN_RETRY_FACE_COUNT = 1000              # never retry down past a mesh this coarse
 COLOUR_CHECK_SUFFIX = "_colour_check.json"  # review Note J: the promised record, beside the zip
-
-# -- the Sketchfab REST API (urllib, standard library only) ------------------------------------
-SKETCHFAB_API_BASE = "https://api.sketchfab.com/v3"
-SKETCHFAB_ME_MODELS_URL = SKETCHFAB_API_BASE + "/me/models"
-SKETCHFAB_PAGE_URL = "https://sketchfab.com/3d-models/{uid}"
-SKETCHFAB_REQUEST_TIMEOUT_S = 30
-HTTP_UNAUTHORIZED = 401
-# Review D4 and Note D: Metashape's own publishData already waits for Sketchfab's processing to
-# finish before it returns (its uploader polls status/processing itself and prints "Model is
-# uploaded to" with the URL), so this lookup only allows for the account's model list to catch up
-# with an upload that has already finished; it is not, and must never become, a wait for
-# Sketchfab's processing. "A couple of minutes at most" (the review's words), never the 30
-# minutes a full processing wait could take, so a Voyager 2 turn never holds its cards for one.
-SKETCHFAB_LOOKUP_TIMEOUT_S = 120
-SKETCHFAB_LOOKUP_POLL_S = 10
-SKETCHFAB_LOOKUP_MAX_PAGES = 20          # bounds one search sweep even if the account has many models
 SKETCHFAB_TOKEN_REDACTED = "<sketchfab-token-redacted>"  # review D6
+# The REST lookup that once lived here (the Sketchfab API, urllib, SKETCHFAB_ME_MODELS_URL,
+# SKETCHFAB_PAGE_URL, find_uploaded_model and its own constants) moved to src/sketchfab_lookup.py:
+# Metashape's own embedded Python has no ssl module, so no https:// call can run from inside it
+# ("unknown url type: https", found running this feature for real). This module, loaded by
+# Metashape, must never import urllib for that reason
+# (tests/test_sketchfab_copy_pipeline.py's own test_sketchfab_copy_never_imports_urllib guards
+# it); sketchfab_lookup.py, loaded only by the ordinary-Python callers
+# (tools/sketchfab_publish.py, src/run_phase2.py), does the lookup once
+# Metashape has already exited.
 
 
 class SketchfabCopyError(RuntimeError):
@@ -793,19 +786,12 @@ def now_ast_iso() -> str:
 
     The same format run_phase2.py's own psx_saved_at fact uses, so
     sketchfab_uploaded_at reads the same way every other *_at registry
-    fact does.
+    fact does. sketchfab_lookup.now_utc_iso() is the UTC counterpart a
+    link lookup floors on; it does not belong here, since that lookup
+    never runs inside Metashape (see this module's own SKETCHFAB_TOKEN_REDACTED
+    comment).
     """
     return datetime.now(AST).isoformat(timespec="seconds")
-
-
-def now_utc_iso() -> str:
-    """The current time in UTC, ISO 8601 with no offset (2026-04-22T18:35:02): Sketchfab's own
-    createdAt format (review R2), never AST's -04:00 string. Used only for find_uploaded_model's
-    created_after floor, a lexical comparison against createdAt that is only correct when both
-    sides are the same timezone; sketchfab_uploaded_at, the registry-facing fact, stays AST
-    (now_ast_iso) because every other *_at fact in VICARIUS is AST.
-    """
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def _retry_face_counts(start: int) -> list:
@@ -1024,117 +1010,20 @@ def _build_check_zip_and_publish(ms, chunk, doc, plan: dict, settings: dict, rea
                            f"checked, not published")
         return result
     chunk.model = variant["model_b"]
-    publish_started, lookup_floor = now_ast_iso(), now_utc_iso()
+    publish_started = now_ast_iso()
     chunk.publishData(service=ms.ServiceType.ServiceSketchfab, source_data=ms.DataSource.ModelData,
                       title=plan["title"], description=plan["description"], tags=_tags_string(plan["tags"]),
                       token=token, is_private=settings["is_private"], is_draft=settings["is_draft"])
     # Review D4: publishData already returned without raising, so the model exists on Sketchfab
-    # from here on; "published" and "sketchfab_uploaded_at" are set now, before the lookup below
-    # is even attempted, so a lookup failure can never make this attempt look like it never
-    # happened (which would let a later rerun upload a duplicate). sketchfab_uploaded_at keeps the
-    # AST stamp (every other *_at registry fact is AST); the lookup below is floored on the UTC
-    # stamp instead (review R2), since it is compared lexically against Sketchfab's own UTC
-    # createdAt, and an AST string there could read as hours earlier than it really is.
+    # from here on; "published" and "sketchfab_uploaded_at" are set now. sketchfab_uid and
+    # sketchfab_url are left unset here (never None written over an earlier value;
+    # registry_facts below omits them on a pending link, exactly as it already does): the link
+    # lookup that used to run right here cannot, inside Metashape, which has no ssl module for
+    # an https:// call. The ordinary-Python caller (tools/sketchfab_publish.py, right after this
+    # process exits, or src/run_phase2.py's own tally step, best effort) resolves it instead,
+    # with src/sketchfab_lookup.py's find_uploaded_model.
     result.update(published=True, sketchfab_uploaded_at=publish_started)
-    try:
-        found = find_uploaded_model(token, plan["title"], created_after=lookup_floor)
-    except SketchfabCopyError as exc:
-        result["note"] = f"published, link pending: {exc}"
-        return result
-    result.update(sketchfab_uid=found["uid"], sketchfab_url=SKETCHFAB_PAGE_URL.format(uid=found["uid"]))
     return result
-
-
-# == the Sketchfab REST lookup (urllib, standard library only) ==================================
-
-def _api_get(url: str, token: str, opener=None) -> dict:
-    """GET url with the Sketchfab token, parsed as JSON.
-
-    Parameters:
-        opener: urllib.request.urlopen by default; tests pass a stub.
-    Raises:
-        SketchfabCopyError: naming the status code (401 phrased as a bad
-            token) or the network error.
-    """
-    opener = opener or urllib.request.urlopen
-    request = urllib.request.Request(url, headers={"Authorization": f"Token {token}"})
-    try:
-        with opener(request, timeout=SKETCHFAB_REQUEST_TIMEOUT_S) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code == HTTP_UNAUTHORIZED:
-            raise SketchfabCopyError("Sketchfab refused the token (401 unauthorized); check the keyring entry "
-                                      "sketchfab_token") from exc
-        raise SketchfabCopyError(f"Sketchfab's API answered {exc.code} for {url}: {exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise SketchfabCopyError(f"Sketchfab's API could not be reached at {url}: {exc.reason}") from exc
-    except ValueError as exc:
-        raise SketchfabCopyError(f"Sketchfab's API answer for {url} is not valid JSON: {exc}") from exc
-
-
-def _newest_match(url: str, token: str, title: str, created_after: str, opener) -> Optional[dict]:
-    """The newest model named exactly `title`, created at or after `created_after`, across every
-    page of GET /me/models (following "next" until it is exhausted or SKETCHFAB_LOOKUP_MAX_PAGES
-    is reached); None when no page holds one.
-
-    Paging, rather than trusting the first page to be newest-first, and the created_after floor
-    together keep this from picking an older model of the same title in an account that already
-    has one (review D4: "after a --force rerun it can pick the older model of the same title").
-    `created_after` and Sketchfab's own `createdAt` are compared as plain text, so both must be
-    the same timezone, UTC (review R2): callers pass now_utc_iso(), never now_ast_iso(), or an
-    AST string reads as hours earlier than it really is and a genuinely older model passes the
-    floor.
-    """
-    best = None
-    for _page in range(SKETCHFAB_LOOKUP_MAX_PAGES):
-        if not url:
-            break
-        data = _api_get(url, token, opener)
-        for model in data.get("results") or []:
-            if not isinstance(model, dict) or model.get("name") != title:
-                continue
-            created = str(model.get("createdAt") or "")
-            if created < created_after:
-                continue
-            if best is None or created > str(best.get("createdAt") or ""):
-                best = model
-        url = data.get("next")
-    return best
-
-
-def find_uploaded_model(token: str, title: str, created_after: str = "", opener=None, sleep=None,
-                        timeout_s: float = SKETCHFAB_LOOKUP_TIMEOUT_S,
-                        poll_interval_s: float = SKETCHFAB_LOOKUP_POLL_S) -> dict:
-    """The account's model named exactly `title`, created at or after `created_after`, just after
-    publishData returned.
-
-    A bounded lookup, a couple of minutes at most (review D4): Metashape's own publishData call
-    already waits for Sketchfab's processing to finish before it returns, so this only allows for
-    the account's own model list to catch up with an upload that has, by this point, already
-    finished; it is never a wait for Sketchfab's processing itself (see SKETCHFAB_LOOKUP_TIMEOUT_S).
-
-    Parameters:
-        created_after: a UTC ISO timestamp with no offset, string-sortable against Sketchfab's
-            own createdAt (now_utc_iso(); review R2, never now_ast_iso()'s -04:00 string); a
-            model named `title` but created earlier than this is never matched, which is what
-            keeps a republish from picking an older model of the same name.
-        opener: urllib.request.urlopen by default; tests pass a stub.
-        sleep: time.sleep by default; tests pass a stub.
-
-    Raises:
-        SketchfabCopyError: when the API cannot be reached, or no sufficiently new model named
-            `title` is found within `timeout_s`.
-    """
-    sleep = sleep or time.sleep
-    deadline = time.monotonic() + timeout_s
-    while True:
-        found = _newest_match(SKETCHFAB_ME_MODELS_URL, token, title, created_after, opener)
-        if found is not None:
-            return found
-        if time.monotonic() >= deadline:
-            raise SketchfabCopyError(f"no Sketchfab model named {title!r} created at or after "
-                                     f"{created_after} was found within {timeout_s:.0f} seconds")
-        sleep(poll_interval_s)
 
 
 # == the standalone CLI (the retroactive tool launches this under headless Metashape) ============

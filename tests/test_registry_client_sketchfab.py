@@ -101,3 +101,50 @@ def test_fact_value_without_configure_is_refused(monkeypatch):
     except registry_client.RegistryUnavailable:
         raised = True
     assert raised
+
+
+# -- pending_sketchfab_links: review, --resolve-links sweeps this ------------------------------
+
+def test_pending_sketchfab_links_is_empty_before_any_survey_is_finished(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    assert registry_client.pending_sketchfab_links() == []
+
+
+def test_pending_sketchfab_links_excludes_a_finished_survey_with_no_upload_at_all(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+
+    assert registry_client.pending_sketchfab_links() == []
+
+
+def test_pending_sketchfab_links_lists_an_upload_with_no_resolved_link(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+
+    rows = registry_client.pending_sketchfab_links()
+
+    assert [r["readable_id"] for r in rows] == [READABLE_ID]
+
+
+def test_pending_sketchfab_links_excludes_an_upload_whose_link_already_resolved(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+                                        "sketchfab_url": "https://sketchfab.com/3d-models/abc"})
+
+    assert registry_client.pending_sketchfab_links() == []
+
+
+def test_pending_sketchfab_links_excludes_a_survey_that_never_finished_step2(tmp_path, monkeypatch):
+    """A survey cannot be published before step2_status is complete, so one that is not complete
+    can never carry a real sketchfab_uploaded_at; excluded here without even reading its facts."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="running")
+
+    assert registry_client.pending_sketchfab_links() == []

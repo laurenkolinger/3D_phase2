@@ -21,7 +21,6 @@ import json
 import os
 import sys
 import zipfile
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -89,11 +88,6 @@ def _small_render_check(monkeypatch):
     monkeypatch.setattr(sc, "RENDER_IMAGE_PX", 48)
 
 
-def _stub_rest(monkeypatch, uid="abc123"):
-    """Stub the REST lookup so a pipeline test never reaches the network."""
-    monkeypatch.setattr(sc, "find_uploaded_model", lambda token, title, **kwargs: {"uid": uid})
-
-
 # -- switched off: no Metashape call at all ------------------------------------------------------
 
 def test_switched_off_touches_no_chunk_and_returns_a_note(tmp_path):
@@ -127,7 +121,6 @@ def test_a_missing_obj_is_a_note(tmp_path):
 def test_the_temporary_chunk_is_always_removed(tmp_path, monkeypatch, publish, token):
     if token:
         monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, token)
-    _stub_rest(monkeypatch)
     obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
     doc = fake_ms.Document()
     plan = base_plan(obj_path, str(tmp_path / "out"), publish=publish)
@@ -141,7 +134,6 @@ def test_the_temporary_chunk_is_always_removed(tmp_path, monkeypatch, publish, t
 
 def test_a_correct_transfer_passes_zips_and_publishes(tmp_path, monkeypatch):
     monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok-12345")
-    _stub_rest(monkeypatch, uid="uid-999")
     obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
     doc = fake_ms.Document()
     plan = base_plan(obj_path, str(tmp_path / "out"))
@@ -151,8 +143,11 @@ def test_a_correct_transfer_passes_zips_and_publishes(tmp_path, monkeypatch):
     assert result["colour_check"]["passed"] is True
     assert result["note"] is None
     assert result["published"] is True
-    assert result["sketchfab_uid"] == "uid-999"
-    assert result["sketchfab_url"].endswith("uid-999")
+    # Review: the link lookup never runs here (Metashape's own Python has no ssl module for an
+    # https:// call); the uid and url stay unset from this function's own perspective, for the
+    # ordinary-Python caller to resolve afterward with src/sketchfab_lookup.py.
+    assert result["sketchfab_uid"] is None
+    assert result["sketchfab_url"] is None
     assert result["sketchfab_uploaded_at"]
     assert result["faces"] <= base_settings()["max_faces"]
     assert os.path.isfile(result["zip_path"])
@@ -167,36 +162,22 @@ def test_a_correct_transfer_passes_zips_and_publishes(tmp_path, monkeypatch):
     assert fake_ms.LAST_PUBLISH_CALL["service"] == fake_ms.ServiceType.ServiceSketchfab
 
 
-def test_the_lookup_floor_run_sketchfab_copy_passes_is_utc_not_the_ast_uploaded_at(tmp_path, monkeypatch):
-    """Review R2: run_sketchfab_copy must floor find_uploaded_model's lookup on now_utc_iso(),
-    never now_ast_iso() (the same instant sketchfab_uploaded_at carries, with a -04:00 offset
-    that reads hours later than the UTC clock Sketchfab's own createdAt uses, which could let a
-    republish match an older model of the same title). Capturing the real created_after argument
-    the pipeline hands find_uploaded_model, rather than stubbing find_uploaded_model away
-    entirely (as _stub_rest does for the other publish tests), is what proves the wiring itself,
-    not just that find_uploaded_model behaves once given the right floor."""
-    monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok-12345")
-    captured = {}
-
-    def fake_find_uploaded_model(token, title, **kwargs):
-        captured["created_after"] = kwargs.get("created_after")
-        return {"uid": "uid-999"}
-    monkeypatch.setattr(sc, "find_uploaded_model", fake_find_uploaded_model)
-    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
-    doc = fake_ms.Document()
-    plan = base_plan(obj_path, str(tmp_path / "out"))
-
-    before = datetime.now(timezone.utc)
-    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
-    after = datetime.now(timezone.utc)
-
-    assert result["published"] is True
-    floor = captured["created_after"]
-    assert floor != result["sketchfab_uploaded_at"]  # never the AST string, even as text
-    assert floor[-6:] not in ("-04:00", "+00:00")  # no offset suffix, the way createdAt reads
-    floor_dt = datetime.strptime(floor, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
-    assert before - timedelta(seconds=5) <= floor_dt <= after + timedelta(seconds=5)
-    assert fake_ms.LAST_PUBLISH_CALL["source_data"] == fake_ms.DataSource.ModelData
+def test_sketchfab_copy_never_imports_urllib(tmp_path):
+    """Review: Metashape's own embedded Python has no ssl module, so a urllib https:// call
+    fails inside it ("unknown url type: https", found running this feature for real against
+    Lauren's own Sketchfab account). sketchfab_copy.py is loaded by Metashape (step2_export.py's
+    step_sketchfab imports it directly into the running document), so it must never import
+    urllib again; the REST lookup that once lived here moved out to src/sketchfab_lookup.py,
+    loaded only by the ordinary-Python callers (tools/sketchfab_publish.py, src/run_phase2.py)."""
+    import ast
+    tree = ast.parse((SRC / "sketchfab_copy.py").read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert "urllib" not in imported, f"src/sketchfab_copy.py imports {imported & {'urllib'}}"
 
 
 def test_building_from_photos_would_be_caught_by_the_colour_check(tmp_path):
@@ -225,7 +206,6 @@ def test_building_from_photos_would_be_caught_by_the_colour_check(tmp_path):
 def test_a_drifted_transfer_fails_the_colour_check_and_is_never_published(tmp_path, monkeypatch):
     monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
     monkeypatch.setenv("FAKE_MS_SKETCHFAB_SHIFT", "Chunk 1")   # the first chunk addChunk() mints in a fresh doc
-    _stub_rest(monkeypatch)
     obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
     doc = fake_ms.Document()
     plan = base_plan(obj_path, str(tmp_path / "out"))
@@ -250,7 +230,6 @@ def test_a_zip_from_an_earlier_passing_build_does_not_survive_a_later_failed_che
     disk afterward: a deliverable zip at this path is supposed to be proof the colour check that
     is beside it passed, and before this fix it was not."""
     monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
-    _stub_rest(monkeypatch)
     obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
     out = str(tmp_path / "out")
     expected_zip = os.path.join(out, "sketchfab", READABLE_ID, f"{READABLE_ID}_sketchfab.zip")
@@ -296,7 +275,6 @@ def test_a_failing_texel_histogram_never_refuses_a_passing_render_check(tmp_path
     failing texel_histogram here, with the render check otherwise passing unshifted, proves the
     overall verdict follows the render check alone."""
     monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
-    _stub_rest(monkeypatch)
     failing_texel = {"passed": False, "reasons": ["channel r: mean differs by 80.0 levels (over 2.0)"]}
     monkeypatch.setattr(sc, "compare_exported_colour", lambda *a, **k: failing_texel)
     obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
@@ -315,7 +293,6 @@ def test_a_passing_texel_histogram_never_saves_a_failing_render_check(tmp_path, 
     """The other half of the same guarantee: a passing texel_histogram must never let a failing
     render_check through."""
     monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
-    _stub_rest(monkeypatch)
     failing_render = {"passed": False, "reasons": ["top_down view, channel r: mean differs by 80.0 levels "
                                                    "(over 2.0)"], "views": []}
     monkeypatch.setattr(sc, "compare_rendered_views", lambda *a, **k: failing_render)
@@ -333,7 +310,6 @@ def test_a_passing_texel_histogram_never_saves_a_failing_render_check(tmp_path, 
 
 def test_the_written_record_carries_both_the_render_check_and_the_texel_histogram(tmp_path, monkeypatch):
     monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
-    _stub_rest(monkeypatch)
     obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
     doc = fake_ms.Document()
     plan = base_plan(obj_path, str(tmp_path / "out"))
@@ -445,7 +421,6 @@ def test_zip_too_big_at_full_size_but_fitting_after_one_retry_succeeds(tmp_path,
     strictly between the two measured zip sizes, so the pipeline must retry exactly once and
     then succeed."""
     monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
-    _stub_rest(monkeypatch)
     big_faces = 20000
     small_faces = int(big_faces * sc.ZIP_SIZE_RETRY_FACE_FACTOR)
 
@@ -500,7 +475,6 @@ def test_retry_face_counts_never_retries_below_the_floor_twice():
 def test_the_token_never_appears_in_any_file_this_module_writes(tmp_path, monkeypatch):
     secret = "sk_live_not_a_real_token_9f8e7d6c5b4a"
     monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, secret)
-    _stub_rest(monkeypatch)
     obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
     out_root = tmp_path / "out"
     doc = fake_ms.Document()

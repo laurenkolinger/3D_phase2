@@ -27,9 +27,13 @@ description: 'Written by 3D_phase2 (VOYAGER 2, src/step2_export.py run inside Me
   keyring (entry sketchfab_token), and tools/sketchfab_publish.py (the retroactive tool) publishes survey
   by survey for now. A failure of any kind is a note on the survey, never a failed timepoint. Unless told
   not to (the retroactive tool''s --dry-run), the same step also publishes the zip''s contents to Sketchfab
-  (Chunk.publishData), privately by default; the uploaded model''s uid and page URL, once Sketchfab''s own
-  processing finishes, reach the voyager2 row facts (sketchfab_url, sketchfab_uid, sketchfab_uploaded_at,
-  sketchfab_faces, sketchfab_texture_px, sketchfab_colour_check), not only this file.'
+  (Chunk.publishData), privately by default; this records sketchfab_uploaded_at in the voyager2 row facts
+  right away. Metashape''s own Python has no ssl module, so it cannot look the page up itself: the uploaded
+  model''s uid and page URL (sketchfab_uid, sketchfab_url) reach the same row facts afterward from ordinary
+  Python (src/sketchfab_lookup.py), called by whichever caller just published once Metashape has exited, or
+  later by tools/sketchfab_publish.py --resolve-links for a survey whose link has not caught up yet.
+  sketchfab_faces, sketchfab_texture_px and sketchfab_colour_check reach the row facts alongside
+  sketchfab_uploaded_at, not only this file.'
 module: 3D_phase2
 dataType: binary
 format: zip

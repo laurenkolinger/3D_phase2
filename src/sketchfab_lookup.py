@@ -1,0 +1,174 @@
+"""
+Module: sketchfab_lookup.py
+Purpose: Confirm a Sketchfab upload's own page link (uid and URL) by GET /me/models, under an
+    ordinary Python, never Metashape's: Metashape's own embedded Python has no ssl module, so
+    urllib cannot open an https:// URL from inside it ("unknown url type: https", found running
+    the merged feature for real against Lauren's own Sketchfab account). sketchfab_copy.py's own
+    publishData call already waited for Sketchfab's processing to finish before it returned, so
+    by the time any caller here runs, the model exists on the account; this module only waits for
+    the account's own model list to catch up with it.
+Inputs: the Sketchfab API token (never logged, never written to a file by this module), the
+    title published under (a survey's own readable_id), and the UTC instant to float the search
+    on (created_after_from_uploaded_at, from the AST sketchfab_uploaded_at fact every caller
+    already has).
+Outputs: {"uid", ...} of the matching model, or SketchfabCopyError naming why none was found.
+Environment: runs under an ordinary Python (tools/sketchfab_publish.py, directly; src/run_phase2.py,
+    after step 2's Metashape child has already exited), never inside Metashape. Pure standard
+    library (urllib, json, time), so it needs nothing this project does not already carry.
+
+Three callers, each bounded to SKETCHFAB_LOOKUP_TIMEOUT_S (a couple of minutes), never a wait for
+Sketchfab's own processing (that already happened inside publishData):
+  - tools/sketchfab_publish.py's process_survey, right after its Metashape subprocess exits
+    having published.
+  - src/run_phase2.py's Run.tally, for each survey that turn's Metashape child published, before
+    the registry facts are written; best effort, a note on failure, never holding a card (the
+    Metashape child that did the work has already exited by the time this runs).
+  - tools/sketchfab_publish.py's --resolve-links, for a survey some earlier run published but
+    whose link was never confirmed; no Metashape run at all.
+"""
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from typing import Optional
+
+from sketchfab_copy import SketchfabCopyError
+
+# -- the Sketchfab REST API (urllib, standard library only) -------------------------------------
+SKETCHFAB_API_BASE = "https://api.sketchfab.com/v3"
+SKETCHFAB_ME_MODELS_URL = SKETCHFAB_API_BASE + "/me/models"
+SKETCHFAB_PAGE_URL = "https://sketchfab.com/3d-models/{uid}"
+SKETCHFAB_REQUEST_TIMEOUT_S = 30
+HTTP_UNAUTHORIZED = 401
+# Review D4 and Note D: Metashape's own publishData already waits for Sketchfab's processing to
+# finish before it returns (its uploader polls status/processing itself and prints "Model is
+# uploaded to" with the URL), so this lookup only allows for the account's model list to catch up
+# with an upload that has already finished; it is not, and must never become, a wait for
+# Sketchfab's processing. "A couple of minutes at most" (the review's words), never the 30
+# minutes a full processing wait could take, so a caller never holds a card for one.
+SKETCHFAB_LOOKUP_TIMEOUT_S = 120
+SKETCHFAB_LOOKUP_POLL_S = 10
+SKETCHFAB_LOOKUP_MAX_PAGES = 20          # bounds one search sweep even if the account has many models
+
+
+def now_utc_iso() -> str:
+    """The current time in UTC, ISO 8601 with no offset (2026-04-22T18:35:02): Sketchfab's own
+    createdAt format (review R2), never an AST string's -04:00 offset.
+    """
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def created_after_from_uploaded_at(uploaded_at_ast: str) -> str:
+    """now_utc_iso()'s own format, converted from an AST ISO timestamp with its own offset
+    (sketchfab_copy.now_ast_iso()'s own format, the sketchfab_uploaded_at fact every caller here
+    already has).
+
+    The created_after floor a lookup needs is the moment publishData was called, not whenever
+    the lookup itself later runs (which could be run_phase2.py's own tally step, well after that
+    survey's Metashape child exited, or tools/sketchfab_publish.py's --resolve-links, possibly
+    hours or days later); using "now" instead would risk floor creeping past the upload's own
+    real createdAt. The result must be UTC, compared lexically against Sketchfab's own createdAt
+    (review R2): an AST string there reads as hours earlier than it really is, and a genuinely
+    older model of the same title could pass the floor.
+
+    Raises:
+        SketchfabCopyError: when `uploaded_at_ast` is not a valid ISO timestamp.
+    """
+    try:
+        moment = datetime.fromisoformat(uploaded_at_ast)
+    except (TypeError, ValueError) as exc:
+        raise SketchfabCopyError(f"{uploaded_at_ast!r} is not a valid sketchfab_uploaded_at timestamp") from exc
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _api_get(url: str, token: str, opener=None) -> dict:
+    """GET url with the Sketchfab token, parsed as JSON.
+
+    Parameters:
+        opener: urllib.request.urlopen by default; tests pass a stub.
+    Raises:
+        SketchfabCopyError: naming the status code (401 phrased as a bad
+            token) or the network error.
+    """
+    opener = opener or urllib.request.urlopen
+    request = urllib.request.Request(url, headers={"Authorization": f"Token {token}"})
+    try:
+        with opener(request, timeout=SKETCHFAB_REQUEST_TIMEOUT_S) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == HTTP_UNAUTHORIZED:
+            raise SketchfabCopyError("Sketchfab refused the token (401 unauthorized); check the keyring entry "
+                                      "sketchfab_token") from exc
+        raise SketchfabCopyError(f"Sketchfab's API answered {exc.code} for {url}: {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise SketchfabCopyError(f"Sketchfab's API could not be reached at {url}: {exc.reason}") from exc
+    except ValueError as exc:
+        raise SketchfabCopyError(f"Sketchfab's API answer for {url} is not valid JSON: {exc}") from exc
+
+
+def _newest_match(url: str, token: str, title: str, created_after: str, opener) -> Optional[dict]:
+    """The newest model named exactly `title`, created at or after `created_after`, across every
+    page of GET /me/models (following "next" until it is exhausted or SKETCHFAB_LOOKUP_MAX_PAGES
+    is reached); None when no page holds one.
+
+    Paging, rather than trusting the first page to be newest-first, and the created_after floor
+    together keep this from picking an older model of the same title in an account that already
+    has one (review D4: "after a --force rerun it can pick the older model of the same title").
+    `created_after` and Sketchfab's own `createdAt` are compared as plain text, so both must be
+    the same timezone, UTC (review R2): callers pass now_utc_iso() or
+    created_after_from_uploaded_at(), never an AST string, or an AST string reads as hours
+    earlier than it really is and a genuinely older model passes the floor.
+    """
+    best = None
+    for _page in range(SKETCHFAB_LOOKUP_MAX_PAGES):
+        if not url:
+            break
+        data = _api_get(url, token, opener)
+        for model in data.get("results") or []:
+            if not isinstance(model, dict) or model.get("name") != title:
+                continue
+            created = str(model.get("createdAt") or "")
+            if created < created_after:
+                continue
+            if best is None or created > str(best.get("createdAt") or ""):
+                best = model
+        url = data.get("next")
+    return best
+
+
+def find_uploaded_model(token: str, title: str, created_after: str = "", opener=None, sleep=None,
+                        timeout_s: float = SKETCHFAB_LOOKUP_TIMEOUT_S,
+                        poll_interval_s: float = SKETCHFAB_LOOKUP_POLL_S) -> dict:
+    """The account's model named exactly `title`, created at or after `created_after`, just after
+    publishData returned.
+
+    A bounded lookup, a couple of minutes at most (review D4): Metashape's own publishData call
+    already waits for Sketchfab's processing to finish before it returns, so this only allows for
+    the account's own model list to catch up with an upload that has, by this point, already
+    finished; it is never a wait for Sketchfab's processing itself (see SKETCHFAB_LOOKUP_TIMEOUT_S).
+
+    Parameters:
+        created_after: a UTC ISO timestamp with no offset, string-sortable against Sketchfab's
+            own createdAt (now_utc_iso() or created_after_from_uploaded_at(), review R2, never an
+            AST string); a model named `title` but created earlier than this is never matched,
+            which is what keeps a republish from picking an older model of the same name.
+        opener: urllib.request.urlopen by default; tests pass a stub.
+        sleep: time.sleep by default; tests pass a stub.
+
+    Raises:
+        SketchfabCopyError: when the API cannot be reached, or no sufficiently new model named
+            `title` is found within `timeout_s`.
+    """
+    sleep = sleep or time.sleep
+    deadline = time.monotonic() + timeout_s
+    while True:
+        found = _newest_match(SKETCHFAB_ME_MODELS_URL, token, title, created_after, opener)
+        if found is not None:
+            return found
+        if time.monotonic() >= deadline:
+            raise SketchfabCopyError(f"no Sketchfab model named {title!r} created at or after "
+                                     f"{created_after} was found within {timeout_s:.0f} seconds")
+        sleep(poll_interval_s)

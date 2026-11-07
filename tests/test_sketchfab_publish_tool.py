@@ -30,6 +30,7 @@ import fake_project  # noqa: E402
 import params as params_mod  # noqa: E402
 import registry_client  # noqa: E402
 import sketchfab_copy  # noqa: E402
+import sketchfab_lookup  # noqa: E402
 import sketchfab_publish as sp  # noqa: E402
 
 READABLE_ID = fake_project.IDS[0]
@@ -514,6 +515,95 @@ def test_a_successful_publish_writes_every_registry_fact(tmp_path, monkeypatch):
     assert registry_client.fact_value(READABLE_ID, "sketchfab_colour_check") == "pass"
 
 
+# -- the link lookup, moved here from sketchfab_copy.py (Metashape has no ssl module) -----------
+
+def _realistic_publish_outcome() -> dict:
+    """What a real run_sketchfab_copy outcome looks like now: published and
+    sketchfab_uploaded_at are set, but sketchfab_uid and sketchfab_url never are (review: the
+    lookup that used to resolve them moved out of Metashape's own process)."""
+    return {"published": True, "sketchfab_uid": None, "sketchfab_url": None,
+           "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00", "faces": 487213, "texture_px": 8192,
+           "colour_check": {"passed": True}}
+
+
+def test_a_fresh_publish_resolves_the_link_after_metashape_exits(tmp_path, monkeypatch):
+    """The realistic new shape: sketchfab_copy.py published but left the link unresolved; this
+    tool, an ordinary Python, now does the lookup itself right after its Metashape subprocess
+    exits, and records the resolved link."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model",
+                        lambda token, title, **kwargs: {"uid": "resolved-123"})
+
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+                               dry_run=False, timeout_s=60, run=_stub_metashape_run(_realistic_publish_outcome()))
+
+    assert record["status"] == "published"
+    assert record["sketchfab_url"] == sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid="resolved-123")
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_uid") == "resolved-123"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_url") == \
+        sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid="resolved-123")
+
+
+def test_the_lookup_floor_comes_from_sketchfab_uploaded_at_not_the_lookup_s_own_clock(tmp_path, monkeypatch):
+    """Review: the floor is the moment publishData was called (sketchfab_uploaded_at), converted
+    to UTC, not whenever this lookup itself happens to run, which could be much later. Capturing
+    the real created_after argument proves the wiring, not just that find_uploaded_model behaves
+    once handed the right floor (test_sketchfab_lookup.py's own concern)."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    captured = {}
+
+    def fake_find_uploaded_model(token, title, **kwargs):
+        captured["created_after"] = kwargs.get("created_after")
+        return {"uid": "resolved-123"}
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", fake_find_uploaded_model)
+
+    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False, dry_run=False,
+                      timeout_s=60, run=_stub_metashape_run(_realistic_publish_outcome()))
+
+    assert captured["created_after"] == "2026-11-06T16:00:00"  # 12:00 AST == 16:00 UTC
+
+
+def test_a_publish_whose_link_lookup_fails_still_records_published_and_uploaded_at(tmp_path, monkeypatch):
+    """D4's own guarantee, still true with the lookup moved here: a lookup failure never loses
+    the fact that a real upload happened, so a rerun without --force still skips it rather than
+    uploading a duplicate."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+
+    def refuse(token, title, **kwargs):
+        raise sketchfab_copy.SketchfabCopyError("no Sketchfab model named 'x' was found")
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", refuse)
+
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+                               dry_run=False, timeout_s=60, run=_stub_metashape_run(_realistic_publish_outcome()))
+
+    assert record["status"] == "published"
+    assert record["sketchfab_url"] is None
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_uploaded_at") == "2026-11-06T12:00:00-04:00"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_url") is None
+
+
+def test_an_outcome_that_already_carries_a_link_is_never_looked_up_again(tmp_path, monkeypatch):
+    """Defensive: an outcome that somehow already has a sketchfab_url (not a shape the real
+    sketchfab_copy.py produces any more, but a reused result file could) is never re-resolved."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+
+    def must_not_be_called(token, title, **kwargs):
+        raise AssertionError("find_uploaded_model must not be called when sketchfab_url is already set")
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", must_not_be_called)
+    outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/already",
+              "sketchfab_uid": "already", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+              "faces": 487213, "texture_px": 8192, "colour_check": {"passed": True}}
+
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+                               dry_run=False, timeout_s=60, run=_stub_metashape_run(outcome))
+
+    assert record["sketchfab_url"] == "https://sketchfab.com/3d-models/already"
+
+
 def test_metashapes_own_echo_of_the_token_never_reaches_the_metashape_log(tmp_path, monkeypatch):
     """Review D6: Metashape prints one line per call naming its own arguments, and publishData's
     own arguments include the token; a fake Metashape that echoes it (the default keyring token
@@ -713,3 +803,166 @@ def test_main_with_explicit_readable_ids_only_processes_those(tmp_path, monkeypa
     sp.main(["--readable-id", READABLE_ID, "--dry-run"])
 
     assert seen == [READABLE_ID]
+
+
+# -- resolve_pending_links: the --resolve-links flag, no Metashape run at all --------------------
+
+def test_resolve_pending_links_resolves_and_records_a_pending_survey(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model",
+                        lambda token, title, **kwargs: {"uid": "resolved-456"})
+
+    records = sp.resolve_pending_links([registry_client.row(READABLE_ID)], SETTINGS, tmp_path / "out")
+
+    assert records[0]["status"] == "resolved"
+    assert records[0]["sketchfab_url"] == sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid="resolved-456")
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_uid") == "resolved-456"
+
+
+def test_resolve_pending_links_reports_pending_when_the_lookup_still_fails(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+
+    def refuse(token, title, **kwargs):
+        raise sketchfab_copy.SketchfabCopyError("no Sketchfab model named 'x' was found")
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", refuse)
+
+    records = sp.resolve_pending_links([registry_client.row(READABLE_ID)], SETTINGS, tmp_path / "out")
+
+    assert records[0]["status"] == "pending"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_url") is None
+
+
+def test_resolve_pending_links_refuses_a_survey_with_no_upload_recorded(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+
+    def must_not_be_called(token, title, **kwargs):
+        raise AssertionError("find_uploaded_model must not run for a survey never published")
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", must_not_be_called)
+
+    records = sp.resolve_pending_links([registry_client.row(READABLE_ID)], SETTINGS, tmp_path / "out")
+
+    assert records[0]["status"] == "refused"
+    assert "sketchfab_uploaded_at" in records[0]["reason"]
+
+
+def test_resolve_pending_links_skips_an_already_resolved_survey_without_looking_it_up_again(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+                                        "sketchfab_url": "https://sketchfab.com/3d-models/already"})
+
+    def must_not_be_called(token, title, **kwargs):
+        raise AssertionError("find_uploaded_model must not run when sketchfab_url is already resolved")
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", must_not_be_called)
+
+    records = sp.resolve_pending_links([registry_client.row(READABLE_ID)], SETTINGS, tmp_path / "out")
+
+    assert records[0]["status"] == "resolved"
+    assert records[0]["sketchfab_url"] == "https://sketchfab.com/3d-models/already"
+
+
+def test_resolve_pending_links_reads_the_keyring_only_once_for_a_batch(tmp_path, monkeypatch):
+    """Every survey in one --resolve-links run shares the same account's token; reading the
+    keyring once, not once per survey, is both the smallest necessary read and avoids an
+    identical message logged once per survey."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    other_id = fake_project.IDS[1]
+    for rid in (READABLE_ID, other_id):
+        registry_client.update(rid, step2_status="complete")
+        registry_client.facts(rid, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+    reads = []
+
+    def fake_read_token(keyring_entry):
+        reads.append(keyring_entry)
+        return "tok"
+    monkeypatch.setattr(sp, "read_sketchfab_token", fake_read_token)
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model",
+                        lambda token, title, **kwargs: {"uid": f"resolved-{title}"})
+
+    sp.resolve_pending_links([registry_client.row(READABLE_ID), registry_client.row(other_id)], SETTINGS,
+                             tmp_path / "out")
+
+    assert len(reads) == 1
+
+
+# -- main's --resolve-links wiring ----------------------------------------------------------------
+
+def test_main_resolve_links_sweeps_every_pending_survey_with_no_readable_id(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+    captured = {}
+
+    def capture(rows, settings, output_root):
+        captured["ids"] = [r["readable_id"] for r in rows]
+        return [{"readable_id": READABLE_ID, "status": "resolved", "reason": "", "sketchfab_url": "https://x"}]
+    monkeypatch.setattr(sp, "resolve_pending_links", capture)
+
+    code = sp.main(["--resolve-links"])
+
+    assert captured["ids"] == [READABLE_ID]
+    assert code == sp.EXIT_OK
+
+
+def test_main_resolve_links_with_no_pending_survey_is_a_quiet_ok(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+
+    code = sp.main(["--resolve-links"])
+
+    assert code == sp.EXIT_OK
+
+
+def test_main_resolve_links_exit_code_reflects_a_refused_survey(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+
+    code = sp.main(["--readable-id", READABLE_ID, "--resolve-links"])
+
+    assert code == sp.EXIT_FAILED
+
+
+def test_main_resolve_links_exit_code_ok_when_a_link_is_still_only_pending(tmp_path, monkeypatch):
+    """A lookup that has not resolved yet is not a failure (the same guarantee a normal publish's
+    own "link pending" note already carries): --resolve-links can be run again later."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+
+    def refuse(token, title, **kwargs):
+        raise sketchfab_copy.SketchfabCopyError("no Sketchfab model named 'x' was found")
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", refuse)
+
+    code = sp.main(["--readable-id", READABLE_ID, "--resolve-links"])
+
+    assert code == sp.EXIT_OK
+
+
+def test_main_resolve_links_never_detects_metashape_or_launches_it(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model",
+                        lambda token, title, **kwargs: {"uid": "resolved-789"})
+
+    def must_not_be_called():
+        raise AssertionError("--resolve-links must never detect or launch Metashape")
+    monkeypatch.setattr(sp.run_phase2, "detect_metashape", must_not_be_called)
+
+    code = sp.main(["--readable-id", READABLE_ID, "--resolve-links"])
+
+    assert code == sp.EXIT_OK

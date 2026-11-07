@@ -204,6 +204,23 @@ def finished_voyager2_rows() -> list:
     return sorted(rows, key=lambda r: _naming3d.sort_key(r["readable_id"]))
 
 
+def pending_sketchfab_links() -> list:
+    """Every finished Voyager 2 survey with a recorded sketchfab_uploaded_at but no sketchfab_url
+    yet, site order: an upload Sketchfab confirmed but whose link this account never resolved
+    (review: the lookup runs after Metashape now, since Metashape's own embedded Python has no
+    ssl module for an https:// call). tools/sketchfab_publish.py's --resolve-links, with no
+    --readable-id, sweeps this list.
+
+    Read only: sketchfab_url and sketchfab_uploaded_at are facts (facts_section()), not registry
+    COLUMNS, so each candidate row needs its own fact_value read; finished_voyager2_rows()'s own
+    step2_status filter keeps that to the surveys that could ever have been published at all,
+    not every row in the registry.
+    """
+    candidates = finished_voyager2_rows()
+    return [r for r in candidates if fact_value(r["readable_id"], "sketchfab_uploaded_at")
+           and not fact_value(r["readable_id"], "sketchfab_url")]
+
+
 def facts(readable_id: str, values: dict, links=None, units=None) -> bool:
     """Record this run's facts for one row, in facts_section() (the only write a test run makes).
 

@@ -59,6 +59,7 @@ import progress_state  # noqa: E402
 import registry_client  # noqa: E402
 import run_state  # noqa: E402
 import sketchfab_copy  # noqa: E402
+import sketchfab_lookup  # noqa: E402
 import space_check  # noqa: E402
 import tally  # noqa: E402
 
@@ -954,6 +955,9 @@ class Run:
         by_id = {r["readable_id"]: r for r in self.rows}
         self.output_gb = None if self.test else registry_client.tally_size_gb(str(self.output))
         for rid, result in results.items():
+            sketchfab_step = result.get("steps", {}).get("sketchfab")
+            if sketchfab_step:
+                self._resolve_sketchfab_link(rid, sketchfab_step)
             facts, links, units = tally.row_facts(result, reference, spread[rid], run)
             facts["edit_after_step1"] = self._edit_after_step1(by_id[rid], run["facts"]["psx_saved_at"])
             registry_client.facts(rid, facts, links=links, units=units)
@@ -961,6 +965,31 @@ class Run:
                 self._real_tally(rid, result, manifest_path, settings, analysis)
         self.tallied = True
         self.say(f"Step 3 complete: tallied {len(results)} timepoints into {self.output}")
+
+    def _resolve_sketchfab_link(self, readable_id: str, step: dict) -> None:
+        """Best-effort Sketchfab link lookup for a survey this turn published, mutating `step`
+        in place with sketchfab_uid and sketchfab_url on success: tally.row_facts, called right
+        after this for the same survey, reads them through the same sketchfab_copy.registry_facts
+        it already uses, so no other change is needed for a resolved link to reach the registry.
+
+        A failure is a note on the step, never raised: Metashape's own embedded Python has no
+        ssl module for an https:// call ("unknown url type: https", found running this feature
+        for real), which is why this runs here, in the ordinary Python that launched step 2's
+        Metashape child, only once that child has already exited, never holding a card for it.
+        """
+        if not step.get("published") or step.get("sketchfab_url"):
+            return
+        settings = self.params["sketchfab"]
+        try:
+            token = read_sketchfab_token(settings["keyring_entry"])
+            created_after = sketchfab_lookup.created_after_from_uploaded_at(step["sketchfab_uploaded_at"])
+            found = sketchfab_lookup.find_uploaded_model(token, readable_id, created_after=created_after)
+        except (Refusal, sketchfab_copy.SketchfabCopyError) as exc:
+            step["note"] = f"published, link pending: {exc}"
+            self.say(f"VOYAGER 2: the Sketchfab link for {readable_id} could not be confirmed ({exc})")
+            return
+        step["sketchfab_uid"] = found["uid"]
+        step["sketchfab_url"] = sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid=found["uid"])
 
     def _real_tally(self, rid: str, result: dict, manifest_path: Path, settings: str, analysis) -> None:
         """A real run's registry cells, step 2 snapshot, artifact log and per-product sidecars for one timepoint."""

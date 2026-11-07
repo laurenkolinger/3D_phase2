@@ -472,9 +472,17 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
                 try:
                     created_after = sketchfab_lookup.created_after_from_uploaded_at(
                         outcome["sketchfab_uploaded_at"])
-                    found = sketchfab_lookup.find_uploaded_model(token, readable_id, created_after=created_after)
+                    # outcome["sketchfab_title"] is the exact title plan["title"] just published
+                    # under (sketchfab_copy.py's own result, set at publish time), so there is
+                    # nothing to guess here; candidate_titles still backs it with the human title
+                    # and readable_id in case this run's own outcome predates that fact somehow.
+                    titles = sketchfab_lookup.candidate_titles(readable_id, outcome.get("sketchfab_title"),
+                                                               site_names)
+                    found, matched_title = sketchfab_lookup.find_uploaded_model_trying_titles(
+                        token, titles, created_after=created_after)
                     outcome["sketchfab_uid"] = found["uid"]
                     outcome["sketchfab_url"] = sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid=found["uid"])
+                    outcome["sketchfab_title"] = matched_title
                 except sketchfab_copy.SketchfabCopyError as exc:
                     log(f"published, link pending: {exc}")
             if outcome.get("sketchfab_uid"):
@@ -505,20 +513,25 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
         return record
 
 
-def resolve_pending_links(rows: list, settings: dict, output_root: Path) -> list:
+def resolve_pending_links(rows: list, settings: dict, output_root: Path, site_names: Optional[dict] = None) -> list:
     """Look up and record the Sketchfab link for each of `rows` whose sketchfab_uploaded_at is
     set and sketchfab_url is still empty, with no Metashape run at all: the upload itself
     already happened on an earlier run; only the lookup (review: moved out of sketchfab_copy.py,
     which runs inside Metashape and has no ssl module for an https:// call) was left undone.
     Logged the same way process_survey is, to <output_root>/<readable_id>/publish.log.
 
+    Parameters:
+        site_names: the platform's own site code table, for candidate_titles's own human-title
+            candidate; {} by default (falls back to the bare site code, build_title's own rule).
+
     Returns:
         [{"readable_id", "status" ("resolved", "pending", "refused"), "reason",
-        "sketchfab_url"}, ...]. "pending" (the lookup still found nothing) is not a failure:
-        the same upload stays found by a later --resolve-links, exactly as a normal publish's
-        own "link pending" note already does.
+        "sketchfab_url"}, ...]. "pending" (the lookup still found nothing under any of
+        candidate_titles's own candidates) is not a failure: the same upload stays found by a
+        later --resolve-links, exactly as a normal publish's own "link pending" note already does.
     """
     registry_client.configure(test_run=False)
+    site_names = site_names if site_names is not None else {}
     token = None
     records = []
     for row in rows:
@@ -549,9 +562,13 @@ def resolve_pending_links(rows: list, settings: dict, output_root: Path) -> list
                     log(f"reading the Sketchfab token from the keyring ({settings['keyring_entry']})")
                     token = read_sketchfab_token(settings["keyring_entry"])
                 created_after = sketchfab_lookup.created_after_from_uploaded_at(uploaded_at)
-                found = sketchfab_lookup.find_uploaded_model(token, readable_id, created_after=created_after)
+                recorded_title = registry_client.fact_value(readable_id, "sketchfab_title")
+                titles = sketchfab_lookup.candidate_titles(readable_id, recorded_title, site_names)
+                found, matched_title = sketchfab_lookup.find_uploaded_model_trying_titles(
+                    token, titles, created_after=created_after)
                 url = sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid=found["uid"])
-                registry_client.facts(readable_id, {"sketchfab_uid": found["uid"], "sketchfab_url": url})
+                registry_client.facts(readable_id, {"sketchfab_uid": found["uid"], "sketchfab_url": url,
+                                                    "sketchfab_title": matched_title})
                 record.update(status="resolved", sketchfab_url=url)
                 log(f"resolved: {url}")
             except (ToolRefusal, sketchfab_copy.SketchfabCopyError) as exc:
@@ -613,10 +630,12 @@ def update_metadata_for_survey(row: dict, settings: dict, site_names: dict, toke
     published Sketchfab model, with no Metashape run at all.
 
     Finds the model by its own recorded sketchfab_uid when the registry has one; when it does
-    not (every survey published before this review, whose link may or may not have resolved
-    either), falls back to the title it was actually published under: a survey's own readable_id,
-    every publish's title before this review. That lookup's own created_after floor is
-    sketchfab_uploaded_at, the same as every other lookup in this file.
+    not, by sketchfab_lookup.candidate_titles's own order: this survey's own recorded
+    sketchfab_title (known with certainty whenever it was published after this review), then the
+    current human title, then its bare readable_id (every publish's title before this review).
+    That lookup's own created_after floor is sketchfab_uploaded_at, the same as every other
+    lookup in this file. A uid or title found only by searching is written back to the registry's
+    own facts, so a later call here needs no second search for the same survey.
 
     Returns:
         {"readable_id", "status" ("updated", "refused"), "reason", "sketchfab_url"}.
@@ -631,8 +650,14 @@ def update_metadata_for_survey(row: dict, settings: dict, site_names: dict, toke
     try:
         if not uid:
             created_after = sketchfab_lookup.created_after_from_uploaded_at(uploaded_at)
-            found = sketchfab_lookup.find_uploaded_model(token, readable_id, created_after=created_after)
+            recorded_title = registry_client.fact_value(readable_id, "sketchfab_title")
+            titles = sketchfab_lookup.candidate_titles(readable_id, recorded_title, site_names)
+            found, matched_title = sketchfab_lookup.find_uploaded_model_trying_titles(
+                token, titles, created_after=created_after)
             uid = found["uid"]
+            registry_client.facts(readable_id, {
+                "sketchfab_uid": uid, "sketchfab_url": sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid=uid),
+                "sketchfab_title": matched_title})
         title, description = title_and_description(row, readable_id, settings, site_names)
         sketchfab_lookup.patch_model_metadata(token, uid, title, description, settings["tags"])
         apply_viewer_options(token, uid, row, output_root, reference_angle)
@@ -723,7 +748,8 @@ def main(argv: Optional[list] = None) -> int:
         if not rows:
             print("sketchfab_publish: no survey with a pending Sketchfab link to resolve")
             return EXIT_OK
-        records = resolve_pending_links(rows, settings, output_root)
+        site_names = flyover.read_site_names(flyover.DEFAULT_SITE_TABLE)
+        records = resolve_pending_links(rows, settings, output_root, site_names)
         _report(records)
         failed = [r for r in records if r["status"] == "refused"]
         return EXIT_FAILED if failed else EXIT_OK

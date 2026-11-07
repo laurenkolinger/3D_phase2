@@ -909,6 +909,65 @@ def test_resolve_pending_links_reads_the_keyring_only_once_for_a_batch(tmp_path,
     assert len(reads) == 1
 
 
+def test_resolve_pending_links_tries_the_human_title_before_readable_id(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+    titles_tried = []
+
+    def fake_find(token, title, **kwargs):
+        titles_tried.append(title)
+        return {"uid": "resolved-456"}
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", fake_find)
+
+    sp.resolve_pending_links([registry_client.row(READABLE_ID)], SETTINGS, tmp_path / "out", SITE_NAMES)
+
+    assert titles_tried == ["Meri Shoal T1 TCRMP, 2023 Annual"]
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_title") == "Meri Shoal T1 TCRMP, 2023 Annual"
+
+
+def test_resolve_pending_links_falls_back_to_readable_id(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+    titles_tried = []
+
+    def fake_find(token, title, **kwargs):
+        titles_tried.append(title)
+        if title == READABLE_ID:
+            return {"uid": "resolved-456"}
+        raise sketchfab_copy.SketchfabCopyError(f"no Sketchfab model named {title!r} was found")
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", fake_find)
+
+    records = sp.resolve_pending_links([registry_client.row(READABLE_ID)], SETTINGS, tmp_path / "out", SITE_NAMES)
+
+    assert titles_tried == ["Meri Shoal T1 TCRMP, 2023 Annual", READABLE_ID]
+    assert records[0]["status"] == "resolved"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_title") == READABLE_ID
+
+
+def test_resolve_pending_links_uses_a_recorded_title_alone_with_no_guessing(tmp_path, monkeypatch):
+    """A survey this tool already recorded sketchfab_title for (an earlier --resolve-links, or a
+    fresh publish, both since this review) is searched for under that title only."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+                                        "sketchfab_title": "Flat Cay T5 TCRMP, 2024 Annual"})
+    titles_tried = []
+
+    def fake_find(token, title, **kwargs):
+        titles_tried.append(title)
+        return {"uid": "resolved-456"}
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", fake_find)
+
+    sp.resolve_pending_links([registry_client.row(READABLE_ID)], SETTINGS, tmp_path / "out", SITE_NAMES)
+
+    assert titles_tried == ["Flat Cay T5 TCRMP, 2024 Annual"]
+
+
 # -- main's --resolve-links wiring ----------------------------------------------------------------
 
 def test_main_resolve_links_sweeps_every_pending_survey_with_no_readable_id(tmp_path, monkeypatch):
@@ -918,7 +977,7 @@ def test_main_resolve_links_sweeps_every_pending_survey_with_no_readable_id(tmp_
     registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
     captured = {}
 
-    def capture(rows, settings, output_root):
+    def capture(rows, settings, output_root, site_names):
         captured["ids"] = [r["readable_id"] for r in rows]
         return [{"readable_id": READABLE_ID, "status": "resolved", "reason": "", "sketchfab_url": "https://x"}]
     monkeypatch.setattr(sp, "resolve_pending_links", capture)
@@ -1087,27 +1146,76 @@ def test_update_metadata_uses_the_recorded_uid_when_there_is_one(tmp_path, monke
     assert captured["uid"] == "already-known-uid"
 
 
-def test_update_metadata_falls_back_to_the_old_readable_id_title_lookup(tmp_path, monkeypatch):
-    """Every survey published before this review carries no sketchfab_uid fact at all (the link
-    lookup that writes it is itself new); its model is found the way it was actually published,
-    titled with its own readable_id."""
+def test_update_metadata_uses_a_recorded_title_alone_when_the_uid_is_not_known(tmp_path, monkeypatch):
+    """No sketchfab_uid recorded, but sketchfab_title is (an earlier --resolve-links already
+    found it): that title alone is searched, never the human title or readable_id."""
     fake_project.make_world(tmp_path, monkeypatch)
     registry_client.configure(test_run=False)
-    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
-    captured = {}
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+                                        "sketchfab_title": "Flat Cay T5 TCRMP, 2024 Annual"})
+    titles_tried = []
 
     def fake_find(token, title, **kwargs):
-        captured["title_searched"] = title
-        return {"uid": "found-by-old-title"}
+        titles_tried.append(title)
+        return {"uid": "found-by-recorded-title"}
     monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", fake_find)
     monkeypatch.setattr(sketchfab_lookup, "patch_model_metadata", lambda *a, **k: None)
 
     record = sp.update_metadata_for_survey({"readable_id": READABLE_ID}, SETTINGS, SITE_NAMES, "tok",
                                            tmp_path / "out", None)
 
-    assert captured["title_searched"] == READABLE_ID
+    assert titles_tried == ["Flat Cay T5 TCRMP, 2024 Annual"]
+    assert record["status"] == "updated"
+
+
+def test_update_metadata_tries_the_human_title_before_readable_id(tmp_path, monkeypatch):
+    """Every survey published after 53098d8 went up titled with sketchfab_metadata.build_title's
+    own human title, not its readable_id, so that is the first title searched for."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+    titles_tried = []
+
+    def fake_find(token, title, **kwargs):
+        titles_tried.append(title)
+        return {"uid": "found-by-human-title"}
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", fake_find)
+    monkeypatch.setattr(sketchfab_lookup, "patch_model_metadata", lambda *a, **k: None)
+
+    record = sp.update_metadata_for_survey({"readable_id": READABLE_ID}, SETTINGS, SITE_NAMES, "tok",
+                                           tmp_path / "out", None)
+
+    assert titles_tried == ["Meri Shoal T1 TCRMP, 2023 Annual"]
+    assert record["status"] == "updated"
+    assert record["sketchfab_url"] == sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid="found-by-human-title")
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_title") == "Meri Shoal T1 TCRMP, 2023 Annual"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_uid") == "found-by-human-title"
+
+
+def test_update_metadata_falls_back_to_the_old_readable_id_title_lookup(tmp_path, monkeypatch):
+    """A survey published before 53098d8 went up titled with its own readable_id; the human
+    title sketchfab_metadata.build_title now computes for it never matches, so the lookup must
+    still reach readable_id as its own last candidate."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+    titles_tried = []
+
+    def fake_find(token, title, **kwargs):
+        titles_tried.append(title)
+        if title == READABLE_ID:
+            return {"uid": "found-by-old-title"}
+        raise sketchfab_copy.SketchfabCopyError(f"no Sketchfab model named {title!r} was found")
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", fake_find)
+    monkeypatch.setattr(sketchfab_lookup, "patch_model_metadata", lambda *a, **k: None)
+
+    record = sp.update_metadata_for_survey({"readable_id": READABLE_ID}, SETTINGS, SITE_NAMES, "tok",
+                                           tmp_path / "out", None)
+
+    assert titles_tried == ["Meri Shoal T1 TCRMP, 2023 Annual", READABLE_ID]
     assert record["status"] == "updated"
     assert record["sketchfab_url"] == sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid="found-by-old-title")
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_title") == READABLE_ID
 
 
 def test_update_metadata_with_no_uploaded_at_is_refused(tmp_path, monkeypatch):

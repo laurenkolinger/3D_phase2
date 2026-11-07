@@ -84,6 +84,10 @@ def test_a_step_already_carrying_a_link_is_never_looked_up_again(tmp_path, monke
 
 
 def test_a_successful_lookup_mutates_the_step_with_uid_and_url(tmp_path, monkeypatch):
+    """With no sketchfab_title already on the step, the first candidate tried is the current
+    human title (sketchfab_metadata.build_title), not the bare readable_id: review, T20261107,
+    every lookup here once searched by readable_id alone and never found a survey published
+    under its own human title instead, since 53098d8."""
     monkeypatch.setenv("VICARIUS_KEYRING", str(write_keyring(tmp_path, {"sketchfab_token": "tok-xyz"})))
     captured = {}
 
@@ -99,10 +103,52 @@ def test_a_successful_lookup_mutates_the_step_with_uid_and_url(tmp_path, monkeyp
 
     assert step["sketchfab_uid"] == "resolved-321"
     assert step["sketchfab_url"] == sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid="resolved-321")
+    assert step["sketchfab_title"] == "MRS T1 TCRMP, 2024 Annual"
     assert captured["token"] == "tok-xyz"
-    assert captured["title"] == "MRS_T1_2024ann"
+    assert captured["title"] == "MRS T1 TCRMP, 2024 Annual"
     assert captured["created_after"] == "2026-11-06T16:00:00"  # 12:00 AST == 16:00 UTC
     assert run.said == []  # a working lookup never says anything
+
+
+def test_a_recorded_title_is_tried_first_and_alone(tmp_path, monkeypatch):
+    """When the step already carries the exact title it was published under (sketchfab_copy.py's
+    own result, the normal case since this review), that is the only title tried: no guessing."""
+    monkeypatch.setenv("VICARIUS_KEYRING", str(write_keyring(tmp_path, {"sketchfab_token": "tok-xyz"})))
+    titles_tried = []
+
+    def fake_find_uploaded_model(token, title, **kwargs):
+        titles_tried.append(title)
+        return {"uid": "resolved-321"}
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", fake_find_uploaded_model)
+    run = StandInRun(params_with())
+    step = published_step(sketchfab_title="Meri Shoal T1 TCRMP, 2024 Annual")
+
+    run._resolve_sketchfab_link("MRS_T1_2024ann", step)
+
+    assert titles_tried == ["Meri Shoal T1 TCRMP, 2024 Annual"]
+
+
+def test_a_survey_published_before_the_human_title_falls_back_to_readable_id(tmp_path, monkeypatch):
+    """A survey published before 53098d8 went up titled with its own readable_id; the human
+    title sketchfab_metadata.build_title now computes for it never matches on Sketchfab, so the
+    lookup must still reach readable_id as its own last candidate."""
+    monkeypatch.setenv("VICARIUS_KEYRING", str(write_keyring(tmp_path, {"sketchfab_token": "tok-xyz"})))
+    titles_tried = []
+
+    def fake_find_uploaded_model(token, title, **kwargs):
+        titles_tried.append(title)
+        if title == "MRS_T1_2024ann":
+            return {"uid": "resolved-old-title"}
+        raise sketchfab_copy.SketchfabCopyError(f"no Sketchfab model named {title!r} was found")
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", fake_find_uploaded_model)
+    run = StandInRun(params_with())
+    step = published_step()
+
+    run._resolve_sketchfab_link("MRS_T1_2024ann", step)
+
+    assert titles_tried == ["MRS T1 TCRMP, 2024 Annual", "MRS_T1_2024ann"]
+    assert step["sketchfab_uid"] == "resolved-old-title"
+    assert step["sketchfab_title"] == "MRS_T1_2024ann"
 
 
 def test_a_lookup_that_still_fails_is_a_note_never_a_raise(tmp_path, monkeypatch):

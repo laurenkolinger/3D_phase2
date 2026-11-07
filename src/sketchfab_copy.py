@@ -42,7 +42,8 @@ Outputs: sketchfab/<readable_id>/<readable_id>_sketchfab.{obj,mtl,jpg} and
     comparison, all under the plan's output folder; the function's own
     return dict (see run_sketchfab_copy) carries everything a caller needs
     to record (faces, texture size, the colour check, and, once published,
-    the upload time). The Sketchfab uid and page URL are never resolved
+    the upload time and the exact title published under). The Sketchfab
+    uid and page URL are never resolved
     here: Metashape's own embedded Python has no ssl module, so no https://
     call can run inside it; the ordinary-Python caller resolves them with
     src/sketchfab_lookup.py once this process (or step2_export.py's own
@@ -819,6 +820,7 @@ def registry_facts(outcome: dict) -> dict:
         facts["sketchfab_colour_check"] = ("pass" if check["passed"] else "fail") if check else None
     if outcome.get("published"):
         facts["sketchfab_uploaded_at"] = outcome.get("sketchfab_uploaded_at")
+        facts["sketchfab_title"] = outcome.get("sketchfab_title")
         if outcome.get("sketchfab_url"):
             facts["sketchfab_url"] = outcome["sketchfab_url"]
             facts["sketchfab_uid"] = outcome.get("sketchfab_uid")
@@ -965,7 +967,10 @@ def run_sketchfab_copy(ms, doc, plan: dict) -> dict:
     Returns:
         {"enabled", "published", "note", "error", "files", "faces",
         "texture_px", "colour_check", "zip_path", "zip_bytes",
-        "retries", "sketchfab_uid", "sketchfab_url", "sketchfab_uploaded_at"}.
+        "retries", "sketchfab_uid", "sketchfab_url", "sketchfab_uploaded_at",
+        "sketchfab_title"}. sketchfab_title is the exact title just published under (plan["title"]),
+        set only once "published" is true, so a later link lookup never has to guess which title
+        to search Sketchfab for.
         "error" is set only for a problem this function could not have
         anticipated (a bug, not a normal refusal); every normal stop (the
         colour check failing, every zip-size retry failing, no token, a
@@ -984,7 +989,7 @@ def run_sketchfab_copy(ms, doc, plan: dict) -> dict:
     result = {"enabled": True, "published": False, "note": None, "error": None, "files": {}, "faces": None,
               "texture_px": settings.get("texture_size_px"), "colour_check": None, "zip_path": None,
               "zip_bytes": None, "retries": 0, "sketchfab_uid": None, "sketchfab_url": None,
-              "sketchfab_uploaded_at": None}
+              "sketchfab_uploaded_at": None, "sketchfab_title": None}
     if not settings.get("enabled"):
         return {**result, "enabled": False, "note": "the Sketchfab copy is switched off (sketchfab.enabled is "
                                                      "false)"}
@@ -1070,8 +1075,11 @@ def _build_check_zip_and_publish(ms, chunk, doc, plan: dict, settings: dict, rea
     # lookup that used to run right here cannot, inside Metashape, which has no ssl module for
     # an https:// call. The ordinary-Python caller (tools/sketchfab_publish.py, right after this
     # process exits, or src/run_phase2.py's own tally step, best effort) resolves it instead,
-    # with src/sketchfab_lookup.py's find_uploaded_model.
-    result.update(published=True, sketchfab_uploaded_at=publish_started)
+    # with src/sketchfab_lookup.py's find_uploaded_model. sketchfab_title records the exact title
+    # just published under (review, T20261107: a lookup that always searched by readable_id never
+    # found a survey published under its own human title instead), so that caller never has to
+    # guess which title to search for.
+    result.update(published=True, sketchfab_uploaded_at=publish_started, sketchfab_title=plan["title"])
     return result
 
 

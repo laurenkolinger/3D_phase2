@@ -983,7 +983,14 @@ class Run:
         try:
             token = read_sketchfab_token(settings["keyring_entry"])
             created_after = sketchfab_lookup.created_after_from_uploaded_at(step["sketchfab_uploaded_at"])
-            found = sketchfab_lookup.find_uploaded_model(token, readable_id, created_after=created_after)
+            # step["sketchfab_title"] is the exact title step_sketchfab just published under
+            # (sketchfab_copy.py's own result), so there is nothing to guess here; self.plan
+            # carries no site code table, so the human-title fallback falls back further still,
+            # to the bare site code (build_title's own rule), same as step_sketchfab's own title.
+            titles = sketchfab_lookup.candidate_titles(readable_id, step.get("sketchfab_title"), {})
+            found, matched_title = sketchfab_lookup.find_uploaded_model_trying_titles(
+                token, titles, created_after=created_after)
+            step["sketchfab_title"] = matched_title
         except (Refusal, sketchfab_copy.SketchfabCopyError) as exc:
             step["note"] = f"published, link pending: {exc}"
             self.say(f"VOYAGER 2: the Sketchfab link for {readable_id} could not be confirmed ({exc})")

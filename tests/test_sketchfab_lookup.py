@@ -365,3 +365,78 @@ def test_patch_model_options_refuses_a_non_401_http_error_naming_the_status():
 
     with pytest.raises(sl.SketchfabCopyError, match="500"):
         sl.patch_model_options(TOKEN, "abc123", shading=sl.SHADING_SHADELESS, opener=opener)
+
+
+# -- candidate_titles and find_uploaded_model_trying_titles: review T20261107 -------------------
+#
+# Every lookup here once searched by readable_id alone, which stopped finding a survey the
+# moment publishData itself started taking a human title (sketchfab_metadata.build_title)
+# instead, since 53098d8; three real surveys published after that change went stuck at
+# "link pending" for exactly this reason.
+
+def test_candidate_titles_with_a_recorded_title_tries_it_alone():
+    titles = sl.candidate_titles("MRS_T1_2024ann", "Meri Shoal T1 TCRMP, 2024 Annual", {"MRS": "Meri Shoal"})
+    assert titles == ["Meri Shoal T1 TCRMP, 2024 Annual"]
+
+
+def test_candidate_titles_with_no_recorded_title_tries_human_then_readable_id():
+    titles = sl.candidate_titles("MRS_T1_2024ann", None, {"MRS": "Meri Shoal"})
+    assert titles == ["Meri Shoal T1 TCRMP, 2024 Annual", "MRS_T1_2024ann"]
+
+
+def test_candidate_titles_with_no_site_name_falls_back_to_the_bare_code_then_readable_id():
+    """With no site_names entry, build_title's own human title already falls back to the bare
+    site code (sketchfab_metadata.build_title's own rule), so there are still only two distinct
+    candidates, never three."""
+    titles = sl.candidate_titles("MRS_T1_2024ann", None, {})
+    assert titles == ["MRS T1 TCRMP, 2024 Annual", "MRS_T1_2024ann"]
+
+
+def test_candidate_titles_never_repeats_an_identical_candidate():
+    """An id that is not a readable id: build_title returns it unchanged, so the human title and
+    readable_id would otherwise collide."""
+    titles = sl.candidate_titles("not-a-readable-id", None, {})
+    assert titles == ["not-a-readable-id"]
+
+
+def test_candidate_titles_never_repeats_the_recorded_title_either():
+    titles = sl.candidate_titles("MRS_T1_2024ann", "MRS_T1_2024ann", {})
+    assert titles == ["MRS_T1_2024ann"]
+
+
+def test_find_uploaded_model_trying_titles_returns_the_first_match_and_its_own_title():
+    def opener(request, timeout=None):
+        return FakeResponse(json.dumps({"results": [{"name": "Meri Shoal T1 TCRMP, 2024 Annual", "uid": "abc",
+                                                      "createdAt": "2026-11-07T00:00:00"}],
+                                        "next": None}).encode("utf-8"))
+
+    found, matched = sl.find_uploaded_model_trying_titles(
+        TOKEN, ["Meri Shoal T1 TCRMP, 2024 Annual", "MRS_T1_2024ann"], created_after="2026-11-06T00:00:00",
+        opener=opener)
+
+    assert found["uid"] == "abc"
+    assert matched == "Meri Shoal T1 TCRMP, 2024 Annual"
+
+
+def test_find_uploaded_model_trying_titles_falls_through_to_the_second_candidate():
+    def opener(request, timeout=None):
+        return FakeResponse(json.dumps({"results": [{"name": "MRS_T1_2024ann", "uid": "old-title-uid",
+                                                      "createdAt": "2026-11-07T00:00:00"}],
+                                        "next": None}).encode("utf-8"))
+
+    found, matched = sl.find_uploaded_model_trying_titles(
+        TOKEN, ["Meri Shoal T1 TCRMP, 2024 Annual", "MRS_T1_2024ann"], created_after="2026-11-06T00:00:00",
+        opener=opener, timeout_s=0.01, poll_interval_s=0.01)
+
+    assert found["uid"] == "old-title-uid"
+    assert matched == "MRS_T1_2024ann"
+
+
+def test_find_uploaded_model_trying_titles_raises_naming_every_title_tried():
+    def opener(request, timeout=None):
+        return FakeResponse(json.dumps({"results": [], "next": None}).encode("utf-8"))
+
+    with pytest.raises(sl.SketchfabCopyError, match=r"Meri Shoal T1 TCRMP, 2024 Annual.*MRS_T1_2024ann"):
+        sl.find_uploaded_model_trying_titles(TOKEN, ["Meri Shoal T1 TCRMP, 2024 Annual", "MRS_T1_2024ann"],
+                                             created_after="2026-11-06T00:00:00", opener=opener,
+                                             timeout_s=0.01, poll_interval_s=0.01)

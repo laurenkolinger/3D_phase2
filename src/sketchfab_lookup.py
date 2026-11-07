@@ -8,10 +8,17 @@ Purpose: Confirm a Sketchfab upload's own page link (uid and URL) by GET /me/mod
     by the time any caller here runs, the model exists on the account; this module only waits for
     the account's own model list to catch up with it.
 Inputs: the Sketchfab API token (never logged, never written to a file by this module), the
-    title published under (a survey's own readable_id), and the UTC instant to float the search
-    on (created_after_from_uploaded_at, from the AST sketchfab_uploaded_at fact every caller
-    already has).
+    title (or titles; see candidate_titles) published under, and the UTC instant to float the
+    search on (created_after_from_uploaded_at, from the AST sketchfab_uploaded_at fact every
+    caller already has).
 Outputs: {"uid", ...} of the matching model, or SketchfabCopyError naming why none was found.
+
+candidate_titles and find_uploaded_model_trying_titles (review, T20261107): the title a survey
+was actually published under changed, since 53098d8, from its own readable_id to a human one
+(sketchfab_metadata.build_title); every caller that does not already know the exact title a
+survey went up under (sketchfab_copy.py's own sketchfab_title, carried since this review) tries
+the current human title first, then readable_id, so a survey published either before or after
+that change is still found.
 Environment: runs under an ordinary Python (tools/sketchfab_publish.py, directly; src/run_phase2.py,
     after step 2's Metashape child has already exited), never inside Metashape. Pure standard
     library (urllib, json, time), so it needs nothing this project does not already carry.
@@ -42,6 +49,7 @@ import uuid
 from typing import Optional
 from datetime import datetime, timezone
 
+import sketchfab_metadata
 from sketchfab_copy import SketchfabCopyError
 
 # -- the Sketchfab REST API (urllib, standard library only) -------------------------------------
@@ -182,6 +190,64 @@ def find_uploaded_model(token: str, title: str, created_after: str = "", opener=
             raise SketchfabCopyError(f"no Sketchfab model named {title!r} created at or after "
                                      f"{created_after} was found within {timeout_s:.0f} seconds")
         sleep(poll_interval_s)
+
+
+def candidate_titles(readable_id: str, recorded_title: Optional[str], site_names: dict) -> list:
+    """Titles to search Sketchfab for, in the order they should actually be tried, each only
+    once even if two of them happen to be equal.
+
+    Review (T20261107): every lookup here once searched by readable_id alone, which stopped
+    finding a survey the moment publishData itself started taking a human title
+    (sketchfab_metadata.build_title) instead, since 53098d8; three surveys published after that
+    change (FLC_T5_2024ann, FLC_T5_2025_pbl, FLC_T6_2024ann) went stuck at "link pending" for
+    exactly this reason. The order:
+
+    When recorded_title is known (sketchfab_copy.py's own sketchfab_title, carried in the result
+    and the registry's sketchfab_title fact since this review), it is the only candidate: it is
+    the exact title this survey was actually published under, so there is nothing left to guess.
+
+    Otherwise, in order:
+
+    1. The current human title (sketchfab_metadata.build_title), for a survey published after
+       53098d8 whose recorded title this caller does not have to hand.
+    2. readable_id itself, the title every publish used before 53098d8.
+    """
+    if recorded_title:
+        return [recorded_title]
+    human_title = sketchfab_metadata.build_title(readable_id, site_names)
+    return [human_title] if human_title == readable_id else [human_title, readable_id]
+
+
+def find_uploaded_model_trying_titles(token: str, titles: list, created_after: str = "", opener=None,
+                                      sleep=None, timeout_s: float = SKETCHFAB_LOOKUP_TIMEOUT_S,
+                                      poll_interval_s: float = SKETCHFAB_LOOKUP_POLL_S) -> tuple:
+    """(found, matched_title): find_uploaded_model for the first of `titles` that matches, in
+    order (candidate_titles's own order: the recorded title, then the human one, then
+    readable_id), so a caller never has to decide in advance which title a survey actually went
+    up under, and matched_title (never assumed to be titles[0]) names which one actually worked,
+    to record as the survey's own sketchfab_title fact.
+
+    Each candidate gets find_uploaded_model's own full timeout_s, so the worst case (a survey
+    found under none of them) can take titles-many times as long as a single lookup; this is
+    accepted because every real case tried so far matches on the first or second candidate, and
+    this lookup is already best effort, never holding a card for the turn or the tool that calls
+    it.
+
+    Raises:
+        SketchfabCopyError: naming every title tried, when none of them match within their own
+            timeout_s.
+    """
+    tried = []
+    last_exc = None
+    for title in titles:
+        try:
+            found = find_uploaded_model(token, title, created_after=created_after, opener=opener, sleep=sleep,
+                                        timeout_s=timeout_s, poll_interval_s=poll_interval_s)
+            return found, title
+        except SketchfabCopyError as exc:
+            tried.append(title)
+            last_exc = exc
+    raise SketchfabCopyError(f"no Sketchfab model found under any of {tried!r}: {last_exc}")
 
 
 # -- PATCHing an already-published model: metadata, then viewer options -------------------------

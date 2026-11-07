@@ -63,8 +63,10 @@ SCRIPT = SRC / "sketchfab_copy.py"
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_REFUSED = 3
-# A survey's own build plus an upload, including Sketchfab's own processing wait
-# (sketchfab_copy.SKETCHFAB_PROCESSING_TIMEOUT_S, up to 30 minutes), comfortably inside one hour.
+# A survey's own decimation, UV rebuild and texture bake, plus an upload (Metashape's own
+# publishData waits for Sketchfab's processing itself before returning) and the bounded link
+# lookup after it (sketchfab_copy.SKETCHFAB_LOOKUP_TIMEOUT_S, a couple of minutes), comfortably
+# inside one hour.
 DEFAULT_TIMEOUT_S = 3600.0
 METASHAPE_LOG_NAME = "metashape.log"
 PLAN_NAME = "sketchfab_plan.json"
@@ -93,6 +95,17 @@ class ToolRefusal(RuntimeError):
 def now_ast() -> str:
     """The current time as YYYY-MM-DD HH:MM AST, for this tool's own console and log lines."""
     return datetime.now(AST).strftime("%Y-%m-%d %H:%M AST")
+
+
+def _redact(text: str, token: Optional[str]) -> str:
+    """`text` with every occurrence of `token` replaced, so Metashape's own console output is
+    safe to write to a log or quote in a reason (review D6: Metashape prints one line per
+    operation naming its arguments, and publishData's own arguments include the token). A no-op
+    when there is no token (--dry-run, or the step switched off, never read one).
+    """
+    if not token:
+        return text
+    return text.replace(token, sketchfab_copy.SKETCHFAB_TOKEN_REDACTED)
 
 
 def sketchfab_output_root() -> Path:
@@ -246,12 +259,27 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
             handle.write(line + "\n")
 
     try:
+        # Review D7: --readable-id can name any row, not only one the no-argument mode would
+        # have listed; refuse unless this survey's own step2_status reads complete and no real
+        # Voyager 2 turn currently holds it (a turn in progress can leave models/<id>/ with an
+        # uncorrected OBJ, which a stage copy found below could otherwise publish).
+        if (row.get("step2_status") or "") != "complete":
+            raise ToolRefusal(f"{readable_id}: step2_status is {row.get('step2_status')!r}, not complete; "
+                              f"refusing to publish from an unfinished or failed turn")
+        holding = registry_client.real_turn_holding([readable_id])
+        if holding:
+            raise ToolRefusal(f"{readable_id}: {holding}; wait until that turn finishes")
         if not force:
-            already = registry_client.fact_value(readable_id, "sketchfab_url")
-            if already:
-                record.update(status="skipped", sketchfab_url=already,
-                              reason=f"already published at {already}; rerun with --force to publish again")
-                log(f"skipped: already published at {already}")
+            # Review D4: an upload whose link lookup never resolved still has sketchfab_uploaded_at
+            # recorded, so the skip check honours that fact too, not only sketchfab_url, or a
+            # rerun without --force would publish a duplicate.
+            already_url = registry_client.fact_value(readable_id, "sketchfab_url")
+            already_at = registry_client.fact_value(readable_id, "sketchfab_uploaded_at")
+            if already_url or already_at:
+                reason = already_url or f"uploaded at {already_at} (link not yet confirmed)"
+                record.update(status="skipped", sketchfab_url=already_url,
+                              reason=f"already published ({reason}); rerun with --force to publish again")
+                log(f"skipped: already published ({reason})")
                 return record
         log("resolving the delivered model folder")
         model_folder = resolve_model_folder(row, readable_id, output_root, ssh_run=ssh_run, stage_root=stage_root)
@@ -266,10 +294,17 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
                "tags": settings["tags"]}
         plan_path, result_path = out / PLAN_NAME, out / RESULT_NAME
         plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+        # Review D3: an earlier run's result file must never be mistaken for this one's; without
+        # this, a Metashape crash that writes nothing would leave the previous (possibly
+        # "published") result in place, and this run would report that stale outcome as its own.
+        if result_path.exists():
+            result_path.unlink()
         env = dict(os.environ)
+        token = None
         if publish:
             log(f"reading the Sketchfab token from the keyring ({settings['keyring_entry']})")
-            env[sketchfab_copy.SKETCHFAB_TOKEN_ENV] = read_sketchfab_token(settings["keyring_entry"])
+            token = read_sketchfab_token(settings["keyring_entry"])
+            env[sketchfab_copy.SKETCHFAB_TOKEN_ENV] = token
         metashape = run_phase2.detect_metashape()
         # No "--" separator: Metashape's own -r/-platform flags consume themselves and pass the
         # rest of argv straight to the script (the same shape run_phase2.py's run_child() uses).
@@ -280,11 +315,15 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
             done = run(command, capture_output=True, text=True, env=env, timeout=timeout_s)
         except subprocess.TimeoutExpired as exc:
             raise ToolRefusal(f"{readable_id}: Metashape did not finish within {timeout_s:.0f} seconds") from exc
-        (out / METASHAPE_LOG_NAME).write_text((done.stdout or "") + (done.stderr or ""), encoding="utf-8")
+        # Review D6: redact the token from Metashape's own console output before any of it is
+        # written to a file or quoted in a reason; Metashape prints one line per call naming its
+        # arguments, and publishData's own arguments include the token.
+        stdout, stderr = _redact(done.stdout or "", token), _redact(done.stderr or "", token)
+        (out / METASHAPE_LOG_NAME).write_text(stdout + stderr, encoding="utf-8")
         if result_path.is_file():
             outcome = json.loads(result_path.read_text(encoding="utf-8"))
         else:
-            tail = (done.stderr or "")[-2000:] or "(no output on stderr)"
+            tail = stderr[-2000:] or "(no output on stderr)"
             outcome = {"error": f"Metashape exited {done.returncode} without writing a result: {tail}"}
         record.update(outcome)
         if outcome.get("error"):
@@ -293,14 +332,9 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
             return record
         if outcome.get("published"):
             registry_client.configure(test_run=False)
-            check = outcome.get("colour_check") or {}
-            registry_client.facts(readable_id, {
-                "sketchfab_url": outcome.get("sketchfab_url"), "sketchfab_uid": outcome.get("sketchfab_uid"),
-                "sketchfab_uploaded_at": outcome.get("sketchfab_uploaded_at"),
-                "sketchfab_faces": outcome.get("faces"), "sketchfab_texture_px": outcome.get("texture_px"),
-                "sketchfab_colour_check": "pass" if check.get("passed") else ("fail" if check else None)})
+            registry_client.facts(readable_id, sketchfab_copy.registry_facts(outcome))
             record["status"] = "published"
-            log(f"published: {outcome.get('sketchfab_url')}")
+            log(f"published: {outcome.get('sketchfab_url') or '(link pending)'}")
         else:
             record["status"] = "dry_run" if dry_run else "built_not_published"
             log(outcome.get("note") or "built; not published")

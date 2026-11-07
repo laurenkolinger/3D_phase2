@@ -253,8 +253,8 @@ def test_read_sketchfab_token_missing_entry_is_a_tool_refusal(tmp_path, monkeypa
 
 # -- process_survey: orchestration of one survey, Metashape stubbed -----------------------------------
 
-def _row(output_location: str) -> dict:
-    return {"readable_id": READABLE_ID, "output_location": output_location}
+def _row(output_location: str, step2_status: str = "complete") -> dict:
+    return {"readable_id": READABLE_ID, "output_location": output_location, "step2_status": step2_status}
 
 
 def _with_model_folder(tmp_path) -> dict:

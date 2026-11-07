@@ -1,8 +1,14 @@
 """
 Module: tests/test_sketchfab_rest_lookup.py
 Purpose: src/sketchfab_copy.py's Sketchfab REST lookup (find_uploaded_model,
-    wait_for_processing, _api_get) against a stubbed urllib opener: no
-    network call, no Sketchfab account, ever reached by this suite.
+    _api_get) against a stubbed urllib opener: no network call, no
+    Sketchfab account, ever reached by this suite. Covers review D4: the
+    lookup pages through the account's models, matches a title created at
+    or after the publish it is confirming (so a republish can never pick
+    an older model of the same title), and is bounded to a couple of
+    minutes, never a wait for Sketchfab's own processing (Metashape's own
+    publishData call already did that before it returned; see Note D of
+    the review).
 Inputs: none outside this file.
 Outputs: none.
 Environment: runs under the default test Python
@@ -57,33 +63,128 @@ def opener_sequence(*payloads):
     return opener
 
 
-# -- find_uploaded_model ---------------------------------------------------------------------------
+def opener_pages(*pages):
+    """An opener serving `pages` (each a dict with its own "results" and "next") by URL: page 0 at
+    SKETCHFAB_ME_MODELS_URL, page N at f"{SKETCHFAB_ME_MODELS_URL}?page={N}" (a real, parseable
+    URL urllib.request.Request accepts; "next" values below point there directly)."""
+    by_url = {sc.SKETCHFAB_ME_MODELS_URL: pages[0]}
+    for index, page in enumerate(pages[1:], start=1):
+        by_url[f"{sc.SKETCHFAB_ME_MODELS_URL}?page={index}"] = page
+
+    def opener(request, timeout=None):
+        return FakeResponse(json.dumps(by_url[request.full_url]).encode("utf-8"))
+    return opener
+
+
+# -- find_uploaded_model: the basic match -----------------------------------------------------------
 
 def test_finds_the_model_by_exact_title():
     opener = opener_sequence({"results": [{"name": "other", "uid": "u1", "createdAt": "2026-01-01"},
                                           {"name": "MRS T1 2023 Annual", "uid": "u2",
                                            "createdAt": "2026-01-02"}]})
-    found = sc.find_uploaded_model(TOKEN, "MRS T1 2023 Annual", opener)
+    found = sc.find_uploaded_model(TOKEN, "MRS T1 2023 Annual", opener=opener)
     assert found["uid"] == "u2"
 
 
 def test_picks_the_newest_match_when_several_share_a_name():
     opener = opener_sequence({"results": [{"name": "x", "uid": "older", "createdAt": "2026-01-01T00:00:00Z"},
                                           {"name": "x", "uid": "newer", "createdAt": "2026-06-01T00:00:00Z"}]})
-    found = sc.find_uploaded_model(TOKEN, "x", opener)
+    found = sc.find_uploaded_model(TOKEN, "x", opener=opener)
     assert found["uid"] == "newer"
 
 
-def test_no_matching_title_is_refused():
+def test_no_matching_title_is_refused_quickly_with_timeout_zero():
     opener = opener_sequence({"results": [{"name": "something else", "uid": "u1"}]})
     with pytest.raises(sc.SketchfabCopyError, match="no Sketchfab model named"):
-        sc.find_uploaded_model(TOKEN, "MRS T1 2023 Annual", opener)
+        sc.find_uploaded_model(TOKEN, "MRS T1 2023 Annual", opener=opener, sleep=lambda s: None, timeout_s=0)
 
 
-def test_an_empty_results_list_is_refused():
+def test_an_empty_results_list_is_refused_quickly_with_timeout_zero():
     opener = opener_sequence({"results": []})
     with pytest.raises(sc.SketchfabCopyError, match="no Sketchfab model named"):
-        sc.find_uploaded_model(TOKEN, "x", opener)
+        sc.find_uploaded_model(TOKEN, "x", opener=opener, sleep=lambda s: None, timeout_s=0)
+
+
+# -- D4: never an older model of the same title ------------------------------------------------------
+
+def test_a_model_created_before_created_after_is_not_matched():
+    """A republish must never pick up an older model of the same title (review D4)."""
+    opener = opener_sequence({"results": [{"name": "x", "uid": "old", "createdAt": "2026-01-01T00:00:00"}]})
+    with pytest.raises(sc.SketchfabCopyError, match="no Sketchfab model named"):
+        sc.find_uploaded_model(TOKEN, "x", created_after="2026-06-01T00:00:00", opener=opener,
+                               sleep=lambda s: None, timeout_s=0)
+
+
+def test_a_model_created_at_or_after_created_after_is_matched():
+    opener = opener_sequence({"results": [{"name": "x", "uid": "new", "createdAt": "2026-06-01T00:00:05"}]})
+    found = sc.find_uploaded_model(TOKEN, "x", created_after="2026-06-01T00:00:00", opener=opener)
+    assert found["uid"] == "new"
+
+
+def test_with_both_an_old_and_a_new_model_the_new_one_wins():
+    opener = opener_sequence({"results": [{"name": "x", "uid": "old", "createdAt": "2026-01-01T00:00:00"},
+                                          {"name": "x", "uid": "new", "createdAt": "2026-06-01T00:00:05"}]})
+    found = sc.find_uploaded_model(TOKEN, "x", created_after="2026-06-01T00:00:00", opener=opener)
+    assert found["uid"] == "new"
+
+
+# -- D4: pages through the account's models -----------------------------------------------------------
+
+def test_the_match_is_found_on_a_later_page():
+    opener = opener_pages({"results": [{"name": "other", "uid": "u0", "createdAt": "2026-01-01"}],
+                          "next": f"{sc.SKETCHFAB_ME_MODELS_URL}?page=1"},
+                         {"results": [{"name": "x", "uid": "u1", "createdAt": "2026-06-01T00:00:00"}],
+                          "next": None})
+    found = sc.find_uploaded_model(TOKEN, "x", opener=opener)
+    assert found["uid"] == "u1"
+
+
+def test_paging_stops_once_next_is_absent():
+    calls = {"n": 0}
+
+    def opener(request, timeout=None):
+        calls["n"] += 1
+        return FakeResponse(json.dumps({"results": []}).encode("utf-8"))
+
+    with pytest.raises(sc.SketchfabCopyError, match="no Sketchfab model named"):
+        sc.find_uploaded_model(TOKEN, "x", opener=opener, sleep=lambda s: None, timeout_s=0)
+    assert calls["n"] == 1  # one page, no "next": the loop never re-requests the same page
+
+
+def test_paging_is_bounded_even_if_next_never_runs_out():
+    """A malformed or cyclic "next" must never spin this loop forever within one poll sweep."""
+    calls = {"n": 0}
+
+    def opener(request, timeout=None):
+        calls["n"] += 1
+        return FakeResponse(json.dumps({"results": [], "next": sc.SKETCHFAB_ME_MODELS_URL}).encode("utf-8"))
+
+    with pytest.raises(sc.SketchfabCopyError, match="no Sketchfab model named"):
+        sc.find_uploaded_model(TOKEN, "x", opener=opener, sleep=lambda s: None, timeout_s=0)
+    assert calls["n"] == sc.SKETCHFAB_LOOKUP_MAX_PAGES
+
+
+# -- D4: a bounded lookup, never a wait for Sketchfab's processing -------------------------------------
+
+def test_a_lookup_that_succeeds_on_a_later_poll_sleeps_between_tries():
+    opener = opener_sequence({"results": []}, {"results": [{"name": "x", "uid": "u1", "createdAt": "2026-01-01"}]})
+    slept = []
+    found = sc.find_uploaded_model(TOKEN, "x", opener=opener, sleep=slept.append, poll_interval_s=5, timeout_s=60)
+    assert found["uid"] == "u1"
+    assert slept == [5]
+
+
+def test_a_lookup_still_empty_after_timeout_is_refused_naming_the_seconds():
+    opener = opener_sequence({"results": []})
+    with pytest.raises(sc.SketchfabCopyError, match="0 seconds"):
+        sc.find_uploaded_model(TOKEN, "x", opener=opener, sleep=lambda s: None, timeout_s=0)
+
+
+def test_the_default_timeout_is_a_couple_of_minutes_not_a_processing_wait():
+    """Review D4 and Note D: Metashape's own upload already waited for Sketchfab's processing;
+    this lookup only allows for the account's model list to catch up, a couple of minutes at
+    most, never the tens of minutes a processing wait could take."""
+    assert sc.SKETCHFAB_LOOKUP_TIMEOUT_S <= 300
 
 
 # -- _api_get: the shared HTTP layer ---------------------------------------------------------------
@@ -122,45 +223,3 @@ def test_the_token_reaches_the_authorization_header():
 
     sc._api_get(sc.SKETCHFAB_ME_MODELS_URL, "super-secret-token", opener)
     assert captured["auth"] == "Token super-secret-token"
-
-
-# -- wait_for_processing ----------------------------------------------------------------------------
-
-def test_a_model_with_no_status_field_is_treated_as_already_finished():
-    opener = opener_sequence({"uid": "u1"})
-    data = sc.wait_for_processing(TOKEN, "u1", opener, sleep=lambda s: None)
-    assert data == {"uid": "u1"}
-
-
-def test_succeeded_is_returned_without_further_polling():
-    opener = opener_sequence({"uid": "u1", "status": {"processing": "SUCCEEDED"}})
-    data = sc.wait_for_processing(TOKEN, "u1", opener, sleep=lambda s: None)
-    assert data["status"]["processing"] == "SUCCEEDED"
-
-
-def test_pending_then_done_polls_exactly_once_and_sleeps_between():
-    opener = opener_sequence({"uid": "u1", "status": {"processing": "PROCESSING"}},
-                             {"uid": "u1", "status": {"processing": "SUCCEEDED"}})
-    slept = []
-    data = sc.wait_for_processing(TOKEN, "u1", opener, sleep=slept.append, poll_interval_s=5, timeout_s=60)
-    assert data["status"]["processing"] == "SUCCEEDED"
-    assert opener.calls["n"] == 2
-    assert slept == [5]
-
-
-def test_failed_processing_is_refused():
-    opener = opener_sequence({"uid": "u1", "status": {"processing": "FAILED"}})
-    with pytest.raises(sc.SketchfabCopyError, match="failed processing"):
-        sc.wait_for_processing(TOKEN, "u1", opener, sleep=lambda s: None)
-
-
-def test_an_unrecognised_status_is_refused():
-    opener = opener_sequence({"uid": "u1", "status": {"processing": "SOMETHING_NEW"}})
-    with pytest.raises(sc.SketchfabCopyError, match="unrecognised processing status"):
-        sc.wait_for_processing(TOKEN, "u1", opener, sleep=lambda s: None)
-
-
-def test_a_timeout_of_zero_is_refused_on_the_first_pending_poll():
-    opener = opener_sequence({"uid": "u1", "status": {"processing": "PENDING"}})
-    with pytest.raises(sc.SketchfabCopyError, match="still processing"):
-        sc.wait_for_processing(TOKEN, "u1", opener, sleep=lambda s: None, timeout_s=0)

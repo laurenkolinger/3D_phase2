@@ -132,22 +132,24 @@ UV_PAGE_COUNT = 1                        # "one page" (the brief): buildUV's pag
 ZIP_SIZE_RETRY_MAX_TRIES = 3
 ZIP_SIZE_RETRY_FACE_FACTOR = 0.6         # each retry's face target: 60 percent of the one before
 MIN_RETRY_FACE_COUNT = 1000              # never retry down past a mesh this coarse
+COLOUR_CHECK_SUFFIX = "_colour_check.json"  # review Note J: the promised record, beside the zip
 
 # -- the Sketchfab REST API (urllib, standard library only) ------------------------------------
 SKETCHFAB_API_BASE = "https://api.sketchfab.com/v3"
 SKETCHFAB_ME_MODELS_URL = SKETCHFAB_API_BASE + "/me/models"
-SKETCHFAB_MODEL_URL = SKETCHFAB_API_BASE + "/models/{uid}"
 SKETCHFAB_PAGE_URL = "https://sketchfab.com/3d-models/{uid}"
-# Per Sketchfab's public v3 API documentation (not exercised against the live service by this
-# build: no token exists yet, and the brief stops before any upload); flagged as an assumption
-# in the build report.
-PROCESSING_PENDING_STATUSES = ("PENDING", "QUEUED", "PROCESSING")
-PROCESSING_DONE_STATUS = "SUCCEEDED"
-PROCESSING_FAILED_STATUS = "FAILED"
 SKETCHFAB_REQUEST_TIMEOUT_S = 30
-SKETCHFAB_PROCESSING_POLL_S = 10
-SKETCHFAB_PROCESSING_TIMEOUT_S = 1800    # 30 minutes; Sketchfab's own processing is normally quick
 HTTP_UNAUTHORIZED = 401
+# Review D4 and Note D: Metashape's own publishData already waits for Sketchfab's processing to
+# finish before it returns (its uploader polls status/processing itself and prints "Model is
+# uploaded to" with the URL), so this lookup only allows for the account's model list to catch up
+# with an upload that has already finished; it is not, and must never become, a wait for
+# Sketchfab's processing. "A couple of minutes at most" (the review's words), never the 30
+# minutes a full processing wait could take, so a Voyager 2 turn never holds its cards for one.
+SKETCHFAB_LOOKUP_TIMEOUT_S = 120
+SKETCHFAB_LOOKUP_POLL_S = 10
+SKETCHFAB_LOOKUP_MAX_PAGES = 20          # bounds one search sweep even if the account has many models
+SKETCHFAB_TOKEN_REDACTED = "<sketchfab-token-redacted>"  # review D6
 
 
 class SketchfabCopyError(RuntimeError):
@@ -502,11 +504,15 @@ def _single_texture_path(mtl_path: str) -> str:
 
 
 def _build_variant(ms, chunk, model_a, settings: dict, face_count: int, folder: str, readable_id: str) -> dict:
-    """Decimate a fresh copy of A to face_count, texture it from A, export it; one zip-size try.
+    """Decimate a fresh copy of A to face_count, texture it from A, export it; one build try.
+
+    Builds and exports only: no zip is written here (review D2 - the colour
+    check must pass before anything is zipped; a failed check must leave
+    no deliverable zip on disk). Call _zip_variant on the result only
+    after compare_exported_colour has confirmed it passed.
 
     Returns:
-        {"model_b", "faces", "obj", "mtl", "jpg", "files", "zip_path",
-        "zip_bytes"}.
+        {"model_b", "faces", "obj", "mtl", "jpg", "files", "stem"}.
     """
     model_b = model_a.copy()
     chunk.model = model_b
@@ -524,19 +530,35 @@ def _build_variant(ms, chunk, model_a, settings: dict, face_count: int, folder: 
     jpg_path = _single_texture_path(mtl_path)
     files = {obj_path: os.path.getsize(obj_path), mtl_path: os.path.getsize(mtl_path),
              jpg_path: os.path.getsize(jpg_path)}
-    zip_path = stem + ".zip"
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
-        for path in (obj_path, mtl_path, jpg_path):
-            archive.write(path, arcname=os.path.basename(path))
     return {"model_b": model_b, "faces": len(model_b.faces), "obj": obj_path, "mtl": mtl_path, "jpg": jpg_path,
-            "files": files, "zip_path": zip_path, "zip_bytes": os.path.getsize(zip_path)}
+            "files": files, "stem": stem}
+
+
+def _zip_variant(variant: dict) -> tuple:
+    """Zip a built variant's OBJ, MTL and JPEG at <stem>.zip.
+
+    Called only after the colour check has passed (review D2): a zip at
+    the deliverable path is proof the survey it is beside was approved,
+    never a byproduct of a build whose check failed.
+
+    Returns:
+        (zip_path, zip_bytes).
+    """
+    zip_path = variant["stem"] + ".zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for key in ("obj", "mtl", "jpg"):
+            archive.write(variant[key], arcname=os.path.basename(variant[key]))
+    return zip_path, os.path.getsize(zip_path)
 
 
 def _tags_string(tags) -> str:
-    """Metashape's publishData wants one space-separated string; the settings carry a list."""
-    if isinstance(tags, str):
-        return tags
-    return " ".join(str(t) for t in tags or [])
+    """Metashape's publishData wants one space-separated string, where each space separates two
+    different tags; a tag that carries its own space (for example "coral reef") is hyphenated
+    first, so Sketchfab is never handed two one-word tags instead of the one intended (review
+    Note H).
+    """
+    items = [tags] if isinstance(tags, str) else list(tags or [])
+    return " ".join(str(item).strip().replace(" ", "-") for item in items if str(item).strip())
 
 
 def run_sketchfab_copy(ms, doc, plan: dict) -> dict:
@@ -581,59 +603,80 @@ def run_sketchfab_copy(ms, doc, plan: dict) -> dict:
     os.makedirs(folder, exist_ok=True)
     chunk = doc.addChunk()
     try:
-        chunk.importModel(path=obj_path, format=ms.ModelFormat.ModelFormatOBJ, replace_asset=True)
-        model_a = chunk.model
-        if model_a is None:
-            return {**result, "note": f"importModel of {obj_path} produced no model"}
-        a_texture_paths = texture_pages_from_mtl(mtl_beside_obj(obj_path))
-        max_mb_bytes = settings["max_upload_mb"] * 1_000_000
-        face_counts = _retry_face_counts(settings["max_faces"])
-        variant = None
-        for attempt, face_count in enumerate(face_counts):
-            variant = _build_variant(ms, chunk, model_a, settings, face_count, folder, readable_id)
-            result["retries"] = attempt
-            check = compare_exported_colour(ms, a_texture_paths, variant["jpg"])
-            result["colour_check"] = check
-            if not check["passed"]:
-                return {**result, "faces": variant["faces"], "files": variant["files"],
-                        "note": "the colour check failed, so nothing was zipped or published: "
-                                + "; ".join(check["reasons"])}
-            if variant["zip_bytes"] <= max_mb_bytes:
-                break
-            if attempt < len(face_counts) - 1:
-                continue
-            return {**result, "faces": variant["faces"], "files": variant["files"], "zip_path": variant["zip_path"],
-                    "zip_bytes": variant["zip_bytes"],
-                    "note": f"the zip is {variant['zip_bytes'] / 1_000_000:.1f} MB, over the "
-                            f"{settings['max_upload_mb']} MB limit (sketchfab.max_upload_mb), after "
-                            f"{attempt + 1} decimation {'try' if attempt == 0 else 'tries'}; nothing was "
-                            f"published"}
-        result.update(faces=variant["faces"], files=variant["files"], zip_path=variant["zip_path"],
-                      zip_bytes=variant["zip_bytes"])
-        if not plan["publish"]:
-            result["note"] = "built and checked; not published (--dry-run or the caller asked not to publish)"
-            return result
-        token = os.environ.get(SKETCHFAB_TOKEN_ENV, "").strip()
-        if not token:
-            result["note"] = (f"no Sketchfab token in the environment ({SKETCHFAB_TOKEN_ENV}); built and "
-                               f"checked, not published")
-            return result
-        chunk.model = variant["model_b"]
-        chunk.publishData(service=ms.ServiceType.ServiceSketchfab, source_data=ms.DataSource.ModelData,
-                          title=plan["title"], description=plan["description"], tags=_tags_string(plan["tags"]),
-                          token=token, is_private=settings["is_private"], is_draft=settings["is_draft"])
         try:
-            found = find_uploaded_model(token, plan["title"])
-            wait_for_processing(token, found["uid"])  # blocks until Sketchfab's own processing is done
-        except SketchfabCopyError as exc:
-            result["note"] = f"published, but the Sketchfab link could not be confirmed: {exc}"
-            return result
-        result.update(published=True, sketchfab_uid=found["uid"],
-                      sketchfab_url=SKETCHFAB_PAGE_URL.format(uid=found["uid"]),
-                      sketchfab_uploaded_at=now_ast_iso())
-        return result
+            return _build_check_zip_and_publish(ms, chunk, doc, plan, settings, readable_id, obj_path, folder,
+                                                result)
+        except Exception as exc:  # review D3: every exception this function can foresee is caught above;
+            # this is the backstop for one that was not, so main() and process_survey always see a result.
+            return {**result, "error": f"{type(exc).__name__}: {exc}"}
     finally:
         doc.remove([chunk])
+
+
+def _build_check_zip_and_publish(ms, chunk, doc, plan: dict, settings: dict, readable_id: str, obj_path: str,
+                                 folder: str, result: dict) -> dict:
+    """The body of run_sketchfab_copy once a temporary chunk exists; split out only so the
+    broad backstop in run_sketchfab_copy has one call to wrap, not a second copy of this logic.
+    """
+    chunk.importModel(path=obj_path, format=ms.ModelFormat.ModelFormatOBJ, replace_asset=True)
+    model_a = chunk.model
+    if model_a is None:
+        return {**result, "note": f"importModel of {obj_path} produced no model"}
+    a_texture_paths = texture_pages_from_mtl(mtl_beside_obj(obj_path))
+    max_mb_bytes = settings["max_upload_mb"] * 1_000_000
+    face_counts = _retry_face_counts(settings["max_faces"])
+    check_path = os.path.join(folder, f"{readable_id}{COLOUR_CHECK_SUFFIX}")
+    variant, check, zip_path, zip_bytes = None, None, None, None
+    for attempt, face_count in enumerate(face_counts):
+        variant = _build_variant(ms, chunk, model_a, settings, face_count, folder, readable_id)
+        result["retries"] = attempt
+        # Review D2: the colour check runs, and is written to disk (review Note J), before
+        # anything is zipped, so a failed check leaves no deliverable zip at the path the
+        # descriptor and the registry treat as the checked artifact.
+        check = compare_exported_colour(ms, a_texture_paths, variant["jpg"])
+        result["colour_check"] = check
+        atomic_write_text(check_path, json.dumps(check, indent=2) + "\n")
+        if not check["passed"]:
+            return {**result, "faces": variant["faces"], "files": variant["files"],
+                    "note": "the colour check failed, so nothing was zipped or published: "
+                            + "; ".join(check["reasons"])}
+        zip_path, zip_bytes = _zip_variant(variant)
+        if zip_bytes <= max_mb_bytes:
+            break
+        if attempt < len(face_counts) - 1:
+            continue
+        return {**result, "faces": variant["faces"], "files": variant["files"], "zip_path": zip_path,
+                "zip_bytes": zip_bytes,
+                "note": f"the zip is {zip_bytes / 1_000_000:.1f} MB, over the "
+                        f"{settings['max_upload_mb']} MB limit (sketchfab.max_upload_mb), after "
+                        f"{attempt + 1} decimation {'try' if attempt == 0 else 'tries'}; nothing was "
+                        f"published"}
+    result.update(faces=variant["faces"], files=variant["files"], zip_path=zip_path, zip_bytes=zip_bytes)
+    if not plan["publish"]:
+        result["note"] = "built and checked; not published (--dry-run or the caller asked not to publish)"
+        return result
+    token = os.environ.get(SKETCHFAB_TOKEN_ENV, "").strip()
+    if not token:
+        result["note"] = (f"no Sketchfab token in the environment ({SKETCHFAB_TOKEN_ENV}); built and "
+                           f"checked, not published")
+        return result
+    chunk.model = variant["model_b"]
+    publish_started = now_ast_iso()
+    chunk.publishData(service=ms.ServiceType.ServiceSketchfab, source_data=ms.DataSource.ModelData,
+                      title=plan["title"], description=plan["description"], tags=_tags_string(plan["tags"]),
+                      token=token, is_private=settings["is_private"], is_draft=settings["is_draft"])
+    # Review D4: publishData already returned without raising, so the model exists on Sketchfab
+    # from here on; "published" and "sketchfab_uploaded_at" are set now, before the lookup below
+    # is even attempted, so a lookup failure can never make this attempt look like it never
+    # happened (which would let a later rerun upload a duplicate).
+    result.update(published=True, sketchfab_uploaded_at=publish_started)
+    try:
+        found = find_uploaded_model(token, plan["title"], created_after=publish_started)
+    except SketchfabCopyError as exc:
+        result["note"] = f"published, link pending: {exc}"
+        return result
+    result.update(sketchfab_uid=found["uid"], sketchfab_url=SKETCHFAB_PAGE_URL.format(uid=found["uid"]))
+    return result
 
 
 # == the Sketchfab REST lookup (urllib, standard library only) ==================================
@@ -663,58 +706,63 @@ def _api_get(url: str, token: str, opener=None) -> dict:
         raise SketchfabCopyError(f"Sketchfab's API answer for {url} is not valid JSON: {exc}") from exc
 
 
-def find_uploaded_model(token: str, title: str, opener=None) -> dict:
-    """The newest of the account's models named `title` (GET /me/models), just after publishData.
+def _newest_match(url: str, token: str, title: str, created_after: str, opener) -> Optional[dict]:
+    """The newest model named exactly `title`, created at or after `created_after`, across every
+    page of GET /me/models (following "next" until it is exhausted or SKETCHFAB_LOOKUP_MAX_PAGES
+    is reached); None when no page holds one.
 
-    Raises:
-        SketchfabCopyError: when the API cannot be reached, or no model of
-            that name is in the account's models yet.
+    Paging, rather than trusting the first page to be newest-first, and the created_after floor
+    together keep this from picking an older model of the same title in an account that already
+    has one (review D4: "after a --force rerun it can pick the older model of the same title").
     """
-    data = _api_get(SKETCHFAB_ME_MODELS_URL, token, opener)
-    matches = [m for m in (data.get("results") or []) if isinstance(m, dict) and m.get("name") == title]
-    if not matches:
-        raise SketchfabCopyError(f"no Sketchfab model named {title!r} was found in the account's models")
-    matches.sort(key=lambda m: str(m.get("createdAt") or ""), reverse=True)
-    return matches[0]
+    best = None
+    for _page in range(SKETCHFAB_LOOKUP_MAX_PAGES):
+        if not url:
+            break
+        data = _api_get(url, token, opener)
+        for model in data.get("results") or []:
+            if not isinstance(model, dict) or model.get("name") != title:
+                continue
+            created = str(model.get("createdAt") or "")
+            if created < created_after:
+                continue
+            if best is None or created > str(best.get("createdAt") or ""):
+                best = model
+        url = data.get("next")
+    return best
 
 
-def wait_for_processing(token: str, uid: str, opener=None, sleep=None, poll_interval_s: float = None,
-                        timeout_s: float = None) -> dict:
-    """Poll GET /models/{uid} until Sketchfab's own processing status is done.
+def find_uploaded_model(token: str, title: str, created_after: str = "", opener=None, sleep=None,
+                        timeout_s: float = SKETCHFAB_LOOKUP_TIMEOUT_S,
+                        poll_interval_s: float = SKETCHFAB_LOOKUP_POLL_S) -> dict:
+    """The account's model named exactly `title`, created at or after `created_after`, just after
+    publishData returned.
+
+    A bounded lookup, a couple of minutes at most (review D4): Metashape's own publishData call
+    already waits for Sketchfab's processing to finish before it returns, so this only allows for
+    the account's own model list to catch up with an upload that has, by this point, already
+    finished; it is never a wait for Sketchfab's processing itself (see SKETCHFAB_LOOKUP_TIMEOUT_S).
 
     Parameters:
+        created_after: an ISO timestamp (string-sortable); a model named `title` but created
+            earlier than this is never matched, which is what keeps a republish from picking an
+            older model of the same name.
         opener: urllib.request.urlopen by default; tests pass a stub.
         sleep: time.sleep by default; tests pass a stub.
-        poll_interval_s, timeout_s: SKETCHFAB_PROCESSING_POLL_S and
-            SKETCHFAB_PROCESSING_TIMEOUT_S by default.
-
-    Returns:
-        the model dict once its status.processing reaches
-        PROCESSING_DONE_STATUS (or carries no status at all, which this
-        module reads as already finished).
 
     Raises:
-        SketchfabCopyError: on PROCESSING_FAILED_STATUS, on a status this
-            module does not recognise, or when `timeout_s` is reached.
+        SketchfabCopyError: when the API cannot be reached, or no sufficiently new model named
+            `title` is found within `timeout_s`.
     """
     sleep = sleep or time.sleep
-    poll_interval_s = SKETCHFAB_PROCESSING_POLL_S if poll_interval_s is None else poll_interval_s
-    timeout_s = SKETCHFAB_PROCESSING_TIMEOUT_S if timeout_s is None else timeout_s
-    url = SKETCHFAB_MODEL_URL.format(uid=uid)
     deadline = time.monotonic() + timeout_s
     while True:
-        data = _api_get(url, token, opener)
-        processing = ((data.get("status") or {}).get("processing") if isinstance(data.get("status"), dict)
-                     else None)
-        if processing is None or processing == PROCESSING_DONE_STATUS:
-            return data
-        if processing == PROCESSING_FAILED_STATUS:
-            raise SketchfabCopyError(f"Sketchfab reported model {uid} failed processing")
-        if processing not in PROCESSING_PENDING_STATUSES:
-            raise SketchfabCopyError(f"Sketchfab reported an unrecognised processing status {processing!r} "
-                                      f"for model {uid}")
+        found = _newest_match(SKETCHFAB_ME_MODELS_URL, token, title, created_after, opener)
+        if found is not None:
+            return found
         if time.monotonic() >= deadline:
-            raise SketchfabCopyError(f"model {uid} was still processing after {timeout_s:.0f} seconds")
+            raise SketchfabCopyError(f"no Sketchfab model named {title!r} created at or after "
+                                     f"{created_after} was found within {timeout_s:.0f} seconds")
         sleep(poll_interval_s)
 
 

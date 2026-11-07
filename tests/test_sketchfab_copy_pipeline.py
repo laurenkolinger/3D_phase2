@@ -17,6 +17,7 @@ Environment: runs under the default test Python
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import zipfile
@@ -80,8 +81,7 @@ def _clear_publish_call(monkeypatch):
 
 def _stub_rest(monkeypatch, uid="abc123"):
     """Stub the REST lookup so a pipeline test never reaches the network."""
-    monkeypatch.setattr(sc, "find_uploaded_model", lambda token, title, opener=None: {"uid": uid})
-    monkeypatch.setattr(sc, "wait_for_processing", lambda token, uid, **kwargs: {"uid": uid})
+    monkeypatch.setattr(sc, "find_uploaded_model", lambda token, title, **kwargs: {"uid": uid})
 
 
 # -- switched off: no Metashape call at all ------------------------------------------------------
@@ -196,6 +196,75 @@ def test_a_drifted_transfer_fails_the_colour_check_and_is_never_published(tmp_pa
     assert result["published"] is False
     assert result["zip_path"] is None
     assert fake_ms.LAST_PUBLISH_CALL is None
+    # Review D2: a failed colour check must leave no deliverable zip on disk at all, not merely
+    # an unset zip_path in the returned result.
+    expected_zip = os.path.join(str(tmp_path / "out"), "sketchfab", READABLE_ID, f"{READABLE_ID}_sketchfab.zip")
+    assert not os.path.exists(expected_zip)
+
+
+def test_a_drifted_transfer_still_writes_the_colour_check_record_next_to_the_outputs(tmp_path, monkeypatch):
+    """Review Note J: the comparison is written to <id>_colour_check.json beside the outputs,
+    whether the check passed or not, so a person can see why a survey was refused."""
+    monkeypatch.setenv("FAKE_MS_SKETCHFAB_SHIFT", "Chunk 1")
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"), publish=False)
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert result["colour_check"]["passed"] is False
+    check_path = os.path.join(str(tmp_path / "out"), "sketchfab", READABLE_ID, f"{READABLE_ID}_colour_check.json")
+    assert os.path.isfile(check_path)
+    with open(check_path, encoding="utf-8") as handle:
+        on_disk = json.load(handle)
+    assert on_disk["passed"] is False
+    assert on_disk == result["colour_check"]
+
+
+# -- D3: every exception this module can foresee, and some it cannot, are caught -------------------
+
+def test_an_unanticipated_metashape_error_is_caught_and_still_removes_the_chunk(tmp_path, monkeypatch):
+    """A fake chunk whose decimateModel raises an ordinary RuntimeError, the kind a real Metashape
+    call might raise for a reason this module never anticipated: run_sketchfab_copy must still
+    return a result (never propagate), with "error" set, and the temporary chunk still removed."""
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"))
+    real_decimate = fake_ms.Chunk.decimateModel
+
+    def boom(self, *args, **kwargs):
+        raise RuntimeError("an unanticipated Metashape failure")
+
+    monkeypatch.setattr(fake_ms.Chunk, "decimateModel", boom)
+    try:
+        result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+    finally:
+        monkeypatch.setattr(fake_ms.Chunk, "decimateModel", real_decimate)
+
+    assert result["error"] is not None
+    assert "an unanticipated Metashape failure" in result["error"]
+    assert doc.chunks == []
+
+
+def test_a_publishdata_failure_is_caught_as_an_error_not_a_crash(tmp_path, monkeypatch):
+    """publishData refusing a token, or failing on the network, raises inside Metashape; this
+    must come back as result["error"], not propagate out of run_sketchfab_copy (review D3)."""
+    monkeypatch.setenv(sc.SKETCHFAB_TOKEN_ENV, "tok")
+    obj_path = write_obj_fixture(tmp_path / "models" / READABLE_ID, READABLE_ID)
+    doc = fake_ms.Document()
+    plan = base_plan(obj_path, str(tmp_path / "out"))
+
+    def boom(self, *args, **kwargs):
+        raise RuntimeError("Sketchfab refused the upload")
+
+    monkeypatch.setattr(fake_ms.Chunk, "publishData", boom)
+
+    result = sc.run_sketchfab_copy(fake_ms, doc, plan)
+
+    assert result["error"] is not None
+    assert "Sketchfab refused the upload" in result["error"]
+    assert result["published"] is False
+    assert doc.chunks == []
 
 
 # -- publish gating: dry run and a missing token --------------------------------------------------
@@ -265,7 +334,8 @@ def test_zip_too_big_at_full_size_but_fitting_after_one_retry_succeeds(tmp_path,
         work.mkdir(parents=True, exist_ok=True)
         variant = sc._build_variant(fake_ms, calib_chunk, model_a, base_settings(max_faces=face_count),
                                     face_count, str(work), READABLE_ID)
-        return variant["zip_bytes"]
+        _zip_path, zip_bytes = sc._zip_variant(variant)
+        return zip_bytes
 
     big_zip_bytes = zip_bytes_at(big_faces, "big")
     small_zip_bytes = zip_bytes_at(small_faces, "small")

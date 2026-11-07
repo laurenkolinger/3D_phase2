@@ -36,11 +36,41 @@ class _Vertex:
         self.coord = _Coord(x, y, z)
 
 
-class _StandInModel:
-    """Just enough of Metashape.Model for _model_bounds: len() and indexed access to vertices."""
+class _Rotation:
+    """Just enough of a Metashape Matrix's own rotation() for _is_identity_rotation: row()."""
 
-    def __init__(self, coords):
+    def __init__(self, rows):
+        self._rows = rows
+
+    def row(self, index):
+        return self._rows[index]
+
+
+class _Matrix:
+    """Just enough of Metashape.Model.transform for _model_bounds: rotation() and a translation-
+    only mulp() (review, _model_bounds's own docstring: every real survey's own model.transform
+    only translates). The default is the identity every existing bounds test already assumes."""
+
+    def __init__(self, translation=(0.0, 0.0, 0.0), rotation_rows=None):
+        self._translation = translation
+        self._rotation_rows = rotation_rows or [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+
+    def rotation(self):
+        return _Rotation(self._rotation_rows)
+
+    def mulp(self, coord):
+        tx, ty, tz = self._translation
+        return _Coord(coord.x + tx, coord.y + ty, coord.z + tz)
+
+
+class _StandInModel:
+    """Just enough of Metashape.Model for _model_bounds: len() and indexed access to vertices,
+    plus a transform (identity by default, so a model's own vertices already sit in the world
+    frame unless a test says otherwise)."""
+
+    def __init__(self, coords, transform=None):
         self.vertices = [_Vertex(*c) for c in coords]
+        self.transform = transform if transform is not None else _Matrix()
 
 
 def test_bounds_of_a_single_vertex_is_a_zero_size_box():
@@ -60,6 +90,44 @@ def test_bounds_span_the_full_min_and_max_of_every_axis():
 def test_bounds_of_no_vertex_is_refused():
     with pytest.raises(sc.SketchfabCopyError, match="no vertex"):
         sc._model_bounds(_StandInModel([]))
+
+
+def test_bounds_apply_the_model_s_own_transform():
+    """The T20261107 incident, reproduced directly: BPT_T1_2025_pbl's own vertices sat near the
+    local origin (Metashape's own precision-safe storage) while model.transform translated by
+    (-65.44, 3.39, 9.87), its own raw OBJ's first vertex; a camera built from untransformed bounds
+    looked 65+ metres from the real geometry and saw nothing on every view. Bounds must come back
+    in the transformed (world) frame, not the model's own local one."""
+    model = _StandInModel([(-1.0, 0.0, 1.0), (1.0, 2.0, -1.0)], transform=_Matrix((100.0, 200.0, 300.0)))
+    low, high = sc._model_bounds(model)
+    assert low == (99.0, 200.0, 299.0)
+    assert high == (101.0, 202.0, 301.0)
+
+
+def test_an_identity_transform_leaves_bounds_unchanged():
+    """A model whose own vertices already sit in the world frame (model.transform's default):
+    the common case, and every pre-existing bounds test's own implicit assumption."""
+    model = _StandInModel([(-1.0, 0.0, 5.0), (3.0, -2.0, 1.0)])
+    low, high = sc._model_bounds(model)
+    assert low == (-1.0, -2.0, 1.0)
+    assert high == (3.0, 0.0, 5.0)
+
+
+def test_a_rotating_transform_is_refused():
+    """_render_views builds its up and length axes as plain world x, y, z unit vectors, correct
+    only when the model's own local and world frames share the same rotation; a transform that
+    also rotates would silently render from the wrong axes instead, so this is refused loudly."""
+    rotated = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]  # 90 degrees about z
+    model = _StandInModel([(1.0, 0.0, 0.0)], transform=_Matrix(rotation_rows=rotated))
+    with pytest.raises(sc.SketchfabCopyError, match="rotates or scales"):
+        sc._model_bounds(model)
+
+
+def test_a_scaling_transform_is_refused():
+    scaled = [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]]
+    model = _StandInModel([(1.0, 0.0, 0.0)], transform=_Matrix(rotation_rows=scaled))
+    with pytest.raises(sc.SketchfabCopyError, match="rotates or scales"):
+        sc._model_bounds(model)
 
 
 def test_a_large_vertex_count_is_stride_sampled_not_fully_scanned():
@@ -188,11 +256,6 @@ def test_no_pixel_valid_in_both_is_zero_valid_not_an_error():
     assert result["valid"] == 0
 
 
-def test_a_channel_count_other_than_rgba_is_refused():
-    with pytest.raises(sc.SketchfabCopyError, match="alpha"):
-        sc.paired_render_histograms(b"\x00" * 3, b"\x00" * 3, 1, 1, 3, 3, 255, "test")
-
-
 def test_a_wrong_sized_buffer_is_refused():
     with pytest.raises(sc.SketchfabCopyError, match="bytes"):
         sc.paired_render_histograms(b"\x00" * 3, make_rgba_raw([(0, 0, 0, 0)]), 1, 1, 4, 4, 255, "test")
@@ -216,11 +279,67 @@ def test_a_and_b_may_carry_different_band_counts_each_reading_its_own_last_band_
     assert result["valid"] == 0  # B's own last band says background, so the pixel is excluded
 
 
-def test_a_band_count_under_four_on_either_side_is_refused():
-    with pytest.raises(sc.SketchfabCopyError, match="alpha"):
-        sc.paired_render_histograms(b"\x00" * 3, make_rgba_raw([(0, 0, 0, 0)]), 1, 1, 3, 4, 255, "test")
-    with pytest.raises(sc.SketchfabCopyError, match="alpha"):
-        sc.paired_render_histograms(make_rgba_raw([(0, 0, 0, 0)]), b"\x00" * 3, 1, 1, 4, 3, 255, "test")
+# -- paired_render_histograms: a 3-band (no alpha at all) side falls back to a background test --
+
+def make_rgb_raw(pixels: list) -> bytes:
+    """A flat RGB U8 sample buffer (3 bands, no alpha) from a list of (r, g, b) tuples."""
+    flat = array.array("B")
+    for pixel in pixels:
+        flat.extend(pixel)
+    return flat.tobytes()
+
+
+def test_a_three_band_side_falls_back_to_a_background_test():
+    """Coverage must never depend on the source texture's own band count (review, T20261107: a
+    3-band RGB texture with no native alpha meant Model.renderImage's own render of it could
+    never carry a coverage band for every BPT_T1 survey). A's own render has no alpha band at
+    all (3 bands); colour alone marks its second pixel as background."""
+    a_raw = make_rgb_raw([(100, 150, 200), (0, 0, 0), (50, 60, 70)])
+    b_raw = make_rgba_raw([(100, 150, 200, 255), (0, 0, 0, 0), (50, 60, 70, 255)])
+    result = sc.paired_render_histograms(a_raw, b_raw, 3, 1, 3, 4, 255, "test")
+    assert result["valid"] == 2
+    assert result["a"]["r"][100] == 1
+    assert result["a"]["r"][50] == 1
+
+
+def test_the_fallback_applies_to_each_side_independently():
+    """A has no alpha band at all (falls back to a background test); B carries a normal one;
+    the two combine exactly as any other pair of sides would."""
+    a_raw = make_rgb_raw([(9, 9, 9), (0, 0, 0)])           # A: 3 bands, no alpha
+    b_raw = make_rgba_raw([(9, 9, 9, 255), (9, 9, 9, 0)])  # B: a normal alpha band
+    result = sc.paired_render_histograms(a_raw, b_raw, 2, 1, 3, 4, 255, "test")
+    assert result["valid"] == 1
+    assert result["a"]["r"][9] == 1
+
+
+def test_a_three_band_render_with_nothing_in_frame_reads_zero_valid():
+    """The real T20261107 symptom, reproduced directly: every colour band read 0 for the whole
+    image, because nothing was in the camera's own frame at all (_model_bounds's own fix is the
+    actual correction for that). The fallback must never turn this into a false pass."""
+    a_raw = make_rgb_raw([(0, 0, 0), (0, 0, 0)])
+    b_raw = make_rgb_raw([(0, 0, 0), (0, 0, 0)])
+    result = sc.paired_render_histograms(a_raw, b_raw, 2, 1, 3, 3, 255, "test")
+    assert result["valid"] == 0
+
+
+def test_a_four_band_side_still_reads_its_alpha_band_directly_never_colour():
+    """A 4-band (or more) side is never read by the background test, even for a pixel whose own
+    colour happens to be pure black in the foreground (a legitimately dark pixel, not a
+    background one): alpha alone decides, exactly as before this review."""
+    a_raw = make_rgba_raw([(0, 0, 0, 255), (10, 10, 10, 0)])  # pixel 0: black, but marked present
+    b_raw = make_rgba_raw([(0, 0, 0, 255), (10, 10, 10, 0)])
+    result = sc.paired_render_histograms(a_raw, b_raw, 2, 1, 4, 4, 255, "test")
+    assert result["valid"] == 1
+    assert result["a"]["r"][0] == 1  # the dark-but-present pixel was correctly counted
+
+
+def test_a_band_count_under_three_on_either_side_is_refused():
+    """Under COLOUR_SAMPLES (3) cannot even supply red, green and blue, let alone an alpha band;
+    exactly COLOUR_SAMPLES is now accepted (the fallback tests above), never refused."""
+    with pytest.raises(sc.SketchfabCopyError, match="colour"):
+        sc.paired_render_histograms(b"\x00" * 2, make_rgba_raw([(0, 0, 0, 0)]), 1, 1, 2, 4, 255, "test")
+    with pytest.raises(sc.SketchfabCopyError, match="colour"):
+        sc.paired_render_histograms(make_rgba_raw([(0, 0, 0, 0)]), b"\x00" * 2, 1, 1, 4, 2, 255, "test")
 
 
 def test_the_mad_tolerance_is_justified_by_the_review_s_own_numbers():

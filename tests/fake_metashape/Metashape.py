@@ -219,7 +219,22 @@ class Matrix:
         self.scale = self.rows[0][0]
 
     def mulp(self, vector):
-        return Vector([a * self.scale for a in vector.v])
+        """vector, a point, transformed by this matrix: a 4 by 4 matrix's own last column is its
+        translation (an implicit w=1), a 3 by 3 one applies no translation. A uniform-scale 3 by
+        3 matrix (Matrix(scale)) reduces to the original "a * scale" shortcut automatically,
+        since every off-diagonal entry is 0."""
+        size = len(self.rows)
+        values = list(vector.v[:3]) + ([1.0] if size == 4 else [])
+        return Vector([sum(self.rows[i][k] * values[k] for k in range(size)) for i in range(3)])
+
+    def rotation(self):
+        """This matrix's own upper-left 3 by 3 block: its rotation and scale, never its own
+        translation column, mirroring the real Metashape.Matrix.rotation()."""
+        return Matrix([row[:3] for row in self.rows[:3]])
+
+    def row(self, index):
+        """This matrix's own row `index`, as a plain list, mirroring Metashape.Matrix.row()."""
+        return self.rows[index]
 
     def __mul__(self, other):
         if isinstance(other, Matrix):
@@ -405,6 +420,14 @@ class _Model:
         self._texture_paths = []     # A's own delivered pages, set by Chunk.importModel
         self._texture_source = None  # ("transfer", model) or ("photos", None), set by buildTexture
         self.vertices = []           # [_Vertex, ...], populated by Chunk.importModel from the real OBJ
+        # Identity: this model's own vertices already sit in the world frame renderImage expects.
+        # Real Metashape instead recentres a model's own storage on import (vertex 0 at the local
+        # origin) and carries the correction here (review, the colour check refusing every BPT_T1
+        # survey: confirmed by introspection, model.transform.mulp(vertices[0].coord) reproduces
+        # that survey's own raw OBJ coordinate of its first vertex exactly). A test that sets this
+        # to a real translation is how the fake reproduces that gap without a real Metashape.
+        self.transform = Matrix([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0],
+                                 [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
 
     def area(self):
         return self._area

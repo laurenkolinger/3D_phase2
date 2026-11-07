@@ -93,90 +93,182 @@ def test_filmed_date_is_none_for_an_impossible_month():
     assert sm.filmed_date_words("TCRMP20241399_3D_MRS_T1.MOV") is None
 
 
-# -- build_description ------------------------------------------------------------------------
+# -- _significant_percent ----------------------------------------------------------------------
 
-def test_a_description_with_every_fact_present():
-    text = sm.build_description(date_filmed="22 November 2024", coverage_area_m2=12.34,
-                                 coverage_length_m=5.71, coverage_width_m=2.88, scale_error_pct=0.599,
-                                 scale_error_mm=4.489, target_faces=999999, texture_size_px=8192)
-    lines = text.splitlines()
-    assert lines[0] == "Filmed 22 November 2024."
-    assert lines[1] == "Covers about 12.3 square metres (5.7 by 2.9 m)."
-    assert lines[2] == "Scale measured to within 0.6% (4.5 mm) of true."
-    assert lines[3] == "Simplified to a target of 999,999 faces with a 8192px texture."
-    assert lines[4] == sm.COLOUR_CORRECTION_LINE
-    assert lines[5] == sm.PROGRAM_LINE
-    assert lines[6] == sm.ATTRIBUTION_LINE
+def test_significant_percent_never_rounds_a_real_small_value_to_zero():
+    """The fault this fixes: BPT_T2_2025_pbl's own 0.046 read "0.0%" at a flat 1 decimal."""
+    assert sm._significant_percent(0.046) == "0.046%"
 
 
-def test_a_missing_fact_is_left_out_not_blank_or_unknown():
-    text = sm.build_description()
+def test_significant_percent_keeps_one_decimal_once_that_already_gives_two_sig_figs():
+    assert sm._significant_percent(12.3) == "12.3%"
+
+
+def test_significant_percent_of_exactly_zero():
+    assert sm._significant_percent(0.0) == "0%"
+
+
+# -- build_description --------------------------------------------------------------------------
+
+DESCRIPTION_SITE_NAMES = {"BPT": "Black Point", "MRS": "Meri Shoal", "FLC": "Flat Cay"}
+
+FULL_KWARGS = dict(date_filmed="26 March 2025", coverage_area_m2=37.7432, coverage_length_m=10.33,
+                   coverage_width_m=1.49, scale_error_pct=0.046, scale_error_mm=0.345,
+                   target_faces=1_000_000, texture_size_px=8192)
+
+
+def test_a_description_with_every_fact_present_matches_lauren_s_own_wording():
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **FULL_KWARGS)
+    assert text == (
+        "The Territorial Coral Reef Monitoring Program (TCRMP), US Virgin Islands, filmed "
+        "transect 2 at Black Point on 26 March 2025 during its 2025 post-bleaching survey. "
+        "The model is about 10.3 m long and 1.5 m wide (37.7 m² of reef surface), with a "
+        "scale error of 0.3 mm (0.046% of scale-bar length). This web version has 1,000,000 "
+        "faces and one 8192 px texture. See https://vitcrmp.org and https://vicarlab.org for more.")
+
+
+def test_the_annual_season_reads_lowercase_unhyphenated():
+    text = sm.build_description("MRS_T1_2024ann", DESCRIPTION_SITE_NAMES, **FULL_KWARGS)
+    assert "during its 2024 annual survey" in text
+
+
+def test_a_description_with_no_optional_fact_at_all_is_still_whole():
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES)
+    assert text == (
+        "The Territorial Coral Reef Monitoring Program (TCRMP), US Virgin Islands, filmed "
+        "transect 2 at Black Point during its 2025 post-bleaching survey. "
+        "See https://vitcrmp.org and https://vicarlab.org for more.")
     assert "unknown" not in text.lower()
     assert "none" not in text.lower()
-    assert "Filmed" not in text
-    assert "Covers" not in text
-    assert "Scale" not in text
-    assert "Simplified" not in text and "Textured" not in text
-    # The program and attribution lines always appear, even with every other fact missing.
-    assert sm.PROGRAM_LINE in text
-    assert sm.ATTRIBUTION_LINE in text
-    assert sm.COLOUR_CORRECTION_LINE in text
 
 
-def test_area_alone_is_shown_without_a_length_and_width_it_does_not_have():
-    text = sm.build_description(coverage_area_m2=9.0)
-    assert "Covers about 9.0 square metres." in text
-    assert "by" not in text
+def test_a_missing_date_drops_only_its_own_clause():
+    kwargs = dict(FULL_KWARGS)
+    kwargs["date_filmed"] = None
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
+    opening_sentence = text.split(". ")[0]
+    assert opening_sentence == ("The Territorial Coral Reef Monitoring Program (TCRMP), US Virgin "
+                                "Islands, filmed transect 2 at Black Point during its 2025 "
+                                "post-bleaching survey")
+    assert " on " not in opening_sentence
 
 
-def test_length_and_width_are_never_shown_without_an_area():
-    """coverage_length_m and coverage_width_m alone, with no coverage_area_m2, name no fact this
-    module was not given explicit permission to assert (the review's own area line pairs them)."""
-    text = sm.build_description(coverage_length_m=5.71, coverage_width_m=2.88)
-    assert "Covers" not in text
+def test_a_missing_area_drops_only_its_own_parenthetical():
+    kwargs = dict(FULL_KWARGS)
+    kwargs["coverage_area_m2"] = None
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
+    assert "The model is about 10.3 m long and 1.5 m wide, with a scale error" in text
+    assert "reef surface" not in text
 
 
-def test_scale_error_percent_alone_is_shown_without_the_absolute_figure_it_does_not_have():
-    text = sm.build_description(scale_error_pct=0.6)
-    assert "Scale measured to within 0.6% of true." in text
+def test_a_missing_scale_ends_the_sentence_after_the_area():
+    kwargs = dict(FULL_KWARGS)
+    kwargs["scale_error_pct"] = None
+    kwargs["scale_error_mm"] = None
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
+    assert "The model is about 10.3 m long and 1.5 m wide (37.7 m² of reef surface)." in text
+    assert "scale error" not in text
 
 
-def test_scale_error_absolute_figure_alone_is_shown_without_the_percent_it_does_not_have():
-    text = sm.build_description(scale_error_mm=4.5)
-    assert "Scale measured to within 4.5 mm of true." in text
+def test_a_missing_area_and_scale_ends_the_sentence_after_the_dimensions():
+    kwargs = dict(FULL_KWARGS)
+    kwargs["coverage_area_m2"] = None
+    kwargs["scale_error_pct"] = None
+    kwargs["scale_error_mm"] = None
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
+    assert "The model is about 10.3 m long and 1.5 m wide." in text
+    assert "reef surface" not in text and "scale error" not in text
+
+
+def test_missing_dimensions_with_a_known_scale_is_its_own_sentence():
+    kwargs = dict(FULL_KWARGS)
+    kwargs["coverage_length_m"] = None
+    kwargs["coverage_width_m"] = None
+    kwargs["coverage_area_m2"] = None
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
+    assert "The scale error is 0.3 mm (0.046% of scale-bar length)." in text
+    assert "m long" not in text
+
+
+def test_missing_dimensions_and_scale_leaves_no_trace_of_that_sentence():
+    kwargs = dict(FULL_KWARGS)
+    kwargs["coverage_length_m"] = None
+    kwargs["coverage_width_m"] = None
+    kwargs["coverage_area_m2"] = None
+    kwargs["scale_error_pct"] = None
+    kwargs["scale_error_mm"] = None
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
+    assert "m long" not in text and "scale error" not in text
 
 
 def test_face_count_alone_is_shown_without_the_texture_size_it_does_not_have():
-    text = sm.build_description(target_faces=500000)
-    assert "Simplified to a target of 500,000 faces." in text
+    kwargs = dict(FULL_KWARGS)
+    kwargs["texture_size_px"] = None
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
+    assert "This web version has 1,000,000 faces." in text
 
 
 def test_texture_size_alone_is_shown_without_the_face_count_it_does_not_have():
-    text = sm.build_description(texture_size_px=4096)
-    assert "Textured at 4096px." in text
+    kwargs = dict(FULL_KWARGS)
+    kwargs["target_faces"] = None
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
+    assert "This web version has one 8192 px texture." in text
+
+
+def test_an_id_that_is_not_a_readable_id_still_returns_one_complete_sentence():
+    text = sm.build_description("not-a-readable-id", DESCRIPTION_SITE_NAMES)
+    assert text.endswith("See https://vitcrmp.org and https://vicarlab.org for more.")
+    assert "not-a-readable-id" not in text
 
 
 def test_the_description_never_writes_the_string_uvi():
-    text = sm.build_description(date_filmed="1 January 2024", coverage_area_m2=1.0, scale_error_pct=1.0,
-                                 scale_error_mm=1.0, target_faces=1, texture_size_px=1)
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **FULL_KWARGS)
     assert "UVI" not in text
 
 
+def test_the_description_never_writes_the_banned_words():
+    """Every earlier draft's own wording, explicitly rejected: VICARIUS filmed nothing (the
+    program did), "reef strip" and "colour correction" are both out."""
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **FULL_KWARGS)
+    assert "VICAR Lab team" not in text
+    assert "strip" not in text.lower()
+    assert "colour" not in text.lower()
+
+
+def test_no_em_or_en_dash_in_any_description():
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **FULL_KWARGS)
+    assert "\u2013" not in text and "\u2014" not in text
+
+
 def test_every_description_in_this_file_is_within_sketchfab_s_character_limit():
-    text = sm.build_description(date_filmed="22 November 2024", coverage_area_m2=1234.5,
-                                 coverage_length_m=567.8, coverage_width_m=90.1, scale_error_pct=12.3,
-                                 scale_error_mm=456.7, target_faces=10_000_000, texture_size_px=16384)
+    """The longest real site name (Lang Bank Red Hind FSA, 22 characters), the longest season
+    word, a double-digit transect, and every number at its largest realistic magnitude."""
+    names = {"LBH": "Lang Bank Red Hind FSA"}
+    text = sm.build_description("LBH_T10_2025_pbl", names, date_filmed="22 November 2024",
+                                 coverage_area_m2=1234.5, coverage_length_m=567.8, coverage_width_m=90.1,
+                                 scale_error_pct=12.3, scale_error_mm=456.7, target_faces=10_000_000,
+                                 texture_size_px=16384)
     assert len(text) <= sm.DESCRIPTION_MAX_CHARS
 
 
-def test_a_description_over_the_character_limit_is_refused(monkeypatch):
+def test_an_over_limit_description_drops_the_scale_clause_first():
     """Not reachable from any real combination of these facts (the test above proves the
-    largest realistic one fits), but the guard itself must work: forcing one line to the
-    oversized string directly proves it, rather than leaving it untested."""
-    huge = "x" * (sm.DESCRIPTION_MAX_CHARS + 1)
-    monkeypatch.setattr(sm, "_area_words", lambda *args, **kwargs: huge)
+    largest realistic one fits), but the fallback itself must work: a site name long enough that
+    the full description (with the scale clause) is over the limit, but the same description
+    without it is not, proves the scale clause is what gives way first, not a silent
+    truncation. 651 characters is verified (not guessed) to sit exactly in that window: 988
+    characters without the scale clause, which the full version (with it) would exceed 1024 to
+    reach."""
+    huge_site = {"ZZZ": "Z" * 651}
+    text = sm.build_description("ZZZ_T1_2024ann", huge_site, **FULL_KWARGS)
+    assert "scale error" not in text
+    assert len(text) <= sm.DESCRIPTION_MAX_CHARS
+
+
+def test_a_description_over_the_limit_even_without_scale_is_refused():
+    huge_site = {"ZZZ": "Z" * sm.DESCRIPTION_MAX_CHARS}
     with pytest.raises(ValueError, match="1024"):
-        sm.build_description(coverage_area_m2=1.0)
+        sm.build_description("ZZZ_T1_2024ann", huge_site, **FULL_KWARGS)
 
 
 # -- read_obj_vertices, vertical_axis_index, long_axis_angle_degrees, orientation_option --------

@@ -1005,9 +1005,10 @@ class Exporter:
         length_m, width_m = sketchfab_metadata.coverage_length_and_width(scan.get("scan_extent"))
         title = sketchfab_metadata.build_title(readable_id, {})
         description = sketchfab_metadata.build_description(
-            coverage_area_m2=scan.get("scan_area_m2"), coverage_length_m=length_m, coverage_width_m=width_m,
-            scale_error_pct=scan.get("scale_error_pct"), scale_error_mm=scan.get("scale_error_mm"),
-            target_faces=settings.get("max_faces"), texture_size_px=settings.get("texture_size_px"))
+            readable_id, {}, coverage_area_m2=scan.get("scan_area_m2"), coverage_length_m=length_m,
+            coverage_width_m=width_m, scale_error_pct=scan.get("scale_error_pct"),
+            scale_error_mm=scan.get("scale_error_mm"), target_faces=settings.get("max_faces"),
+            texture_size_px=settings.get("texture_size_px"))
         plan = {"readable_id": readable_id, "obj_path": model_export.get("path"), "output_folder": self.out,
                 "settings": settings, "publish": self.plan.get("run_kind") == DRIVER_RUN_KIND,
                 "title": title, "description": description, "tags": settings["tags"]}

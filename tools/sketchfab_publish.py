@@ -338,6 +338,7 @@ def title_and_description(row: dict, readable_id: str, settings: dict, site_name
     """
     area_m2, length_m, width_m = _coverage_facts(readable_id)
     description = sketchfab_metadata.build_description(
+        readable_id, site_names,
         date_filmed=sketchfab_metadata.filmed_date_words(row.get("original_videos")),
         coverage_area_m2=area_m2, coverage_length_m=length_m, coverage_width_m=width_m,
         scale_error_pct=_fact_float(readable_id, "scale_error_pct"),

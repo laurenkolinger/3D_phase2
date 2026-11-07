@@ -179,9 +179,9 @@ def test_the_plan_s_title_and_description_are_built_from_scan(tmp_path, monkeypa
 
     assert captured["plan"]["title"] == "MRS T1 TCRMP, 2024 Annual"
     description = captured["plan"]["description"]
-    assert "Scale measured to within 0.6% (4.5 mm) of true." in description
-    assert "Covers about 15.1 square metres" in description
-    assert "Filmed" not in description  # self.plan carries no original_videos to read one from
+    assert "a scale error of 4.5 mm (0.60% of scale-bar length)" in description
+    assert "15.1 m² of reef surface" in description
+    assert " on " not in description.split(" during its")[0]  # no original_videos to read a date from
 
 
 def test_step_sketchfab_with_no_scan_at_all_still_builds_a_plan(tmp_path, monkeypatch):
@@ -198,7 +198,7 @@ def test_step_sketchfab_with_no_scan_at_all_still_builds_a_plan(tmp_path, monkey
     exporter.step_sketchfab(READABLE_ID, MODEL_EXPORT)
 
     assert captured["plan"]["title"] == "MRS T1 TCRMP, 2024 Annual"
-    assert "Made with VICARIUS, VICAR Lab." in captured["plan"]["description"]
+    assert "See https://vitcrmp.org and https://vicarlab.org for more." in captured["plan"]["description"]
 
 
 # -- review R1: a Metashape error run_sketchfab_copy itself caught (review D3) still becomes a note -

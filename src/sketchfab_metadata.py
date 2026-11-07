@@ -38,9 +38,11 @@ SEASON_WORDS_TITLE = {"ann": "Annual", "_pbl": "Post Bleaching"}
 # (no three-letter acronym for "annual" reads as naturally), not a single shared abbreviation rule.
 SEASON_WORDS_SHORT = {"ann": "Ann", "_pbl": "PBL"}
 
-PROGRAM_LINE = "Territorial Coral Reef Monitoring Program, US Virgin Islands."
-ATTRIBUTION_LINE = "Made with VICARIUS, VICAR Lab."
-COLOUR_CORRECTION_LINE = "The texture carries this survey's own brightness and contrast correction."
+PROGRAM_NAME_PROSE = "The Territorial Coral Reef Monitoring Program (TCRMP), US Virgin Islands,"
+# Lowercase, hyphenated: the description's own prose (flyover.SEASON_WORDS stays sentence case,
+# unhyphenated, for its own label line, a different context with a different house rule).
+SEASON_WORDS_PROSE = {"ann": "annual", "_pbl": "post-bleaching"}
+LINKS_LINE = "See https://vitcrmp.org and https://vicarlab.org for more."
 
 # The Ten Commandments' own naming law: TCRMP{YYYYMMDD}_video_{SITECODE}_T{N}.{ext}; the filmed
 # date is read from here, never from a separate field, because the registry keeps none.
@@ -128,42 +130,99 @@ def filmed_date_words(original_videos: Optional[str]) -> Optional[str]:
     return f"{day} {_MONTH_NAMES[month - 1]} {year}"
 
 
-def _area_words(area_m2: Optional[float], length_m: Optional[float], width_m: Optional[float]) -> Optional[str]:
-    """"12.3 square metres (5.7 by 2.9 m)" when every figure is known, "12.3 square metres" when
-    only the area is, or None when even that is missing."""
-    if area_m2 is None:
-        return None
-    if length_m is not None and width_m is not None:
-        return f"{area_m2:.1f} square metres ({length_m:.1f} by {width_m:.1f} m)"
-    return f"{area_m2:.1f} square metres"
+def _significant_percent(pct: float) -> str:
+    """pct as a percentage with at least 2 significant figures: 1 decimal already gives that
+    once pct is 1 or more (12.3%), but a smaller one needs more (0.046 as "0.046%", never
+    rounded to the misleading "0.0%" a flat 1 decimal would show; review, the fault BPT_T2_2025_pbl's
+    own 0.046 read as before this fix)."""
+    if pct <= 0:
+        return "0%"
+    decimals = 1
+    if pct < 1:
+        leading_zeros = -math.floor(math.log10(pct)) - 1
+        decimals = max(1, leading_zeros + 2)
+    return f"{pct:.{decimals}f}%"
 
 
-def _scale_error_words(scale_error_pct: Optional[float], scale_error_mm: Optional[float]) -> Optional[str]:
-    """"0.6% (4.5 mm)" when both figures are known, whichever one alone when only it is, or None."""
-    if scale_error_pct is not None and scale_error_mm is not None:
-        return f"{scale_error_pct:.1f}% ({scale_error_mm:.1f} mm)"
-    if scale_error_pct is not None:
-        return f"{scale_error_pct:.1f}%"
-    if scale_error_mm is not None:
-        return f"{scale_error_mm:.1f} mm"
+def _opening_sentence(readable_id: str, site_names: dict, date_filmed: Optional[str]) -> str:
+    """"The Territorial Coral Reef Monitoring Program (TCRMP), US Virgin Islands, filmed transect
+    2 at Black Point on 26 March 2025 during its 2025 post-bleaching survey." date_filmed's own
+    clause is dropped, the rest kept whole, when it is None.
+
+    An id that is not a readable id (site, transect, year and season) still returns one complete
+    sentence, naming no survey specifics this function was not given.
+    """
+    parsed = flyover.parse_readable_id(readable_id)
+    if parsed is None:
+        return f"{PROGRAM_NAME_PROSE} built this 3D model."
+    site_name = site_names.get(parsed.site_code) or parsed.site_code
+    season = SEASON_WORDS_PROSE[parsed.season_token]
+    date_clause = f" on {date_filmed}" if date_filmed else ""
+    return (f"{PROGRAM_NAME_PROSE} filmed transect {parsed.transect} at {site_name}{date_clause} "
+           f"during its {parsed.year} {season} survey.")
+
+
+def _dimensions_and_scale_sentence(coverage_area_m2: Optional[float], coverage_length_m: Optional[float],
+                                   coverage_width_m: Optional[float], scale_error_pct: Optional[float],
+                                   scale_error_mm: Optional[float]) -> Optional[str]:
+    """"The model is about 10.3 m long and 1.5 m wide (37.7 m2 of reef surface), with a scale
+    error of 0.3 mm (0.02% of scale-bar length)." A missing area drops only its own parenthetical;
+    a missing scale drops only its own clause, ending the sentence at the area (or the dimensions,
+    when area is also missing); missing dimensions with a scale still known reads as its own
+    sentence instead. None when nothing here is known at all.
+    """
+    has_dimensions = coverage_length_m is not None and coverage_width_m is not None
+    has_area = coverage_area_m2 is not None
+    has_scale = scale_error_pct is not None and scale_error_mm is not None
+    scale_words = (f"{scale_error_mm:.1f} mm ({_significant_percent(scale_error_pct)} of scale-bar "
+                  f"length)") if has_scale else None
+    if has_dimensions:
+        sentence = f"The model is about {coverage_length_m:.1f} m long and {coverage_width_m:.1f} m wide"
+        if has_area:
+            sentence += f" ({coverage_area_m2:.1f} m² of reef surface)"
+        if scale_words:
+            sentence += f", with a scale error of {scale_words}"
+        return sentence + "."
+    if scale_words:
+        return f"The scale error is {scale_words}."
     return None
 
 
-def build_description(*, date_filmed: Optional[str] = None, coverage_area_m2: Optional[float] = None,
-                      coverage_length_m: Optional[float] = None, coverage_width_m: Optional[float] = None,
-                      scale_error_pct: Optional[float] = None, scale_error_mm: Optional[float] = None,
-                      target_faces: Optional[int] = None, texture_size_px: Optional[int] = None) -> str:
-    """The Sketchfab description: one fact per line, a unit and its full name on every number,
-    within Sketchfab's own DESCRIPTION_MAX_CHARS. A fact the caller could not find is passed as
-    None and is left out entirely, never shown blank or "unknown" (Lauren's own ruling); the
-    program and attribution lines always appear. Never writes the string "UVI".
+def _model_size_sentence(target_faces: Optional[int], texture_size_px: Optional[int]) -> Optional[str]:
+    """"This web version has 1,000,000 faces and one 8192 px texture." Either fact alone still
+    reads as a complete sentence; None when neither is known."""
+    if target_faces is not None and texture_size_px is not None:
+        return f"This web version has {target_faces:,} faces and one {texture_size_px} px texture."
+    if target_faces is not None:
+        return f"This web version has {target_faces:,} faces."
+    if texture_size_px is not None:
+        return f"This web version has one {texture_size_px} px texture."
+    return None
+
+
+def build_description(readable_id: str, site_names: dict, *, date_filmed: Optional[str] = None,
+                      coverage_area_m2: Optional[float] = None, coverage_length_m: Optional[float] = None,
+                      coverage_width_m: Optional[float] = None, scale_error_pct: Optional[float] = None,
+                      scale_error_mm: Optional[float] = None, target_faces: Optional[int] = None,
+                      texture_size_px: Optional[int] = None) -> str:
+    """The Sketchfab description, one short paragraph, within Sketchfab's own
+    DESCRIPTION_MAX_CHARS. A fact the caller could not find drops its own clause, never leaving a
+    fragment; never writes "UVI".
 
     Parameters:
-        date_filmed: "22 November 2024" (filmed_date_words's own shape), the survey's own date.
-        coverage_area_m2, coverage_length_m, coverage_width_m: the chunk's own footprint; length
-            and width are shown only alongside the area, never alone.
-        scale_error_pct, scale_error_mm: the registry's own scale_error_pct and scale_error_mm
-            facts.
+        readable_id, site_names: the survey's own site, transect, year and season, and the
+            platform's own site name table (flyover.read_site_names's own shape), for the
+            opening sentence.
+        date_filmed: "22 November 2024" (filmed_date_words's own shape).
+        coverage_area_m2: the chunk's own 3 by 3 mesh surface area (Metashape's Model.area(), not
+            a planar footprint; confirmed by introspection, src/step2_export.py's own
+            `area = round(model.area(), 4)`), worded "m2 of reef surface" for that reason.
+        coverage_length_m, coverage_width_m: the chunk's own planar footprint (its bounding box's
+            own larger and smaller horizontal span), shown alongside the area, or alone.
+        scale_error_pct, scale_error_mm: the registry's own scale_error_pct and scale_error_mm,
+            each the mean absolute scale-bar error (confirmed by introspection,
+            3D_phase_1's scale_utils.mean_scale_bar_error: "sum(errors) / len(errors)"), worded
+            as a plain "scale error" here, short, for a public page, not a methods section.
         target_faces, texture_size_px: sketchfab.max_faces and sketchfab.texture_size_px, the
             decimation and texture settings this copy was built to: the actual delivered face
             count can be smaller on a survey a zip-size retry decimated further (review,
@@ -171,31 +230,32 @@ def build_description(*, date_filmed: Optional[str] = None, coverage_area_m2: Op
             about the exact final count.
 
     Returns:
-        The description text, never over DESCRIPTION_MAX_CHARS (every optional fact present at
-        once still leaves headroom under it; see tests/test_sketchfab_metadata.py).
+        The description text. Every combination of real facts checked so far fits comfortably
+        under DESCRIPTION_MAX_CHARS; if one somehow does not, the scale clause is dropped first
+        (tested), and only if that is still not enough does this raise ValueError, rather than
+        silently truncate a public-facing page.
     """
-    lines = []
-    if date_filmed:
-        lines.append(f"Filmed {date_filmed}.")
-    area_words = _area_words(coverage_area_m2, coverage_length_m, coverage_width_m)
-    if area_words:
-        lines.append(f"Covers about {area_words}.")
-    scale_words = _scale_error_words(scale_error_pct, scale_error_mm)
-    if scale_words:
-        lines.append(f"Scale measured to within {scale_words} of true.")
-    if target_faces is not None and texture_size_px is not None:
-        lines.append(f"Simplified to a target of {target_faces:,} faces with a {texture_size_px}px texture.")
-    elif target_faces is not None:
-        lines.append(f"Simplified to a target of {target_faces:,} faces.")
-    elif texture_size_px is not None:
-        lines.append(f"Textured at {texture_size_px}px.")
-    lines.append(COLOUR_CORRECTION_LINE)
-    lines.append(PROGRAM_LINE)
-    lines.append(ATTRIBUTION_LINE)
-    description = "\n".join(lines)
+    def assemble(include_scale: bool) -> str:
+        """Every sentence joined into one description; include_scale=False drops the scale
+        clause, the character-limit fallback's own retry."""
+        sentences = [_opening_sentence(readable_id, site_names, date_filmed)]
+        dims_scale = _dimensions_and_scale_sentence(
+            coverage_area_m2, coverage_length_m, coverage_width_m,
+            scale_error_pct if include_scale else None, scale_error_mm if include_scale else None)
+        if dims_scale:
+            sentences.append(dims_scale)
+        size_sentence = _model_size_sentence(target_faces, texture_size_px)
+        if size_sentence:
+            sentences.append(size_sentence)
+        sentences.append(LINKS_LINE)
+        return " ".join(sentences)
+
+    description = assemble(include_scale=True)
+    if len(description) > DESCRIPTION_MAX_CHARS:
+        description = assemble(include_scale=False)
     if len(description) > DESCRIPTION_MAX_CHARS:
         raise ValueError(f"the Sketchfab description is {len(description)} characters, over the "
-                          f"{DESCRIPTION_MAX_CHARS}-character limit")
+                          f"{DESCRIPTION_MAX_CHARS}-character limit even with the scale clause dropped")
     return description
 
 

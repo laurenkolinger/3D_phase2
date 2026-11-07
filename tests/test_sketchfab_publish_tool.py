@@ -996,7 +996,7 @@ def test_title_and_description_reads_the_filmed_date_from_original_videos(tmp_pa
     title, description = sp.title_and_description(row, READABLE_ID, SETTINGS, SITE_NAMES)
 
     assert title == "Meri Shoal T1 TCRMP, 2023 Annual"
-    assert "Filmed 7 January 2023." in description
+    assert "on 7 January 2023" in description
 
 
 def test_title_and_description_uses_scale_error_facts_when_recorded(tmp_path, monkeypatch):
@@ -1006,7 +1006,9 @@ def test_title_and_description_uses_scale_error_facts_when_recorded(tmp_path, mo
 
     _title, description = sp.title_and_description({"readable_id": READABLE_ID}, READABLE_ID, SETTINGS, SITE_NAMES)
 
-    assert "Scale measured to within 0.6% (4.5 mm) of true." in description
+    # No coverage facts are recorded in this test, so the scale clause reads as its own sentence
+    # (sketchfab_metadata.build_description's own fallback for a scale known with no dimensions).
+    assert "The scale error is 4.5 mm (0.60% of scale-bar length)." in description
 
 
 def test_title_and_description_uses_the_settings_target_face_count_and_texture_size(tmp_path, monkeypatch):
@@ -1015,8 +1017,8 @@ def test_title_and_description_uses_the_settings_target_face_count_and_texture_s
 
     _title, description = sp.title_and_description({"readable_id": READABLE_ID}, READABLE_ID, SETTINGS, SITE_NAMES)
 
-    assert f"Simplified to a target of {SETTINGS['max_faces']:,} faces with a {SETTINGS['texture_size_px']}px " \
-          "texture." in description
+    assert (f"This web version has {SETTINGS['max_faces']:,} faces and one "
+           f"{SETTINGS['texture_size_px']} px texture.") in description
 
 
 def test_title_and_description_omits_a_fact_that_is_not_recorded(tmp_path, monkeypatch):
@@ -1025,9 +1027,9 @@ def test_title_and_description_omits_a_fact_that_is_not_recorded(tmp_path, monke
 
     _title, description = sp.title_and_description({"readable_id": READABLE_ID}, READABLE_ID, SETTINGS, SITE_NAMES)
 
-    assert "Filmed" not in description
-    assert "Covers" not in description
-    assert "Scale" not in description
+    assert " on " not in description.split(" during its")[0]  # no date clause
+    assert "m long" not in description
+    assert "scale error" not in description
 
 
 def test_coverage_facts_prefers_the_newer_coverage_facts_when_recorded(tmp_path, monkeypatch):

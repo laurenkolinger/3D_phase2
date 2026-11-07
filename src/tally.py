@@ -216,6 +216,22 @@ def _coverage_dimensions(scan_extent) -> tuple:
     return spans[0], spans[1]
 
 
+def _sketchfab_facts(result: dict) -> dict:
+    """The sketchfab_* facts of one timepoint's Sketchfab copy step, null when it never ran.
+
+    sketchfab_colour_check is "pass" or "fail" (never a bare bool: the registry stores text
+    or numbers only, the same rule tone_held_back follows); the full comparison, every
+    channel's mean and percentiles, stays in the colour check JSON beside the delivered
+    files (src/sketchfab_copy.py's own record), not duplicated here.
+    """
+    step = _step(result, "sketchfab")
+    check = step.get("colour_check") if isinstance(step.get("colour_check"), dict) else None
+    return {"sketchfab_url": step.get("sketchfab_url"), "sketchfab_uid": step.get("sketchfab_uid"),
+            "sketchfab_uploaded_at": step.get("sketchfab_uploaded_at"), "sketchfab_faces": step.get("faces"),
+            "sketchfab_texture_px": step.get("texture_px"),
+            "sketchfab_colour_check": ("pass" if check["passed"] else "fail") if check else None}
+
+
 def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
     """(facts, links, units) of the `voyager2` section for one timepoint.
 
@@ -263,6 +279,7 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
         "tone_median": before.get("median") if before else None,
         "tone_high": before.get("high") if before else None,
     })
+    facts.update(_sketchfab_facts(result))
     # Additive coverage facts (survey-4 T20261104-170423, data part): no new measurement, only a
     # plainer name and a derived span the atlas can show without a reader having to parse
     # scan_extent or know which of its six numbers is which.
@@ -282,7 +299,8 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
         links["psx"] = run["facts"]["psx"]
     units = {k: "count" for k in ("scale_bars", "mesh_triangles", "scan_texture_pages", "align_markers_matched",
                                   "ortho_width_px", "ortho_height_px", "dem_width_px", "dem_height_px",
-                                  "markers_exported", "markers_in_ortho")}
+                                  "markers_exported", "markers_in_ortho", "sketchfab_faces",
+                                  "sketchfab_texture_px")}
     units.update({k: "GB" for k in ("dem_gb", "ortho_gb", "models_gb", "psx_gb")})
     units.update({k: "s" for k in ("dem_export_seconds", "ortho_seconds", "model_export_seconds",
                                    "psx_save_seconds")})

@@ -84,7 +84,6 @@ if HERE not in sys.path:
 from fileio import atomic_write_text  # noqa: E402
 
 AST = timezone(timedelta(hours=-4))
-AST_FORMAT = "%Y-%m-%d %H:%M AST"
 EXIT_OK = 0
 EXIT_FAILED = 1
 PLAN_KEYS = ("readable_id", "obj_path", "output_folder", "settings", "publish", "title", "description", "tags")
@@ -425,9 +424,14 @@ def mtl_beside_obj(obj_path: str) -> str:
 
 # == the Metashape pipeline ======================================================================
 
-def now_ast() -> str:
-    """The current time as YYYY-MM-DD HH:MM AST."""
-    return datetime.now(AST).strftime(AST_FORMAT)
+def now_ast_iso() -> str:
+    """The current time in Atlantic Standard Time, ISO 8601 with the offset (2026-04-22T14:35:02-04:00).
+
+    The same format run_phase2.py's own psx_saved_at fact uses, so
+    sketchfab_uploaded_at reads the same way every other *_at registry
+    fact does.
+    """
+    return datetime.now(AST).isoformat(timespec="seconds")
 
 
 def _retry_face_counts(start: int) -> list:
@@ -584,7 +588,8 @@ def run_sketchfab_copy(ms, doc, plan: dict) -> dict:
             result["note"] = f"published, but the Sketchfab link could not be confirmed: {exc}"
             return result
         result.update(published=True, sketchfab_uid=found["uid"],
-                      sketchfab_url=SKETCHFAB_PAGE_URL.format(uid=found["uid"]), sketchfab_uploaded_at=now_ast())
+                      sketchfab_url=SKETCHFAB_PAGE_URL.format(uid=found["uid"]),
+                      sketchfab_uploaded_at=now_ast_iso())
         return result
     finally:
         doc.remove([chunk])

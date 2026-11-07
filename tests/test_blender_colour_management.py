@@ -25,7 +25,12 @@ import sys
 from pathlib import Path
 
 import pytest
-from PIL import Image
+
+# Pillow and tifffile live in the vicarius-tagfab environment, not in the desktop venv that
+# tests/run_all_tests.sh uses by default; skip there instead of failing collection.
+DEPENDENCY_SKIP_REASON = "needs Pillow and tifffile (the vicarius-tagfab environment)"
+Image = pytest.importorskip("PIL.Image", reason=DEPENDENCY_SKIP_REASON)
+pytest.importorskip("tifffile", reason=DEPENDENCY_SKIP_REASON)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))

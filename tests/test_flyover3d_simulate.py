@@ -13,8 +13,13 @@ import math
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
+
+# numpy and Pillow live in the vicarius-tagfab environment, not in the desktop venv that
+# tests/run_all_tests.sh uses by default; skip there instead of failing collection.
+DEPENDENCY_SKIP_REASON = "needs numpy and Pillow (the vicarius-tagfab environment)"
+np = pytest.importorskip("numpy", reason=DEPENDENCY_SKIP_REASON)
+pytest.importorskip("PIL", reason=DEPENDENCY_SKIP_REASON)
 
 import flyover3d_path as fp
 import flyover3d_simulate as sim

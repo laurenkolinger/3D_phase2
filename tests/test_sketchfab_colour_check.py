@@ -110,7 +110,7 @@ def test_merging_one_page_is_that_page():
 def test_pages_with_unequal_valid_counts_pool_weighted_by_their_own_count():
     """A page of 100 texels at one colour and a page of 1 texel at another: the pooled mean sits
     close to the heavier page's colour, not halfway between the two pages' own means (an equal
-    weighting of the two means would land near the midpoint instead)."""
+    weighting of the two means would put the result near the midpoint instead)."""
     heavy = solid_page(10, 10, (200, 200, 200))   # 100 texels
     light = solid_page(1, 1, (0, 200, 0))          # 1 texel; green alone exceeds the background
     # threshold, so this single texel counts as valid even though its red and blue are 0.

@@ -62,6 +62,11 @@ outputs:
   # deploy/descriptors/3D_phase2_flyover.yaml, status draft, schema 1.0.0, for the same reason: this
   # entry is added once Lauren approves the trial look and the deploy turn copies that descriptor into
   # the live dictionary. Until then flyover.enabled stays false and the step writes nothing to bind.
+  # 3D_phase2_sketchfab (sketchfab/{readable_id}/{readable_id}_sketchfab.zip) is drafted at
+  # deploy/descriptors/3D_phase2_sketchfab.yaml, status draft, schema 1.0.0, for the same reason: this
+  # entry is added once Lauren adds the Sketchfab API token to the keyring and the deploy turn copies
+  # that descriptor into the live dictionary. Until then sketchfab.enabled stays false and the step
+  # writes nothing to bind.
 
 # Hidden parameters: the driver (or the test-run tool) fills every one; the
 # form never shows them to a person. Each still carries a tooltip for the

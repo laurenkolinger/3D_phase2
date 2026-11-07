@@ -221,6 +221,17 @@ def pending_sketchfab_links() -> list:
            and not fact_value(r["readable_id"], "sketchfab_url")]
 
 
+def published_sketchfab_rows() -> list:
+    """Every finished Voyager 2 survey with a recorded sketchfab_uploaded_at, site order,
+    whether or not its own link ever resolved: tools/sketchfab_publish.py's --update-metadata,
+    with no --readable-id, PATCHes this whole list (its own title, description, tags, shading and
+    background always; orientation only where one is computed), since every one of them is
+    already a real model on the account regardless of how its own row facts read.
+    """
+    candidates = finished_voyager2_rows()
+    return [r for r in candidates if fact_value(r["readable_id"], "sketchfab_uploaded_at")]
+
+
 def facts(readable_id: str, values: dict, links=None, units=None) -> bool:
     """Record this run's facts for one row, in facts_section() (the only write a test run makes).
 

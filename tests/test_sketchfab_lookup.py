@@ -271,3 +271,97 @@ def test_the_token_reaches_the_authorization_header():
 
     sl._api_get(sl.SKETCHFAB_ME_MODELS_URL, "super-secret-token", opener)
     assert captured["auth"] == "Token super-secret-token"
+
+
+# -- patch_model_metadata and patch_model_options: multipart/form-data, exact fields ------------
+
+def _parse_multipart(body: bytes, content_type: str) -> list:
+    """[(field name, value), ...] parsed back out of a multipart/form-data body, in field order,
+    a list (not a dict) because tags sends one field per item under the same name."""
+    boundary = content_type.split("boundary=", 1)[1]
+    text = body.decode("utf-8")
+    parts = text.split(f"--{boundary}")
+    fields = []
+    for part in parts:
+        part = part.strip("\r\n")
+        if not part or part == "--":
+            continue
+        header, _blank, value = part.partition("\r\n\r\n")
+        name = header.split('name="', 1)[1].split('"', 1)[0]
+        fields.append((name, value.rstrip("\r\n")))
+    return fields
+
+
+def test_patch_model_metadata_sends_name_description_and_each_tag_as_its_own_field():
+    captured = {}
+
+    def opener(request, timeout=None):
+        captured["method"] = request.get_method()
+        captured["url"] = request.full_url
+        captured["auth"] = request.get_header("Authorization")
+        captured["fields"] = _parse_multipart(request.data, request.get_header("Content-type"))
+        return FakeResponse(b"{}")
+
+    sl.patch_model_metadata(TOKEN, "abc123", "A title", "A description.", ["reef", "3d"], opener=opener)
+
+    assert captured["method"] == "PATCH"
+    assert captured["url"] == "https://api.sketchfab.com/v3/models/abc123"
+    assert captured["auth"] == f"Token {TOKEN}"
+    assert ("name", "A title") in captured["fields"]
+    assert ("description", "A description.") in captured["fields"]
+    assert captured["fields"].count(("tags", "reef")) == 1
+    assert captured["fields"].count(("tags", "3d")) == 1
+
+
+def test_patch_model_options_sends_shading_and_background_as_json_text():
+    captured = {}
+
+    def opener(request, timeout=None):
+        captured["url"] = request.full_url
+        captured["fields"] = dict(_parse_multipart(request.data, request.get_header("Content-type")))
+        return FakeResponse(b"{}")
+
+    sl.patch_model_options(TOKEN, "abc123", shading=sl.SHADING_SHADELESS, background={"color": "#000000"},
+                          opener=opener)
+
+    assert captured["url"] == "https://api.sketchfab.com/v3/models/abc123/options"
+    assert captured["fields"]["shading"] == "shadeless"
+    assert json.loads(captured["fields"]["background"]) == {"color": "#000000"}
+    assert "orientation" not in captured["fields"]
+
+
+def test_patch_model_options_sends_orientation_only_when_given():
+    captured = {}
+
+    def opener(request, timeout=None):
+        captured["fields"] = dict(_parse_multipart(request.data, request.get_header("Content-type")))
+        return FakeResponse(b"{}")
+
+    sl.patch_model_options(TOKEN, "abc123", orientation={"axis": [0, 0, 1], "angle": 12.5}, opener=opener)
+
+    assert "shading" not in captured["fields"]
+    assert "background" not in captured["fields"]
+    assert json.loads(captured["fields"]["orientation"]) == {"axis": [0, 0, 1], "angle": 12.5}
+
+
+def test_patch_model_options_with_nothing_to_send_makes_no_request():
+    def opener(request, timeout=None):
+        raise AssertionError("no field was given; this must never reach the network")
+
+    sl.patch_model_options(TOKEN, "abc123", opener=opener)
+
+
+def test_patch_model_metadata_refuses_a_401_naming_the_keyring_entry():
+    def opener(request, timeout=None):
+        raise urllib.error.HTTPError("https://x", 401, "Unauthorized", {}, None)
+
+    with pytest.raises(sl.SketchfabCopyError, match="sketchfab_token"):
+        sl.patch_model_metadata(TOKEN, "abc123", "title", "description", [], opener=opener)
+
+
+def test_patch_model_options_refuses_a_non_401_http_error_naming_the_status():
+    def opener(request, timeout=None):
+        raise urllib.error.HTTPError("https://x", 500, "Server Error", {}, None)
+
+    with pytest.raises(sl.SketchfabCopyError, match="500"):
+        sl.patch_model_options(TOKEN, "abc123", shading=sl.SHADING_SHADELESS, opener=opener)

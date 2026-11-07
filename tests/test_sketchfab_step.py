@@ -157,6 +157,50 @@ def test_an_unanticipated_failure_inside_the_pipeline_is_still_only_a_note(tmp_p
     assert "failed unexpectedly" in record["note"]
 
 
+# -- step_sketchfab builds the title and description from scan, not a fixed string -----------------
+
+def test_the_plan_s_title_and_description_are_built_from_scan(tmp_path, monkeypatch):
+    """Review: the plan's title and description used to be a fixed readable_id and a one-line
+    constant; now they come from sketchfab_metadata, fed scan's own scale error and coverage
+    (self.plan carries neither original_videos nor the site code table, so the title falls back
+    to the bare site code and the description leaves out the filmed date; see step_sketchfab's
+    own docstring)."""
+    exporter = make_exporter(tmp_path, enabled=True)
+    captured = {}
+
+    def fake_run_sketchfab_copy(ms, doc, plan):
+        captured["plan"] = plan
+        return {"published": False, "files": {}, "note": "stubbed"}
+    monkeypatch.setattr(sketchfab_copy_module, "run_sketchfab_copy", fake_run_sketchfab_copy)
+
+    scan = {"scale_error_pct": 0.6, "scale_error_mm": 4.5,
+           "scan_area_m2": 15.1, "scan_extent": [-5.07, 1.71, -1.03, 5.95, 2.99, 0.81]}
+    exporter.step_sketchfab(READABLE_ID, MODEL_EXPORT, scan)
+
+    assert captured["plan"]["title"] == "MRS T1 TCRMP, 2024 Annual"
+    description = captured["plan"]["description"]
+    assert "Scale measured to within 0.6% (4.5 mm) of true." in description
+    assert "Covers about 15.1 square metres" in description
+    assert "Filmed" not in description  # self.plan carries no original_videos to read one from
+
+
+def test_step_sketchfab_with_no_scan_at_all_still_builds_a_plan(tmp_path, monkeypatch):
+    """scan defaults to {} (test_sketchfab_step.py's own existing calls never pass one); the
+    description is then just the constant lines, never a crash on a missing dict."""
+    exporter = make_exporter(tmp_path, enabled=True)
+    captured = {}
+
+    def fake_run_sketchfab_copy(ms, doc, plan):
+        captured["plan"] = plan
+        return {"published": False, "files": {}, "note": "stubbed"}
+    monkeypatch.setattr(sketchfab_copy_module, "run_sketchfab_copy", fake_run_sketchfab_copy)
+
+    exporter.step_sketchfab(READABLE_ID, MODEL_EXPORT)
+
+    assert captured["plan"]["title"] == "MRS T1 TCRMP, 2024 Annual"
+    assert "Made with VICARIUS, VICAR Lab." in captured["plan"]["description"]
+
+
 # -- review R1: a Metashape error run_sketchfab_copy itself caught (review D3) still becomes a note -
 
 def test_a_refused_upload_through_run_chunk_leaves_a_note_on_the_chunk(tmp_path, monkeypatch):

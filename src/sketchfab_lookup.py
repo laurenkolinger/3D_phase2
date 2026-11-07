@@ -25,6 +25,12 @@ Sketchfab's own processing (that already happened inside publishData):
     Metashape child that did the work has already exited by the time this runs).
   - tools/sketchfab_publish.py's --resolve-links, for a survey some earlier run published but
     whose link was never confirmed; no Metashape run at all.
+
+Also carries the two PATCH calls --update-metadata and a fresh publish make once a model's uid
+is known: patch_model_metadata (name, description, tags, PATCH /v3/models/{uid}) and
+patch_model_options (shading, background colour, orientation, PATCH /v3/models/{uid}/options),
+both from Sketchfab's own documented swagger (docs.sketchfab.com/data-api/v3/swagger.json), for
+the identical ssl reason the lookup itself lives here and never in sketchfab_copy.py.
 """
 from __future__ import annotations
 
@@ -32,17 +38,21 @@ import json
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+import uuid
 from typing import Optional
+from datetime import datetime, timezone
 
 from sketchfab_copy import SketchfabCopyError
 
 # -- the Sketchfab REST API (urllib, standard library only) -------------------------------------
 SKETCHFAB_API_BASE = "https://api.sketchfab.com/v3"
 SKETCHFAB_ME_MODELS_URL = SKETCHFAB_API_BASE + "/me/models"
+SKETCHFAB_MODEL_URL = SKETCHFAB_API_BASE + "/models/{uid}"
+SKETCHFAB_MODEL_OPTIONS_URL = SKETCHFAB_API_BASE + "/models/{uid}/options"
 SKETCHFAB_PAGE_URL = "https://sketchfab.com/3d-models/{uid}"
 SKETCHFAB_REQUEST_TIMEOUT_S = 30
 HTTP_UNAUTHORIZED = 401
+SHADING_SHADELESS = "shadeless"  # the only shading value this platform ever sets
 # Review D4 and Note D: Metashape's own publishData already waits for Sketchfab's processing to
 # finish before it returns (its uploader polls status/processing itself and prints "Model is
 # uploaded to" with the URL), so this lookup only allows for the account's model list to catch up
@@ -172,3 +182,89 @@ def find_uploaded_model(token: str, title: str, created_after: str = "", opener=
             raise SketchfabCopyError(f"no Sketchfab model named {title!r} created at or after "
                                      f"{created_after} was found within {timeout_s:.0f} seconds")
         sleep(poll_interval_s)
+
+
+# -- PATCHing an already-published model: metadata, then viewer options -------------------------
+
+def _multipart_body(fields: dict) -> tuple:
+    """(body bytes, Content-Type header value) of `fields` as multipart/form-data.
+
+    A plain string, int or float value becomes one form field; a list or tuple value becomes one
+    field per item, under the same name (Sketchfab's own collectionFormat: multi for tags, PATCH
+    /v3/models/{uid}'s own swagger entry).
+    """
+    boundary = uuid.uuid4().hex
+    lines = []
+    for name, value in fields.items():
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for one in values:
+            lines.append(f"--{boundary}")
+            lines.append(f'Content-Disposition: form-data; name="{name}"')
+            lines.append("")
+            lines.append(str(one))
+    lines.append(f"--{boundary}--")
+    lines.append("")
+    return "\r\n".join(lines).encode("utf-8"), f"multipart/form-data; boundary={boundary}"
+
+
+def _api_patch(url: str, token: str, fields: dict, opener=None) -> None:
+    """PATCH url with `fields` (see _multipart_body) and the Sketchfab token.
+
+    Parameters:
+        opener: urllib.request.urlopen by default; tests pass a stub.
+    Raises:
+        SketchfabCopyError: naming the status code (401 phrased as a bad
+            token) or the network error.
+    """
+    opener = opener or urllib.request.urlopen
+    body, content_type = _multipart_body(fields)
+    request = urllib.request.Request(url, data=body, method="PATCH",
+                                      headers={"Authorization": f"Token {token}", "Content-Type": content_type})
+    try:
+        with opener(request, timeout=SKETCHFAB_REQUEST_TIMEOUT_S) as response:
+            response.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == HTTP_UNAUTHORIZED:
+            raise SketchfabCopyError("Sketchfab refused the token (401 unauthorized); check the keyring entry "
+                                      "sketchfab_token") from exc
+        raise SketchfabCopyError(f"Sketchfab's API answered {exc.code} for {url}: {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise SketchfabCopyError(f"Sketchfab's API could not be reached at {url}: {exc.reason}") from exc
+
+
+def patch_model_metadata(token: str, uid: str, title: str, description: str, tags: list, opener=None) -> None:
+    """PATCH name, description and tags onto the already-published model `uid`.
+
+    Sketchfab's own caps (its swagger entry for this endpoint): name at most 48 characters,
+    description at most 1024; both are enforced upstream, by sketchfab_metadata.build_title and
+    build_description, never here.
+    """
+    _api_patch(SKETCHFAB_MODEL_URL.format(uid=uid), token,
+              {"name": title, "description": description, "tags": list(tags)}, opener=opener)
+
+
+def patch_model_options(token: str, uid: str, *, shading: Optional[str] = None,
+                        background: Optional[dict] = None, orientation: Optional[dict] = None,
+                        opener=None) -> None:
+    """PATCH viewer options onto the already-published model `uid`: shading, a background colour,
+    and, only when given, an orientation. Each of the three is sent only when its own argument is
+    not None, so applying orientation alone on a later call never also resets shading or
+    background to Sketchfab's own default; a call with nothing to send makes no request at all.
+
+    Parameters:
+        background: {"color": "#rrggbb"} (the option's own swagger shape), sent as its JSON text.
+        orientation: {"axis": [x, y, z], "angle": degrees}, a rotation about that axis in degrees
+            (the option's own swagger shape), sent as its JSON text; Sketchfab's own viewer has no
+            separate camera-angle setting, so this is the only way to change the apparent angle
+            under its fixed default camera.
+    """
+    fields = {}
+    if shading is not None:
+        fields["shading"] = shading
+    if background is not None:
+        fields["background"] = json.dumps(background)
+    if orientation is not None:
+        fields["orientation"] = json.dumps(orientation)
+    if not fields:
+        return
+    _api_patch(SKETCHFAB_MODEL_OPTIONS_URL.format(uid=uid), token, fields, opener=opener)

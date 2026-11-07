@@ -42,10 +42,24 @@ SETTINGS = {"enabled": True, "max_faces": 1000, "texture_size_px": 64, "max_uplo
 def _default_keyring(tmp_path, monkeypatch):
     """Every test gets a working scratch keyring, so none of them ever reads the real, shared,
     machine-wide one at ~/.config/vicarius/keyring.yaml; a test that cares about keyring
-    behaviour itself (a missing entry, no file at all) overrides this env var afterward."""
+    behaviour itself (a missing entry, no file at all) overrides this env var afterward. Two
+    entries: sketchfab_api_key for this file's own SETTINGS constant, sketchfab_token for a
+    main() call with no --params-file (config/voyager2_defaults.yaml's own keyring_entry)."""
     keyring_file = tmp_path / "default_keyring.yaml"
-    keyring_file.write_text("secrets:\n  sketchfab_api_key: test-default-token-not-real\n", encoding="utf-8")
+    keyring_file.write_text("secrets:\n  sketchfab_api_key: test-default-token-not-real\n"
+                            "  sketchfab_token: test-default-token-not-real\n", encoding="utf-8")
     monkeypatch.setenv("VICARIUS_KEYRING", str(keyring_file))
+
+
+@pytest.fixture(autouse=True)
+def _stub_viewer_options(monkeypatch):
+    """Every test in this file gets patch_model_options stubbed to a no-op, file-wide: process_survey
+    and update_metadata_for_survey both call apply_viewer_options on every successful publish or
+    update now, and an earlier version of this suite, before this fixture existed, stubbed only
+    patch_model_metadata, leaving patch_model_options unstubbed, and that reached the real
+    network with a fake token (a real 401 came back) before it was caught. A test that cares about
+    the options PATCH itself (test_apply_viewer_options_* below) overrides this stub for itself."""
+    monkeypatch.setattr(sketchfab_lookup, "patch_model_options", lambda *a, **k: None)
 
 
 # -- sketchfab_output_root ---------------------------------------------------------------------------
@@ -964,5 +978,290 @@ def test_main_resolve_links_never_detects_metashape_or_launches_it(tmp_path, mon
     monkeypatch.setattr(sp.run_phase2, "detect_metashape", must_not_be_called)
 
     code = sp.main(["--readable-id", READABLE_ID, "--resolve-links"])
+
+    assert code == sp.EXIT_OK
+
+
+# -- title_and_description and _coverage_facts: the registry's own facts, with a nothing-recorded
+# fallback for a survey processed before the newer coverage_* facts shipped -----------------------
+
+SITE_NAMES = {"MRS": "Meri Shoal"}
+
+
+def test_title_and_description_reads_the_filmed_date_from_original_videos(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    row = {"readable_id": READABLE_ID, "original_videos": "TCRMP20230107_3D_MRS_T1_Proxy.MOV"}
+
+    title, description = sp.title_and_description(row, READABLE_ID, SETTINGS, SITE_NAMES)
+
+    assert title == "Meri Shoal T1 TCRMP, 2023 Annual"
+    assert "Filmed 7 January 2023." in description
+
+
+def test_title_and_description_uses_scale_error_facts_when_recorded(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"scale_error_pct": "0.6", "scale_error_mm": "4.5"})
+
+    _title, description = sp.title_and_description({"readable_id": READABLE_ID}, READABLE_ID, SETTINGS, SITE_NAMES)
+
+    assert "Scale measured to within 0.6% (4.5 mm) of true." in description
+
+
+def test_title_and_description_uses_the_settings_target_face_count_and_texture_size(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+
+    _title, description = sp.title_and_description({"readable_id": READABLE_ID}, READABLE_ID, SETTINGS, SITE_NAMES)
+
+    assert f"Simplified to a target of {SETTINGS['max_faces']:,} faces with a {SETTINGS['texture_size_px']}px " \
+          "texture." in description
+
+
+def test_title_and_description_omits_a_fact_that_is_not_recorded(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+
+    _title, description = sp.title_and_description({"readable_id": READABLE_ID}, READABLE_ID, SETTINGS, SITE_NAMES)
+
+    assert "Filmed" not in description
+    assert "Covers" not in description
+    assert "Scale" not in description
+
+
+def test_coverage_facts_prefers_the_newer_coverage_facts_when_recorded(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"coverage_area_m2": "15.1", "coverage_length_m": "5.7",
+                                        "coverage_width_m": "2.9", "scan_area_m2": "999"})
+
+    area, length, width = sp._coverage_facts(READABLE_ID)
+
+    assert (area, length, width) == (15.1, 5.7, 2.9)
+
+
+def test_coverage_facts_falls_back_to_scan_area_and_scan_extent(tmp_path, monkeypatch):
+    """A survey processed before the newer coverage_* facts shipped (survey-4, T20261104-170423,
+    true of MRS_T1_2024ann itself): only scan_area_m2 and scan_extent are recorded."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"scan_area_m2": "15.1335",
+                                        "scan_extent": json.dumps([-5.0745, 1.7149, -1.0315, 5.9461, 2.9935,
+                                                                   0.8057])})
+
+    area, length, width = sp._coverage_facts(READABLE_ID)
+
+    assert area == 15.1335
+    assert length == pytest.approx(11.02, abs=0.01)
+    assert width == pytest.approx(1.28, abs=0.01)
+
+
+def test_coverage_facts_is_all_none_when_nothing_at_all_is_recorded(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    assert sp._coverage_facts(READABLE_ID) == (None, None, None)
+
+
+# -- update_metadata_for_survey and update_metadata: --update-metadata's own PATCH, no Metashape -
+
+def test_update_metadata_uses_the_recorded_uid_when_there_is_one(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+                                        "sketchfab_uid": "already-known-uid"})
+    captured = {}
+    monkeypatch.setattr(sketchfab_lookup, "patch_model_metadata",
+                        lambda token, uid, title, description, tags: captured.update(uid=uid, title=title))
+
+    def must_not_be_called(token, title, **kwargs):
+        raise AssertionError("a recorded sketchfab_uid must never trigger a lookup")
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", must_not_be_called)
+
+    row = {"readable_id": READABLE_ID}
+    record = sp.update_metadata_for_survey(row, SETTINGS, SITE_NAMES, "tok", tmp_path / "out", None)
+
+    assert record["status"] == "updated"
+    assert captured["uid"] == "already-known-uid"
+
+
+def test_update_metadata_falls_back_to_the_old_readable_id_title_lookup(tmp_path, monkeypatch):
+    """Every survey published before this review carries no sketchfab_uid fact at all (the link
+    lookup that writes it is itself new); its model is found the way it was actually published,
+    titled with its own readable_id."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+    captured = {}
+
+    def fake_find(token, title, **kwargs):
+        captured["title_searched"] = title
+        return {"uid": "found-by-old-title"}
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", fake_find)
+    monkeypatch.setattr(sketchfab_lookup, "patch_model_metadata", lambda *a, **k: None)
+
+    record = sp.update_metadata_for_survey({"readable_id": READABLE_ID}, SETTINGS, SITE_NAMES, "tok",
+                                           tmp_path / "out", None)
+
+    assert captured["title_searched"] == READABLE_ID
+    assert record["status"] == "updated"
+    assert record["sketchfab_url"] == sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid="found-by-old-title")
+
+
+def test_update_metadata_with_no_uploaded_at_is_refused(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    record = sp.update_metadata_for_survey({"readable_id": READABLE_ID}, SETTINGS, SITE_NAMES, "tok",
+                                           tmp_path / "out", None)
+    assert record["status"] == "refused"
+    assert "sketchfab_uploaded_at" in record["reason"]
+
+
+def test_update_metadata_a_lookup_that_fails_is_refused_not_raised(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"})
+
+    def refuse(token, title, **kwargs):
+        raise sketchfab_copy.SketchfabCopyError("no Sketchfab model named 'x' was found")
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", refuse)
+
+    record = sp.update_metadata_for_survey({"readable_id": READABLE_ID}, SETTINGS, SITE_NAMES, "tok",
+                                           tmp_path / "out", None)
+
+    assert record["status"] == "refused"
+
+
+def test_update_metadata_reads_the_token_once_for_every_row(tmp_path, monkeypatch):
+    reads = []
+    rows = [{"readable_id": "A"}, {"readable_id": "B"}]
+
+    def fake_read(entry):
+        reads.append(entry)
+        return "tok"
+
+    def fake_update(row, settings, site_names, token, output_root, reference_angle):
+        return {"readable_id": row["readable_id"], "status": "updated", "reason": "", "sketchfab_url": None}
+
+    monkeypatch.setattr(sp, "read_sketchfab_token", fake_read)
+    monkeypatch.setattr(sp, "update_metadata_for_survey", fake_update)
+    monkeypatch.setattr(sp, "reference_long_axis", lambda output_root, **k: None)
+
+    sp.update_metadata(rows, SETTINGS, {}, tmp_path / "out")
+
+    assert len(reads) == 1
+
+
+def test_update_metadata_of_no_rows_never_reads_the_keyring_or_the_reference(tmp_path, monkeypatch):
+    def must_not_be_called(entry):
+        raise AssertionError("no row to update must never need the keyring")
+
+    def must_not_read_reference(output_root, **kwargs):
+        raise AssertionError("no row to update must never need the reference survey's own OBJ")
+
+    monkeypatch.setattr(sp, "read_sketchfab_token", must_not_be_called)
+    monkeypatch.setattr(sp, "reference_long_axis", must_not_read_reference)
+
+    assert sp.update_metadata([], SETTINGS, {}, tmp_path / "out") == []
+
+
+# -- apply_viewer_options and reference_long_axis: shading, background, orientation -------------
+
+def test_apply_viewer_options_always_sends_shading_and_background(tmp_path, monkeypatch):
+    captured = {}
+    monkeypatch.setattr(sketchfab_lookup, "patch_model_options",
+                        lambda token, uid, **kwargs: captured.update(kwargs))
+
+    sp.apply_viewer_options("tok", "uid-1", {"readable_id": READABLE_ID}, tmp_path / "out", None)
+
+    assert captured["shading"] == sketchfab_lookup.SHADING_SHADELESS
+    assert captured["background"] == sp.BACKGROUND_BLACK
+    assert captured["orientation"] is None
+
+
+def test_apply_viewer_options_computes_orientation_from_a_real_obj(tmp_path, monkeypatch):
+    model_dir = tmp_path / "out" / READABLE_ID / "_fetched_model"
+    model_dir.mkdir(parents=True)
+    rotated_rectangle = [(-1.0, -5.0, 0.0), (-1.0, 5.0, 0.0), (1.0, 5.0, 0.0), (1.0, -5.0, 0.0), (0.0, 0.0, 0.01)]
+    (model_dir / f"{READABLE_ID}.obj").write_text(
+        "\n".join(f"v {x} {y} {z}" for x, y, z in rotated_rectangle) + "\nf 1 2 3\n", encoding="utf-8")
+    row = {"readable_id": READABLE_ID, "output_location": str(tmp_path / "out" / READABLE_ID / "_fetched_model")}
+    captured = {}
+    monkeypatch.setattr(sketchfab_lookup, "patch_model_options",
+                        lambda token, uid, **kwargs: captured.update(kwargs))
+    monkeypatch.setattr(sp, "resolve_model_folder", lambda row, readable_id, *a, **k: model_dir)
+
+    reference_angle = (0.0, 2)  # the reference's own long axis runs along the first horizontal axis
+    sp.apply_viewer_options("tok", "uid-1", row, tmp_path / "out", reference_angle)
+
+    assert captured["orientation"] == {"axis": [0.0, 0.0, 1.0], "angle": -90.0}
+
+
+def test_apply_viewer_options_a_missing_obj_still_sends_shading_and_background(tmp_path, monkeypatch):
+    captured = {}
+    monkeypatch.setattr(sketchfab_lookup, "patch_model_options",
+                        lambda token, uid, **kwargs: captured.update(kwargs))
+    monkeypatch.setattr(sp, "resolve_model_folder",
+                        lambda *a, **k: (_ for _ in ()).throw(sp.ToolRefusal("no model folder")))
+
+    sp.apply_viewer_options("tok", "uid-1", {"readable_id": READABLE_ID}, tmp_path / "out", (0.0, 2))
+
+    assert captured["shading"] == sketchfab_lookup.SHADING_SHADELESS
+    assert captured["orientation"] is None
+
+
+def test_reference_long_axis_is_none_when_the_reference_row_is_not_in_the_registry(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    assert sp.reference_long_axis(tmp_path / "out") is None
+
+
+# -- main's --update-metadata wiring --------------------------------------------------------------
+
+def test_main_update_metadata_sweeps_every_published_survey_with_no_readable_id(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+                                        "sketchfab_uid": "known-uid"})
+    monkeypatch.setattr(sketchfab_lookup, "patch_model_metadata", lambda *a, **k: None)
+
+    code = sp.main(["--update-metadata"])
+
+    assert code == sp.EXIT_OK
+
+
+def test_main_update_metadata_with_nothing_published_is_a_quiet_ok(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+
+    code = sp.main(["--update-metadata"])
+
+    assert code == sp.EXIT_OK
+
+
+def test_main_update_metadata_exit_code_reflects_a_refused_survey(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+
+    code = sp.main(["--readable-id", READABLE_ID, "--update-metadata"])
+
+    assert code == sp.EXIT_FAILED
+
+
+def test_main_update_metadata_never_detects_or_launches_metashape(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    registry_client.facts(READABLE_ID, {"sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+                                        "sketchfab_uid": "known-uid"})
+    monkeypatch.setattr(sketchfab_lookup, "patch_model_metadata", lambda *a, **k: None)
+
+    def must_not_be_called():
+        raise AssertionError("--update-metadata must never detect or launch Metashape")
+    monkeypatch.setattr(sp.run_phase2, "detect_metashape", must_not_be_called)
+
+    code = sp.main(["--readable-id", READABLE_ID, "--update-metadata"])
 
     assert code == sp.EXIT_OK

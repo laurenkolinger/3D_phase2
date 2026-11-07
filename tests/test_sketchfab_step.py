@@ -146,6 +146,39 @@ def test_a_missing_delivered_obj_is_a_note_never_a_raise(tmp_path):
     assert "does not exist" in record["note"]
 
 
+def test_an_excluded_season_returns_a_note_without_ever_building_anything(tmp_path, monkeypatch):
+    """READABLE_ID is MRS_T1_2024ann (year 2024, season "ann"); listing its own token in
+    skip_seasons must stop step_sketchfab before it ever reaches run_sketchfab_copy."""
+    exporter = make_exporter(tmp_path, enabled=True, skip_seasons=["2024ann"])
+
+    def must_not_run(ms, doc, plan):
+        raise AssertionError("run_sketchfab_copy must not run for a season sketchfab.skip_seasons excludes")
+    monkeypatch.setattr(sketchfab_copy_module, "run_sketchfab_copy", must_not_run)
+
+    record = exporter.step_sketchfab(READABLE_ID, MODEL_EXPORT)
+
+    assert record["enabled"] is True
+    assert record["published"] is False
+    assert "2024ann" in record["note"]
+    assert "skip_seasons" in record["note"]
+
+
+def test_a_season_not_in_skip_seasons_still_builds_normally(tmp_path, monkeypatch):
+    """2023ann is excluded, but READABLE_ID's own season (2024ann) is not, so the step must
+    still reach run_sketchfab_copy exactly as it would with skip_seasons empty."""
+    exporter = make_exporter(tmp_path, enabled=True, skip_seasons=["2023ann"])
+    captured = {}
+
+    def fake_run_sketchfab_copy(ms, doc, plan):
+        captured["ran"] = True
+        return {"published": False, "files": {}, "note": "stubbed"}
+    monkeypatch.setattr(sketchfab_copy_module, "run_sketchfab_copy", fake_run_sketchfab_copy)
+
+    exporter.step_sketchfab(READABLE_ID, MODEL_EXPORT)
+
+    assert captured.get("ran") is True
+
+
 def test_an_unanticipated_failure_inside_the_pipeline_is_still_only_a_note(tmp_path):
     """model_export carrying no "path" at all (a shape step_model never actually produces) makes
     sketchfab_copy.run_sketchfab_copy receive obj_path=None, which os.path.isfile raises a

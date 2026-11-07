@@ -70,6 +70,11 @@ voyager2:
   # on the survey, never a failed timepoint.
   sketchfab:
     enabled: false                     # true builds and (unless told not to) publishes a Sketchfab copy after colour correction; false (default) skips it with a note, never failing the chunk
+    # Lauren's ruling: these two survey seasons never reach Sketchfab, even with the step on; every
+    # other season does, 2025 annual and later included. Each token is a survey year immediately
+    # followed by its season (ann or _pbl, flyover.parse_readable_id's own shape), so the exclusion
+    # is decided year by year, never blanket across every year's annual or post-bleaching survey.
+    skip_seasons: [2023ann, 2024_pbl]
     max_faces: 1000000                 # the low-poly copy's face target; decimateModel is a verified no-op above the delivered model's own face count, so a small survey is never changed by this
     texture_size_px: 8192              # one UV page baked at this pixel size from the delivered, corrected texture pages
     max_upload_mb: 200                 # the Sketchfab Pro upload limit; a zip over this is rebuilt at a smaller face count, up to 3 tries, before the survey is refused with a reason

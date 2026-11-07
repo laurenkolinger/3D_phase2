@@ -47,6 +47,36 @@ def test_period_words_for_both_seasons():
     assert flyover.period_words(flyover.SurveyId("MRS", 1, 2025, "_pbl")) == "2025 Post bleaching"
 
 
+# -- sketchfab.skip_seasons: the token and the shared exclusion reason -----------------------------
+
+def test_season_token_joins_year_and_season_with_no_extra_separator():
+    assert flyover.season_token(flyover.SurveyId("MRS", 1, 2023, "ann")) == "2023ann"
+    assert flyover.season_token(flyover.SurveyId("MRS", 1, 2024, "_pbl")) == "2024_pbl"
+
+
+def test_skip_reason_names_the_excluded_token():
+    reason = flyover.skip_reason("MRS_T1_2023ann", ["2023ann", "2024_pbl"])
+    assert reason == "its season, 2023ann, is in sketchfab.skip_seasons"
+
+
+def test_skip_reason_is_none_for_a_season_not_listed():
+    assert flyover.skip_reason("MRS_T1_2025ann", ["2023ann", "2024_pbl"]) is None
+
+
+def test_skip_reason_excludes_by_year_not_by_season_alone():
+    """2023ann excludes only the 2023 annual survey; 2024's own annual survey, a different
+    year of the same season, is untouched (Lauren's ruling is year by year)."""
+    assert flyover.skip_reason("MRS_T1_2024ann", ["2023ann"]) is None
+
+
+def test_skip_reason_is_none_for_an_empty_skip_list():
+    assert flyover.skip_reason("MRS_T1_2023ann", []) is None
+
+
+def test_skip_reason_is_none_for_text_that_is_not_a_readable_id():
+    assert flyover.skip_reason("not a readable id", ["2023ann"]) is None
+
+
 # -- the site table and its fallback --------------------------------------------------------------
 
 def test_read_site_names_reads_the_platform_s_two_columns(tmp_path):

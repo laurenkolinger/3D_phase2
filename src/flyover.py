@@ -195,6 +195,40 @@ def parse_readable_id(readable_id: str) -> Optional[SurveyId]:
                     year=int(found.group("year")), season_token=found.group("season"))
 
 
+def season_token(parsed: SurveyId) -> str:
+    """The exact token sketchfab.skip_seasons lists for a survey: its year immediately followed
+    by its season token, for example "2023ann" or "2024_pbl". The year is part of the token
+    because Lauren's own exclusion ruling is made year by year, never by season alone.
+
+    Example:
+        >>> season_token(SurveyId("MRS", 1, 2024, "_pbl"))
+        '2024_pbl'
+    """
+    return f"{parsed.year}{parsed.season_token}"
+
+
+def skip_reason(readable_id: str, skip_seasons) -> Optional[str]:
+    """None when readable_id's season is not in `skip_seasons`; otherwise the plain reason a
+    caller can fold into its own note or refusal, naming the excluded token. Shared by
+    step2_export.py's step_sketchfab (a note, never a failure) and tools/sketchfab_publish.py's
+    process_survey (a refusal unless --force), so the wording stays identical between the
+    automatic and the retroactive path.
+
+    Example:
+        >>> skip_reason("MRS_T1_2023ann", ["2023ann", "2024_pbl"])
+        'its season, 2023ann, is in sketchfab.skip_seasons'
+        >>> skip_reason("MRS_T1_2025ann", ["2023ann", "2024_pbl"]) is None
+        True
+    """
+    parsed = parse_readable_id(readable_id)
+    if parsed is None:
+        return None
+    token = season_token(parsed)
+    if token not in skip_seasons:
+        return None
+    return f"its season, {token}, is in sketchfab.skip_seasons"
+
+
 def period_words(parsed: SurveyId) -> str:
     """The survey's TCRMP period in words.
 

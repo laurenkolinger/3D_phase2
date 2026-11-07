@@ -60,6 +60,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import events  # noqa: E402
+import flyover  # noqa: E402
 import markers_out  # noqa: E402
 import measures  # noqa: E402
 import preview  # noqa: E402
@@ -998,9 +999,16 @@ class Exporter:
                 retroactive path has both, from the registry directly).
 
         Returns:
-            sketchfab_copy.run_sketchfab_copy's own result dict (see its docstring).
+            sketchfab_copy.run_sketchfab_copy's own result dict (see its docstring), or the
+            identical shape from sketchfab_copy.skipped_result when readable_id's season is one
+            of sketchfab.skip_seasons (Lauren's ruling: excluded by year, never by season alone;
+            see flyover.skip_reason), built and published without ever reaching that function.
         """
         settings = self.params["sketchfab"]
+        excluded = flyover.skip_reason(readable_id, settings.get("skip_seasons", []))
+        if excluded:
+            return sketchfab_copy.skipped_result(
+                settings, f"the Sketchfab copy of {readable_id} was skipped: {excluded}")
         scan = scan or {}
         length_m, width_m = sketchfab_metadata.coverage_length_and_width(scan.get("scan_extent"))
         title = sketchfab_metadata.build_title(readable_id, {})

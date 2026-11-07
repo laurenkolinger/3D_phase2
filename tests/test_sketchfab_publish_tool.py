@@ -403,6 +403,85 @@ def test_the_ssh_identity_env_override_reaches_the_command(tmp_path, monkeypatch
     assert "/custom/identity" in " ".join(captured["command"])
 
 
+# -- _remove_fetched_model_copy: disk space, once the last reader is done ------------------------
+
+def _logger(lines: list):
+    """A process_survey-shaped `log` callable that only records what it was told."""
+    def log(message: str) -> None:
+        lines.append(message)
+    return log
+
+
+def test_removes_the_fetched_copy_when_model_folder_is_exactly_out_fetched_model(tmp_path):
+    out = tmp_path / "out" / READABLE_ID
+    fetched = out / sp.FETCHED_MODEL_DIRNAME
+    fetched.mkdir(parents=True)
+    (fetched / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    lines = []
+
+    sp._remove_fetched_model_copy(fetched, out, _logger(lines))
+
+    assert not fetched.exists()
+    assert any("removed" in line for line in lines)
+
+
+def test_never_removes_a_stage_copy_or_any_other_local_folder(tmp_path):
+    """model_folder here is a stage-shaped path, not out/_fetched_model/; a model folder that
+    happens to share no structure with the fetched-copy path must never be touched."""
+    out = tmp_path / "out" / READABLE_ID
+    out.mkdir(parents=True)
+    stage_copy = tmp_path / "voyager2_stage" / "batch_v2_1" / "turn001" / "MRS_T1_3doutput" / "models" / READABLE_ID
+    stage_copy.mkdir(parents=True)
+    lines = []
+
+    sp._remove_fetched_model_copy(stage_copy, out, _logger(lines))
+
+    assert stage_copy.is_dir()
+    assert lines == []
+
+
+def test_is_a_no_op_when_there_is_no_fetched_copy_to_remove(tmp_path):
+    out = tmp_path / "out" / READABLE_ID
+    out.mkdir(parents=True)
+    lines = []
+
+    sp._remove_fetched_model_copy(out / sp.FETCHED_MODEL_DIRNAME, out, _logger(lines))
+
+    assert lines == []
+
+
+def test_a_removal_that_fails_is_logged_not_raised(tmp_path, monkeypatch):
+    out = tmp_path / "out" / READABLE_ID
+    fetched = out / sp.FETCHED_MODEL_DIRNAME
+    fetched.mkdir(parents=True)
+    lines = []
+
+    def fail(_path):
+        raise OSError("permission denied (simulated)")
+    monkeypatch.setattr(sp.shutil, "rmtree", fail)
+
+    sp._remove_fetched_model_copy(fetched, out, _logger(lines))
+
+    assert fetched.is_dir()  # still there: the failed removal left it exactly as it was
+    assert any("could not remove" in line for line in lines)
+
+
+def test_never_removes_anything_outside_the_tool_s_own_output_root(tmp_path):
+    """A `model_folder` that coincidentally ends in _fetched_model but sits outside `out`
+    entirely (not a shape resolve_model_folder ever produces, but defensive) is left alone:
+    the equality check compares the whole path, not only the trailing folder name."""
+    out = tmp_path / "out" / READABLE_ID
+    out.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere" / sp.FETCHED_MODEL_DIRNAME
+    elsewhere.mkdir(parents=True)
+    lines = []
+
+    sp._remove_fetched_model_copy(elsewhere, out, _logger(lines))
+
+    assert elsewhere.is_dir()
+    assert lines == []
+
+
 # -- read_sketchfab_token -----------------------------------------------------------------------------
 
 def test_read_sketchfab_token_reads_the_named_entry(tmp_path, monkeypatch):
@@ -499,6 +578,136 @@ def test_force_republishes_an_already_published_survey(tmp_path, monkeypatch):
 
     assert record["status"] == "published"
     assert registry_client.fact_value(READABLE_ID, "sketchfab_url") == "https://sketchfab.com/3d-models/new"
+
+
+# -- sketchfab.skip_seasons: refused unless --force ------------------------------------------------
+
+def test_an_excluded_season_is_refused_before_resolving_the_model_folder(tmp_path, monkeypatch):
+    """READABLE_ID (fake_project.IDS[0]) is MRS_T1_2023ann, exactly the token named here; an
+    empty output_location would otherwise be refused for that reason instead (see
+    test_a_missing_model_folder_is_refused), so seeing the season reason here proves the
+    exclusion is checked first, before resolve_model_folder is ever reached."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    settings = dict(SETTINGS, skip_seasons=["2023ann"])
+
+    def must_not_run(*_a, **_k):
+        raise AssertionError("Metashape must not run for a season sketchfab.skip_seasons excludes")
+
+    record = sp.process_survey(_row(""), settings, tmp_path / "out", force=False, dry_run=False,
+                               timeout_s=60, run=must_not_run)
+
+    assert record["status"] == "refused"
+    assert "2023ann" in record["reason"]
+    assert "skip_seasons" in record["reason"]
+
+
+def test_force_publishes_a_survey_whose_season_is_excluded(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    settings = dict(SETTINGS, skip_seasons=["2023ann"])
+    outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/forced",
+              "sketchfab_uid": "forced", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+              "faces": 500, "texture_px": 64, "colour_check": {"passed": True}}
+
+    record = sp.process_survey(_with_model_folder(tmp_path), settings, tmp_path / "out", force=True,
+                               dry_run=False, timeout_s=60, run=_stub_metashape_run(outcome))
+
+    assert record["status"] == "published"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_url") == "https://sketchfab.com/3d-models/forced"
+
+
+def test_a_season_not_listed_in_skip_seasons_is_never_refused_for_it(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    settings = dict(SETTINGS, skip_seasons=["2099ann"])  # not MRS_T1_2023ann's own token
+    outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/ok", "sketchfab_uid": "ok",
+              "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00", "faces": 500, "texture_px": 64,
+              "colour_check": {"passed": True}}
+
+    record = sp.process_survey(_with_model_folder(tmp_path), settings, tmp_path / "out", force=False,
+                               dry_run=False, timeout_s=60, run=_stub_metashape_run(outcome))
+
+    assert record["status"] == "published"
+
+
+# -- disk space: the fetched model copy, once a verified publish means nothing reads it again ------
+
+def test_a_verified_publish_removes_the_shelf_fetched_copy(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    out_root = tmp_path / "out"
+
+    def fake_ssh_run(command, **kwargs):
+        dest = Path(command[-1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    row = _row("146.226.147.140:/volume6/driver_deposits/MRS_T1_3doutput")
+    outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/shelf",
+              "sketchfab_uid": "shelf", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+              "faces": 500, "texture_px": 64, "colour_check": {"passed": True}}
+
+    record = sp.process_survey(row, SETTINGS, out_root, force=False, dry_run=False, timeout_s=60,
+                               run=_stub_metashape_run(outcome), ssh_run=fake_ssh_run)
+
+    assert record["status"] == "published"
+    assert not (out_root / READABLE_ID / sp.FETCHED_MODEL_DIRNAME).exists()
+    # The small result and log files stay; they are siblings of _fetched_model/, never inside it.
+    assert (out_root / READABLE_ID / sp.RESULT_NAME).is_file()
+    assert (out_root / READABLE_ID / sp.LOG_NAME).is_file()
+
+
+def test_a_publish_whose_link_is_still_pending_keeps_the_fetched_copy(tmp_path, monkeypatch):
+    """The cleanup is gated on a verified publish (the link recorded); a lookup failure leaves
+    sketchfab_url empty, so the copy must still be there for a later --resolve-links or retry."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    out_root = tmp_path / "out"
+
+    def fake_ssh_run(command, **kwargs):
+        dest = Path(command[-1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def refuse(token, title, **kwargs):
+        raise sketchfab_copy.SketchfabCopyError("no Sketchfab model named 'x' was found")
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", refuse)
+
+    row = _row("146.226.147.140:/volume6/driver_deposits/MRS_T1_3doutput")
+    record = sp.process_survey(row, SETTINGS, out_root, force=False, dry_run=False, timeout_s=60,
+                               run=_stub_metashape_run(_realistic_publish_outcome()), ssh_run=fake_ssh_run)
+
+    assert record["status"] == "published"
+    assert record["sketchfab_url"] is None
+    assert (out_root / READABLE_ID / sp.FETCHED_MODEL_DIRNAME / f"{READABLE_ID}.obj").is_file()
+
+
+def test_a_verified_publish_from_a_stage_copy_never_removes_the_stage(tmp_path, monkeypatch):
+    """resolve_model_folder found this survey on the Voyager 2 stage, not fetched from the
+    Shelf; a verified publish must still leave that stage folder exactly as it was."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    stage_root = tmp_path / "voyager2_stage"
+    model_dir = stage_root / "batch_v2_1" / "turn001" / "MRS_T1_3doutput" / "models" / READABLE_ID
+    model_dir.mkdir(parents=True)
+    (model_dir / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    _write_step2_result(model_dir, READABLE_ID, complete=True)
+    outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/stage",
+              "sketchfab_uid": "stage", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+              "faces": 500, "texture_px": 64, "colour_check": {"passed": True}}
+    row = dict(_row("146.226.147.140:/volume6/driver_deposits/MRS_T1_3doutput"), site="MRS", transect="T1")
+
+    record = sp.process_survey(row, SETTINGS, tmp_path / "out", force=False, dry_run=False, timeout_s=60,
+                               run=_stub_metashape_run(outcome), stage_root=stage_root,
+                               ssh_run=lambda *a, **k: (_ for _ in ()).throw(
+                                   AssertionError("the verified stage copy must be used; no Shelf fetch")))
+
+    assert record["status"] == "published"
+    assert model_dir.is_dir()
+    assert (model_dir / f"{READABLE_ID}.obj").is_file()
 
 
 def test_a_missing_model_folder_is_refused(tmp_path, monkeypatch):

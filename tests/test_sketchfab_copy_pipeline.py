@@ -102,6 +102,26 @@ def test_switched_off_touches_no_chunk_and_returns_a_note(tmp_path):
     assert doc.chunks == []
 
 
+# -- skipped_result: the shape a caller that skips before run_sketchfab_copy returns -------------
+
+def test_skipped_result_carries_the_note_enabled_and_texture_target():
+    result = sc.skipped_result(base_settings(texture_size_px=4096), "excluded for a test")
+    assert result["enabled"] is True
+    assert result["published"] is False
+    assert result["note"] == "excluded for a test"
+    assert result["texture_px"] == 4096
+
+
+def test_skipped_result_matches_run_sketchfab_copy_s_own_shape():
+    """Same keys as a real run_sketchfab_copy outcome (its own docstring), so a caller that
+    forwards either one is never surprised by a missing key."""
+    skipped = sc.skipped_result(base_settings(), "excluded for a test")
+    built = sc.run_sketchfab_copy(fake_ms, fake_ms.Document(),
+                                  base_plan(str(Path(__file__)), "/does/not/matter",
+                                           settings=base_settings(enabled=False)))
+    assert set(skipped.keys()) == set(built.keys())
+
+
 # -- a missing delivered OBJ is a note, not a crash -----------------------------------------------
 
 def test_a_missing_obj_is_a_note(tmp_path):

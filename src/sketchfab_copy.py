@@ -955,6 +955,27 @@ def redact_token(text: str, token: Optional[str]) -> str:
     return text.replace(token, SKETCHFAB_TOKEN_REDACTED)
 
 
+def skipped_result(settings: dict, note: str) -> dict:
+    """The result shape run_sketchfab_copy always returns, for a caller that must skip a survey
+    before run_sketchfab_copy is even called (step_sketchfab's own season exclusion,
+    sketchfab.skip_seasons): every field false, empty or None except "enabled" (true; the
+    feature itself is switched on for this run) and "texture_px" (settings's own target, so a
+    result that was never attempted still names what would have been asked for), with `note`
+    explaining why.
+
+    Parameters:
+        settings: the validated sketchfab: block (params.py), read only for texture_size_px.
+        note: the reason shown on the chunk's own notes and the atlas; never blank.
+
+    Returns:
+        The same keys run_sketchfab_copy's own result dict carries (see its docstring).
+    """
+    return {"enabled": True, "published": False, "note": note, "error": None, "files": {},
+            "faces": None, "texture_px": settings.get("texture_size_px"), "colour_check": None,
+            "zip_path": None, "zip_bytes": None, "retries": 0, "sketchfab_uid": None,
+            "sketchfab_url": None, "sketchfab_uploaded_at": None, "sketchfab_title": None}
+
+
 def run_sketchfab_copy(ms, doc, plan: dict) -> dict:
     """Build and (unless told not to) publish one survey's Sketchfab copy.
 

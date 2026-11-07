@@ -24,21 +24,28 @@ Purpose: The retroactive Sketchfab copy tool, for a survey Voyager 2
 Inputs: --readable-id (repeatable; without it, every Voyager 2 survey the
     registry marks step2_status complete, or, with --resolve-links, every
     survey with a pending link), --force (publish again even if already
-    published), --dry-run (build and check only; never reads the keyring
+    published, and publish a survey whose season sketchfab.skip_seasons
+    excludes), --dry-run (build and check only; never reads the keyring
     or uploads), --resolve-links (look up and record the link for a survey
     already published whose sketchfab_url is still empty; no Metashape
     run), --params-file (a voyagerparams version file for its sketchfab:
-    block), --timeout-s.
+    block, including skip_seasons), --timeout-s.
 Outputs: <sketchfab output root>/<readable_id>/ (sketchfab_plan.json,
     sketchfab_result.json, metashape.log, publish.log, and, on success,
     the OBJ, MTL, JPEG and zip sketchfab_copy.py writes); a real publish's
-    sketchfab_* facts in the row's voyager2 registry section. Exit 0 when
-    every survey published, was skipped, or was only built (--dry-run); 1
-    when any survey failed or was refused; 3 when the whole run is refused
-    before anything started (a bad --params-file, or the registry rows
-    cannot be read). Every action is logged to the console and to
-    publish.log, each line signed LO: this is an operator tool, run by
-    Lauren or on her behalf, never silently.
+    sketchfab_* facts in the row's voyager2 registry section. A verified
+    publish (the link recorded) also removes that survey's own
+    _fetched_model/ under its output folder, the Shelf-fetched copy
+    resolve_model_folder pulled to build from, since nothing reads it
+    again; the small result and log files and the zip are never touched,
+    and neither is a copy still on the Voyager 2 stage. Exit 0 when every
+    survey published, was skipped, or was only built (--dry-run); 1 when
+    any survey failed or was refused (including a season
+    sketchfab.skip_seasons excludes, without --force); 3 when the whole
+    run is refused before anything started (a bad --params-file, or the
+    registry rows cannot be read). Every action is logged to the console
+    and to publish.log, each line signed LO: this is an operator tool, run
+    by Lauren or on her behalf, never silently.
 Environment: needs Metashape Pro (detected the same way run_phase2.py
     does, skipped entirely by --resolve-links) and, when publishing or
     resolving a link, an entry in the VICARIUS keyring (sketchfab.keyring_entry,
@@ -347,6 +354,38 @@ def title_and_description(row: dict, readable_id: str, settings: dict, site_name
     return sketchfab_metadata.build_title(readable_id, site_names), description
 
 
+def _remove_fetched_model_copy(model_folder: Path, out: Path, log) -> None:
+    """Delete the Shelf-fetched copy at out/_fetched_model/, once a verified publish (the link
+    recorded) means nothing will read it again: fetch_model_folder_from_shelf is the only writer
+    of that folder, and resolve_model_folder never reuses it past this survey's own run.
+
+    A no-op, never an error, for every other model_folder: the Voyager 2 stage copy
+    (find_on_voyager2_stage, under voyager2_stage) is never touched, and neither is a plain
+    local folder outside this tool's own output root; only the exact fetched-copy path this
+    survey's own out/ folder owns is ever a candidate.
+
+    Parameters:
+        model_folder: resolve_model_folder's own return value for this survey.
+        out: this survey's own folder under the tool's output root (output_root/readable_id);
+            the small sketchfab_result.json, publish.log, metashape.log and the zip sit directly
+            under it, siblings of _fetched_model/, and are never touched by this function.
+        log: process_survey's own per-survey logger, signed LO.
+
+    Raises:
+        Nothing: a removal that fails (a permission error, a file still open) is logged and
+        left for a later run; the survey already published, and must not be reported as failed
+        over a disk-space cleanup that did not finish.
+    """
+    fetched_dir = out / FETCHED_MODEL_DIRNAME
+    if model_folder != fetched_dir or not fetched_dir.is_dir():
+        return
+    try:
+        shutil.rmtree(fetched_dir)
+        log(f"removed the fetched model copy at {fetched_dir}: this publish was its last reader")
+    except OSError as exc:
+        log(f"could not remove the fetched model copy at {fetched_dir}: {exc}")
+
+
 def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dry_run: bool,
                    timeout_s: float, site_names: Optional[dict] = None,
                    reference_angle: Optional[tuple] = None, ssh_run=None, run=None,
@@ -398,6 +437,14 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
         holding = registry_client.real_turn_holding([readable_id])
         if holding:
             raise ToolRefusal(f"{readable_id}: {holding}; wait until that turn finishes")
+        if not force:
+            # Lauren's ruling: 2023ann and 2024_pbl never reach Sketchfab, every other season
+            # does; flyover.skip_reason is the one place that token is built and checked, shared
+            # with step2_export.py's own automatic step_sketchfab so the two paths never drift.
+            # --force overrides this exactly like the already-published skip just below.
+            excluded = flyover.skip_reason(readable_id, settings.get("skip_seasons", []))
+            if excluded:
+                raise ToolRefusal(f"{readable_id}: {excluded}; rerun with --force to publish it anyway")
         if not force:
             # Review D4: an upload whose link lookup never resolved still has sketchfab_uploaded_at
             # recorded, so the skip check honours that fact too, not only sketchfab_url, or a
@@ -499,6 +546,11 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
             record["status"] = "published"
             record["sketchfab_url"] = outcome.get("sketchfab_url")
             log(f"published: {outcome.get('sketchfab_url') or '(link pending)'}")
+            if outcome.get("sketchfab_url"):
+                # A verified publish (the link recorded): this survey's only reader of the
+                # fetched model copy is done with it. A link still pending keeps it, in case a
+                # later --resolve-links or a retry needs the OBJ again.
+                _remove_fetched_model_copy(model_folder, out, log)
         else:
             record["status"] = "dry_run" if dry_run else "built_not_published"
             log(outcome.get("note") or "built; not published")
@@ -693,7 +745,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "survey the registry marks step2_status complete, or, with --resolve-links, "
                              "every survey with a pending link")
     parser.add_argument("--force", action="store_true", help="publish again even if the registry already "
-                                                              "records a sketchfab_url for this survey")
+                                                              "records a sketchfab_url for this survey, or "
+                                                              "if its season is one sketchfab.skip_seasons "
+                                                              "excludes")
     parser.add_argument("--dry-run", action="store_true", help="build and run the colour check only; "
                                                                 "never reads the keyring or uploads anything")
     parser.add_argument("--resolve-links", action="store_true",

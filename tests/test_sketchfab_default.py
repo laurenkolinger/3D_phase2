@@ -38,11 +38,40 @@ def test_module_defaults_default_values():
     assert sketchfab["tags"] == ["TCRMP", "coral reef", "3D model"]
 
 
+def test_module_defaults_exclude_2023_annual_and_2024_post_bleaching():
+    """Lauren's ruling: these two seasons never reach Sketchfab; every other season, 2025
+    annual and later included, is untouched by the default list."""
+    assert params.load()[0]["sketchfab"]["skip_seasons"] == ["2023ann", "2024_pbl"]
+
+
 def test_a_version_file_can_switch_the_sketchfab_copy_on(tmp_path):
     version = write_version(tmp_path, "voyager2:\n  sketchfab:\n    enabled: true\n")
     values, _version = params.load(version)
     assert values["sketchfab"]["enabled"] is True
     assert values["sketchfab"]["max_faces"] == params.load()[0]["sketchfab"]["max_faces"]  # unchanged
+
+
+def test_a_version_file_can_change_the_skip_seasons_list(tmp_path):
+    version = write_version(tmp_path, "voyager2:\n  sketchfab:\n    skip_seasons: [2025ann]\n")
+    values, _version = params.load(version)
+    assert values["sketchfab"]["skip_seasons"] == ["2025ann"]
+
+
+def test_an_empty_skip_seasons_list_is_allowed(tmp_path):
+    version = write_version(tmp_path, "voyager2:\n  sketchfab:\n    skip_seasons: []\n")
+    values, _version = params.load(version)
+    assert values["sketchfab"]["skip_seasons"] == []
+
+
+@pytest.mark.parametrize("body", ["sketchfab:\n    skip_seasons: 2023ann\n",
+                                  "sketchfab:\n    skip_seasons:\n      - 2023ann\n      - 23ann\n",
+                                  "sketchfab:\n    skip_seasons:\n      - 2023_ann\n",
+                                  "sketchfab:\n    skip_seasons:\n      - 2023\n",
+                                  "sketchfab:\n    skip_seasons:\n      - 7\n"])
+def test_skip_seasons_must_be_a_list_of_year_plus_season_tokens(tmp_path, body):
+    version = write_version(tmp_path, "voyager2:\n  " + body)
+    with pytest.raises(params.ParamsError, match="sketchfab.skip_seasons"):
+        params.load(version)
 
 
 @pytest.mark.parametrize("field,bad", [("max_faces", 0), ("max_faces", 500), ("max_faces", 50_000_000),

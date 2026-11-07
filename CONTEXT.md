@@ -34,6 +34,10 @@ _Avoid_: thumbnail, quicklook
 `flyover/<id>_flyover.mp4`: a looping 1920 by 1080 video of a timepoint's delivered orthomosaic, decimated and read with rasterio, that starts on the whole survey, glides along the transect's long axis at a closer zoom, and returns to the whole view at the start pose, with a label bar on every frame (site, transect, survey date, the TCRMP period in words, a scale bar). Switched off by default (`flyover.enabled`) until Lauren approves the trial look; a failure is a note, never a failed timepoint. `docs/adr/0005` records why this is a 2D pan and zoom, not a 3D render of the mesh.
 _Avoid_: preview video, render, animation
 
+**Sketchfab copy**:
+`sketchfab/<id>/<id>_sketchfab.zip`: a decimated, re-textured copy of a timepoint's delivered, colour-corrected model, built with Metashape's own Python API (never Blender, `docs/adr/0007`) in a temporary chunk: model A is the delivered OBJ, model B is a decimated copy of A whose new UV page is textured by baking A's own corrected pixels, never the photos (a build from the photos would undo the colour correction). The colour check compares B's exported texture against A's delivered pages before anything is zipped or published; a failed check, like every other failure of this step, is a note, never a failed timepoint. Switched off by default (`sketchfab.enabled`) until Lauren adds the Sketchfab API token to the keyring; `tools/sketchfab_publish.py` is the retroactive tool for a survey Voyager 2 already finished.
+_Avoid_: web model, low-poly export, Sketchfab upload (the file and the upload are the same step)
+
 **Voyager 2 settings**:
 `voyager2_settings.yaml` at the top of the output folder: the run, the parameter version it used (a voyagerparams `voyager2` version such as v1.0.0, or `module-defaults`), the file the parameters came from, the limits, the compute, and the whole `voyager2:` parameter set, which loads back as a version file. Voyager 1's `analysis_params.yaml` sits beside it unchanged.
 _Avoid_: params copy, analysis params (that is Voyager 1's file)

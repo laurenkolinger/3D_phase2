@@ -21,6 +21,7 @@ import shutil
 import yaml
 
 import measures
+import sketchfab_copy
 from fileio import atomic_write_text, sha256_of
 
 RESULTS_SUBDIR = os.path.join("logs", "step2_results")
@@ -263,6 +264,13 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
         "tone_median": before.get("median") if before else None,
         "tone_high": before.get("high") if before else None,
     })
+    # Review D1: the sketchfab_* facts are added only when the step actually ran this turn (the
+    # key is present in result["steps"] only then, the outer guard in run_chunk's own call site
+    # already keeps it out entirely while sketchfab.enabled is false), so a turn with the step off
+    # never adds or blanks a single sketchfab_* fact; sketchfab_copy.registry_facts further keeps
+    # a pending link lookup from ever blanking an earlier publish's resolved one.
+    if "sketchfab" in result.get("steps", {}):
+        facts.update(sketchfab_copy.registry_facts(_step(result, "sketchfab")))
     # Additive coverage facts (survey-4 T20261104-170423, data part): no new measurement, only a
     # plainer name and a derived span the atlas can show without a reader having to parse
     # scan_extent or know which of its six numbers is which.
@@ -282,7 +290,8 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
         links["psx"] = run["facts"]["psx"]
     units = {k: "count" for k in ("scale_bars", "mesh_triangles", "scan_texture_pages", "align_markers_matched",
                                   "ortho_width_px", "ortho_height_px", "dem_width_px", "dem_height_px",
-                                  "markers_exported", "markers_in_ortho")}
+                                  "markers_exported", "markers_in_ortho", "sketchfab_faces",
+                                  "sketchfab_texture_px")}
     units.update({k: "GB" for k in ("dem_gb", "ortho_gb", "models_gb", "psx_gb")})
     units.update({k: "s" for k in ("dem_export_seconds", "ortho_seconds", "model_export_seconds",
                                    "psx_save_seconds")})

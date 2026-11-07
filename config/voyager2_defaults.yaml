@@ -59,6 +59,24 @@ voyager2:
     enabled: false                     # true renders flyover/<readable_id>_flyover.mp4 after the preview step; false (default) skips it with a note, never failing the chunk
     interpreter: /home/bizon/anaconda3/envs/vicarius-tagfab/bin/python  # has rasterio, numpy and Pillow; a run logs a note and skips rendering if this is not installed
     timeout_s: 600                     # longest the rendering subprocess may run for one survey before the survey's flyover is skipped with a note (10 minutes; never fails the chunk)
+  # Lauren's ruling: a Sketchfab-ready copy of the delivered, colour-corrected model, built inside
+  # Metashape's own Python API, never Blender (src/sketchfab_copy.py): a decimated, re-textured copy
+  # of the delivered OBJ, its texture baked from the delivered pages (never the photos, which would
+  # undo the correction), checked against those pages before anything is zipped or published. Default
+  # false until Lauren adds the Sketchfab token to the keyring; a failure of any kind is a note on the
+  # survey, never a failed timepoint.
+  sketchfab:
+    enabled: false                     # true builds and (unless told not to) publishes a Sketchfab copy after colour correction; false (default) skips it with a note, never failing the chunk
+    max_faces: 1000000                 # the low-poly copy's face target; decimateModel is a verified no-op above the delivered model's own face count, so a small survey is never changed by this
+    texture_size_px: 8192              # one UV page baked at this pixel size from the delivered, corrected texture pages
+    max_upload_mb: 200                 # the Sketchfab Pro upload limit; a zip over this is rebuilt at a smaller face count, up to 3 tries, before the survey is refused with a reason
+    is_private: true                   # true (default) keeps the upload visible only to the account that owns the token; false makes it public on Sketchfab
+    is_draft: false                    # true marks the upload a draft on Sketchfab, visible only to the account, before anyone there chooses to publish it
+    keyring_entry: sketchfab_api_key   # the VICARIUS keyring entry (Admin, Open the keyring) this step reads the Sketchfab API token from by name; the token itself is never stored here
+    tags:                              # Sketchfab tags attached to every upload, joined with a space
+      - TCRMP
+      - coral reef
+      - 3D model
   psx:
     save: true                       # write the Voyager 2 psx into psx/ of the output folder
     keep_ortho_and_dem: false        # true keeps every orthomosaic and DEM asset in the saved psx (939 GB for MRS_T1)

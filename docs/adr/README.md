@@ -13,6 +13,8 @@ This folder holds the architecture decision records (ADRs) for the `3D_phase2` m
 | [0003](0003-the-voyager2-psx-leaves-out-the-rasters.md) | The Voyager 2 psx leaves out the orthomosaic and DEM assets by default | accepted |
 | [0004](0004-each-survey-on-its-own-extent.md) | Each survey is exported on its own extent at its own resolution, with no shared frame | accepted |
 | [0005](0005-flyover-is-a-2d-pan-and-zoom-not-a-blender-render.md) | The flyover video is a 2D pan and zoom over the orthomosaic, not a Blender render of the mesh | accepted |
+| [0006](0006-the-working-copy-never-keeps-an-internal-orthomosaic.md) | The working copy never keeps an internal orthomosaic | accepted |
+| [0007](0007-sketchfab-copy-uses-metashape-not-blender.md) | The Sketchfab copy is built with Metashape's own Python API, not Blender | accepted |
 
 ## Numbering
 

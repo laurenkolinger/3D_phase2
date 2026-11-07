@@ -1,0 +1,434 @@
+"""
+Module: tests/test_sketchfab_publish_tool.py
+Purpose: tools/sketchfab_publish.py, the retroactive tool: resolving a
+    survey's model folder (already local, or fetched from the Shelf),
+    the Shelf-fetch command shape, reading the token from the keyring,
+    skip-unless-force, and the orchestration of one batch against a real
+    scratch copy of the 3D registry (tests/fake_project.py), never the
+    live one, with every Metashape call stubbed (no Metashape, real or
+    fake, is started by this suite).
+Inputs: tests/fake_project.py's World, under pytest's tmp_path.
+Outputs: none outside tmp_path.
+Environment: runs under the default test Python
+    (/mnt/rip/vicarius_drive/vicarius_ui_os/.venv/bin/python).
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+CLONE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CLONE / "src"))
+sys.path.insert(0, str(CLONE / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import fake_project  # noqa: E402
+import registry_client  # noqa: E402
+import sketchfab_copy  # noqa: E402
+import sketchfab_publish as sp  # noqa: E402
+
+READABLE_ID = fake_project.IDS[0]
+SETTINGS = {"enabled": True, "max_faces": 1000, "texture_size_px": 64, "max_upload_mb": 200,
+           "is_private": True, "is_draft": False, "keyring_entry": "sketchfab_api_key", "tags": ["TCRMP"]}
+
+
+@pytest.fixture(autouse=True)
+def _default_keyring(tmp_path, monkeypatch):
+    """Every test gets a working scratch keyring, so none of them ever reads the real, shared,
+    machine-wide one at ~/.config/vicarius/keyring.yaml; a test that cares about keyring
+    behaviour itself (a missing entry, no file at all) overrides this env var afterward."""
+    keyring_file = tmp_path / "default_keyring.yaml"
+    keyring_file.write_text("secrets:\n  sketchfab_api_key: test-default-token-not-real\n", encoding="utf-8")
+    monkeypatch.setenv("VICARIUS_KEYRING", str(keyring_file))
+
+
+# -- sketchfab_output_root ---------------------------------------------------------------------------
+
+def test_output_root_follows_the_sketchfab_output_root_override(monkeypatch, tmp_path):
+    monkeypatch.setenv(sp.SKETCHFAB_OUTPUT_ENV, str(tmp_path / "custom"))
+    assert sp.sketchfab_output_root() == tmp_path / "custom"
+
+
+def test_output_root_defaults_to_a_sibling_of_the_voyager2_stage(tmp_path, monkeypatch):
+    monkeypatch.delenv(sp.SKETCHFAB_OUTPUT_ENV, raising=False)
+    monkeypatch.setenv("VOYAGER2_STAGE_ROOT", str(tmp_path / "driver_staging" / "voyager2_stage"))
+    assert sp.sketchfab_output_root() == tmp_path / "driver_staging" / "sketchfab"
+
+
+# -- requested_ids ------------------------------------------------------------------------------------
+
+def test_requested_ids_flattens_repeats_and_commas():
+    assert sp.requested_ids(["A,B", " C ", "D,,E"]) == ["A", "B", "C", "D", "E"]
+
+
+def test_requested_ids_of_nothing_is_empty():
+    assert sp.requested_ids([]) == []
+
+
+# -- resolve_model_folder -----------------------------------------------------------------------------
+
+def test_resolve_model_folder_uses_an_existing_local_folder(tmp_path):
+    local_output = tmp_path / "MRS_T1_3doutput"
+    model_dir = local_output / "models" / READABLE_ID
+    model_dir.mkdir(parents=True)
+    row = {"output_location": str(local_output)}
+
+    found = sp.resolve_model_folder(row, READABLE_ID, tmp_path / "fetch_root")
+
+    assert found == model_dir
+
+
+def test_resolve_model_folder_with_no_output_location_is_refused():
+    with pytest.raises(sp.ToolRefusal, match="output_location"):
+        sp.resolve_model_folder({"output_location": ""}, READABLE_ID, Path("/tmp/x"))
+
+
+def test_resolve_model_folder_local_but_missing_and_no_shelf_path_is_refused(tmp_path):
+    row = {"output_location": str(tmp_path / "nowhere")}
+    with pytest.raises(sp.ToolRefusal, match="not on local staging"):
+        sp.resolve_model_folder(row, READABLE_ID, tmp_path / "fetch_root")
+
+
+def test_resolve_model_folder_fetches_from_the_shelf_when_output_location_is_remote(tmp_path):
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        # Simulate rsync having populated the destination (the last argument, a folder with a
+        # trailing separator) with the delivered files.
+        dest = Path(command[-1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    row = {"output_location": f"146.226.147.140:/volume6/driver_deposits/MRS_T1_3doutput"}
+    found = sp.resolve_model_folder(row, READABLE_ID, tmp_path / "fetch_root", ssh_run=fake_run)
+
+    assert (found / f"{READABLE_ID}.obj").is_file()
+    assert "146.226.147.140" in " ".join(captured["command"])
+    assert "models/" + READABLE_ID in " ".join(captured["command"])
+
+
+def test_resolve_model_folder_does_not_fetch_twice(tmp_path):
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        dest = Path(command[-1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    row = {"output_location": "host:/path/MRS_T1_3doutput"}
+    fetch_root = tmp_path / "fetch_root"
+    sp.resolve_model_folder(row, READABLE_ID, fetch_root, ssh_run=fake_run)
+    sp.resolve_model_folder(row, READABLE_ID, fetch_root, ssh_run=fake_run)
+
+    assert len(calls) == 1
+
+
+# -- fetch_model_folder_from_shelf: the rsync command shape -------------------------------------------
+
+def test_the_rsync_command_is_read_only_and_names_the_right_remote_path(tmp_path):
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    sp.fetch_model_folder_from_shelf("1.2.3.4", "/volume/out", READABLE_ID, tmp_path / "dest", run=fake_run)
+
+    command = captured["command"]
+    assert command[0] == "rsync"
+    assert f"driver_svc@1.2.3.4:/volume/out/models/{READABLE_ID}/" in command
+    assert str(tmp_path / "dest") + "/" in command[-1]
+    assert "--delete" not in command  # never removes anything on the local side
+
+
+def test_a_non_zero_rsync_exit_is_refused(tmp_path):
+    def fake_run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 23, "", "connection reset")
+
+    with pytest.raises(sp.ToolRefusal, match="rsync exit"):
+        sp.fetch_model_folder_from_shelf("1.2.3.4", "/volume/out", READABLE_ID, tmp_path / "dest", run=fake_run)
+
+
+def test_rsync_that_cannot_start_is_refused(tmp_path):
+    def fake_run(command, **kwargs):
+        raise OSError("rsync not found")
+
+    with pytest.raises(sp.ToolRefusal, match="could not be started"):
+        sp.fetch_model_folder_from_shelf("1.2.3.4", "/volume/out", READABLE_ID, tmp_path / "dest", run=fake_run)
+
+
+def test_the_ssh_identity_env_override_reaches_the_command(tmp_path, monkeypatch):
+    monkeypatch.setenv(sp.SSH_IDENTITY_ENV, "/custom/identity")
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    sp.fetch_model_folder_from_shelf("1.2.3.4", "/volume/out", READABLE_ID, tmp_path / "dest", run=fake_run)
+    assert "/custom/identity" in " ".join(captured["command"])
+
+
+# -- read_sketchfab_token -----------------------------------------------------------------------------
+
+def test_read_sketchfab_token_reads_the_named_entry(tmp_path, monkeypatch):
+    keyring_file = tmp_path / "keyring.yaml"
+    keyring_file.write_text("secrets:\n  sketchfab_api_key: test-token-not-real\n", encoding="utf-8")
+    monkeypatch.setenv("VICARIUS_KEYRING", str(keyring_file))
+    assert sp.read_sketchfab_token("sketchfab_api_key") == "test-token-not-real"
+
+
+def test_read_sketchfab_token_missing_entry_is_a_tool_refusal(tmp_path, monkeypatch):
+    keyring_file = tmp_path / "keyring.yaml"
+    keyring_file.write_text("secrets: {}\n", encoding="utf-8")
+    monkeypatch.setenv("VICARIUS_KEYRING", str(keyring_file))
+    with pytest.raises(sp.ToolRefusal):
+        sp.read_sketchfab_token("sketchfab_api_key")
+
+
+# -- process_survey: orchestration of one survey, Metashape stubbed -----------------------------------
+
+def _row(output_location: str) -> dict:
+    return {"readable_id": READABLE_ID, "output_location": output_location}
+
+
+def _with_model_folder(tmp_path) -> dict:
+    output = tmp_path / "MRS_T1_3doutput"
+    model_dir = output / "models" / READABLE_ID
+    model_dir.mkdir(parents=True)
+    (model_dir / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    return _row(str(output))
+
+
+def _stub_metashape_run(outcome: dict):
+    """A `run` stand-in for subprocess.run: writes `outcome` to the --result-json path."""
+    def run(command, **kwargs):
+        result_path = Path(command[command.index("--result-json") + 1])
+        result_path.write_text(json.dumps(outcome), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+    return run
+
+
+def test_already_published_is_skipped_without_touching_metashape(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"sketchfab_url": "https://sketchfab.com/3d-models/old"})
+
+    def must_not_run(*_a, **_k):
+        raise AssertionError("Metashape must not run for an already-published survey without --force")
+
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+                               dry_run=False, timeout_s=60, run=must_not_run)
+
+    assert record["status"] == "skipped"
+    assert record["sketchfab_url"] == "https://sketchfab.com/3d-models/old"
+
+
+def test_force_republishes_an_already_published_survey(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"sketchfab_url": "https://sketchfab.com/3d-models/old"})
+    outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/new",
+              "sketchfab_uid": "new", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+              "faces": 500, "texture_px": 64, "colour_check": {"passed": True}}
+
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=True,
+                               dry_run=False, timeout_s=60, run=_stub_metashape_run(outcome))
+
+    assert record["status"] == "published"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_url") == "https://sketchfab.com/3d-models/new"
+
+
+def test_a_missing_model_folder_is_refused(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+
+    record = sp.process_survey(_row(""), SETTINGS, tmp_path / "out", force=False, dry_run=False,
+                               timeout_s=60, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no run")))
+
+    assert record["status"] == "refused"
+    assert "output_location" in record["reason"]
+
+
+def test_a_successful_publish_writes_every_registry_fact(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/abc",
+              "sketchfab_uid": "abc", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+              "faces": 487213, "texture_px": 8192, "colour_check": {"passed": True}}
+
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+                               dry_run=False, timeout_s=60, run=_stub_metashape_run(outcome))
+
+    assert record["status"] == "published"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_uid") == "abc"
+    # The registry's own storage is text; a written number reads back as its string form.
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_faces") == "487213"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_colour_check") == "pass"
+
+
+def test_a_failed_colour_check_writes_no_registry_fact(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    outcome = {"published": False, "note": "the colour check failed, so nothing was zipped or published: x",
+              "colour_check": {"passed": False, "reasons": ["x"]}}
+
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+                               dry_run=False, timeout_s=60, run=_stub_metashape_run(outcome))
+
+    assert record["status"] == "built_not_published"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_url") is None
+
+
+def test_dry_run_never_reads_the_keyring_and_never_writes_a_registry_fact(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    # No keyring file at this path: if read_sketchfab_token were (wrongly) called under
+    # --dry-run, it would raise and this survey would come back "refused", not "dry_run".
+    monkeypatch.setenv("VICARIUS_KEYRING", str(tmp_path / "no_such_keyring.yaml"))
+    outcome = {"published": False, "note": "built and checked; not published (--dry-run)",
+              "colour_check": {"passed": True}}
+
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+                               dry_run=True, timeout_s=60, run=_stub_metashape_run(outcome))
+
+    assert record["status"] == "dry_run"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_url") is None
+
+
+def test_metashape_exiting_without_a_result_file_is_a_failure(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+
+    def run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 1, "", "a crash before any result was written")
+
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+                               dry_run=False, timeout_s=60, run=run)
+
+    assert record["status"] == "failed"
+    assert "exited" in record["reason"]
+
+
+def test_a_metashape_timeout_is_refused_not_a_crash(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+
+    def run(command, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=command, timeout=kwargs.get("timeout"))
+
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+                               dry_run=False, timeout_s=5, run=run)
+
+    assert record["status"] == "refused"
+    assert "did not finish" in record["reason"]
+
+
+def test_every_action_is_logged_signed_lo(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    outcome = {"published": True, "sketchfab_url": "https://x", "sketchfab_uid": "u",
+              "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00", "faces": 10, "texture_px": 64,
+              "colour_check": {"passed": True}}
+    out = tmp_path / "out"
+
+    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, out, force=False, dry_run=False, timeout_s=60,
+                      run=_stub_metashape_run(outcome))
+
+    log_text = (out / READABLE_ID / sp.LOG_NAME).read_text(encoding="utf-8")
+    assert log_text.strip()
+    assert all(" LO: " in line for line in log_text.strip().splitlines())
+
+
+# -- the token never reaches a plan, a command line, or a log line -------------------------------------
+
+def test_the_token_never_appears_in_the_plan_or_the_log(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    keyring_file = tmp_path / "keyring.yaml"
+    secret = "sk_live_not_a_real_token_1a2b3c"
+    keyring_file.write_text(f"secrets:\n  sketchfab_api_key: {secret}\n", encoding="utf-8")
+    monkeypatch.setenv("VICARIUS_KEYRING", str(keyring_file))
+    captured = {}
+
+    def run(command, **kwargs):
+        captured["command"] = command
+        captured["env_token"] = kwargs.get("env", {}).get(sketchfab_copy.SKETCHFAB_TOKEN_ENV)
+        return _stub_metashape_run({"published": False, "note": "x"})(command, **kwargs)
+
+    out = tmp_path / "out"
+    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, out, force=False, dry_run=False, timeout_s=60,
+                      run=run)
+
+    assert captured["env_token"] == secret           # the token did reach the subprocess environment
+    assert secret not in " ".join(captured["command"])  # but never on its command line
+    for path in (out / READABLE_ID).rglob("*"):
+        if path.is_file():
+            assert secret not in path.read_text(encoding="utf-8", errors="replace"), f"token leaked into {path}"
+
+
+# -- main(): orchestration across a batch, process_survey stubbed -------------------------------------
+
+def test_main_with_no_finished_rows_reports_nothing_to_do(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+
+    code = sp.main(["--dry-run"])
+
+    assert code == sp.EXIT_OK
+
+
+def test_main_refuses_a_bad_params_file(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("voyager2:\n  sketchfab:\n    max_faces: 0\n", encoding="utf-8")
+
+    code = sp.main(["--dry-run", "--params-file", str(bad)])
+
+    assert code == sp.EXIT_REFUSED
+
+
+def test_main_exit_code_reflects_a_failed_survey(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+
+    monkeypatch.setattr(sp, "process_survey", lambda *a, **k: {"readable_id": READABLE_ID, "status": "failed",
+                                                                "reason": "x", "sketchfab_url": None})
+
+    code = sp.main([])
+
+    assert code == sp.EXIT_FAILED
+
+
+def test_main_exit_code_ok_when_every_survey_is_published_or_skipped(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+
+    monkeypatch.setattr(sp, "process_survey", lambda *a, **k: {"readable_id": READABLE_ID, "status": "published",
+                                                                "reason": "", "sketchfab_url": "https://x"})
+
+    code = sp.main([])
+
+    assert code == sp.EXIT_OK
+
+
+def test_main_with_explicit_readable_ids_only_processes_those(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    seen = []
+    monkeypatch.setattr(sp, "process_survey",
+                        lambda row, *a, **k: seen.append(row["readable_id"]) or
+                        {"readable_id": row["readable_id"], "status": "dry_run", "reason": "", "sketchfab_url": None})
+
+    sp.main(["--readable-id", READABLE_ID, "--dry-run"])
+
+    assert seen == [READABLE_ID]

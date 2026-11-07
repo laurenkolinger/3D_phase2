@@ -204,16 +204,64 @@ class Vector:
 
 
 class Matrix:
-    """A uniform scale matrix (the transform) or the identity (a region rotation)."""
+    """A square matrix: a uniform-scale 3x3 (Matrix(scale), the transform and region-rotation
+    placeholder this fake has always built) or a general list-of-rows matrix (the sketchfab
+    render check's own camera transforms: Matrix([[...], [...], [...]]), Matrix.Translation,
+    Matrix.Rotation, and Matrix * Matrix). mulp and __mul__ against a Vector keep the original
+    uniform-scale behaviour for any caller still using that shape.
+    """
 
-    def __init__(self, scale=1.0):
-        self.scale = scale
+    def __init__(self, rows):
+        if isinstance(rows, (int, float)):
+            value = float(rows)
+            rows = [[value, 0.0, 0.0], [0.0, value, 0.0], [0.0, 0.0, value]]
+        self.rows = [[float(x) for x in row] for row in rows]
+        self.scale = self.rows[0][0]
 
     def mulp(self, vector):
         return Vector([a * self.scale for a in vector.v])
 
-    def __mul__(self, vector):
-        return Vector([a * self.scale for a in vector.v])
+    def __mul__(self, other):
+        if isinstance(other, Matrix):
+            size = len(self.rows)
+            product = [[sum(self.rows[i][k] * other.rows[k][j] for k in range(size)) for j in range(size)]
+                      for i in range(size)]
+            return Matrix(product)
+        return Vector([a * self.scale for a in other.v])
+
+    @staticmethod
+    def Translation(vector):
+        """A 4x4 translation matrix moving the origin to `vector` (a 3-component Vector)."""
+        values = list(vector.v[:3]) + [0.0] * max(0, 3 - len(vector.v))
+        rows = [[1.0 if r == c else 0.0 for c in range(4)] for r in range(4)]
+        for row in range(3):
+            rows[row][3] = values[row]
+        return Matrix(rows)
+
+    @staticmethod
+    def Rotation(matrix):
+        """A 3x3 rotation matrix embedded into 4x4 (zero translation column, identity bottom row)."""
+        rows = [row[:3] + [0.0] for row in matrix.rows[:3]]
+        rows.append([0.0, 0.0, 0.0, 1.0])
+        return Matrix(rows)
+
+
+class Calibration:
+    """A camera's intrinsics; this fake's own renderImage reads only width and height."""
+
+    def __init__(self):
+        self.f = 0.0
+        self.cx = 0.0
+        self.cy = 0.0
+        self.width = 0
+        self.height = 0
+
+
+class _Vertex:
+    """Metashape.Model.Vertex, pared down to the one attribute sketchfab_copy._model_bounds reads."""
+
+    def __init__(self, coord):
+        self.coord = coord
 
 
 class ImageCompression:
@@ -268,6 +316,25 @@ def _count_obj_faces(path: str) -> int:
             if line.strip().startswith("f "):
                 count += 1
     return count
+
+
+def _obj_vertex_coords(path: str) -> list:
+    """Every "v x y z" line of a real OBJ file, as (x, y, z) float tuples; [] if none.
+
+    The same minimal line-prefix parsing _count_obj_faces already uses; no fuller OBJ parser is
+    needed here, since this fake only needs a model's own bounding box, never its real geometry.
+    """
+    coords = []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if not stripped.startswith("v "):
+                continue
+            parts = stripped.split()
+            if len(parts) < 4:
+                continue
+            coords.append((float(parts[1]), float(parts[2]), float(parts[3])))
+    return coords
 
 
 def _mtl_texture_paths(mtl_path: str) -> list:
@@ -337,6 +404,7 @@ class _Model:
             chunk._next_model_key += 1
         self._texture_paths = []     # A's own delivered pages, set by Chunk.importModel
         self._texture_source = None  # ("transfer", model) or ("photos", None), set by buildTexture
+        self.vertices = []           # [_Vertex, ...], populated by Chunk.importModel from the real OBJ
 
     def area(self):
         return self._area
@@ -346,10 +414,69 @@ class _Model:
         clone = _Model({"faces": len(self.faces), "textures": len(self.textures), "area": self._area},
                        label="Copy of " + self.label, chunk=self._chunk)
         clone._texture_paths = list(self._texture_paths)
+        clone.vertices = list(self.vertices)
         if self._chunk is not None:
             self._chunk.models.append(clone)
             self._chunk.model = clone
         return clone
+
+    def renderImage(self, transform, calibration, cull_faces=True, add_alpha=True, raster_transform=None,
+                    matcap_image=None, smooth_normals=True, color=None):
+        """A render standing in for the real Metashape.Model.renderImage: a square image whose
+        centre (a fixed margin in from every edge) is filled with this model's own texture
+        colour, the border transparent background (every band but the colour ones 0), the
+        padding every real render of a model narrower than its own frame leaves. The camera's
+        own transform is accepted (sketchfab_copy builds and passes a real one) but does not
+        vary the pixels: this fake renders the same model's same colour from every view, since
+        the tests built around it compare colour, never geometry.
+
+        The colour itself: a model whose texture came from buildTexture (B, in the sketchfab
+        pipeline) reads the same (fill, channels, full_scale) exportModel's own sketchfab path
+        writes, by way of the owning chunk's _sketchfab_texture_fill, so a drifted bake
+        (FAKE_MS_SKETCHFAB_SHIFT) changes a render exactly the way it changes an exported
+        texture page; a model imported directly (A) has no _texture_source of its own (that flag
+        is buildTexture's, never importModel's) and instead reads its own first delivered page
+        (_texture_paths[0], as register_test_image registered it) unshifted, since A is never
+        the shifted side.
+
+        The band count: a rebaked model (B) carries one band ahead of the render's own
+        add_alpha one, matching the real Metashape 2.2.2's own behaviour for a freshly built
+        texture (verified against a real survey, review docs/adr/0008, where B came back
+        5-band against A's 4); sketchfab_copy.paired_render_histograms must read each side's
+        own last band as its own alpha, never assume both sides carry the same band count, and
+        this fake's own asymmetry is what a test against it proves that with.
+        """
+        _record("renderImage", self.label)
+        width, height = int(calibration.width), int(calibration.height)
+        rebaked = self._texture_source is not None and self._chunk is not None
+        if rebaked:
+            fill, channels, full_scale = self._chunk._sketchfab_texture_fill(self)
+        elif self._texture_paths:
+            base = _registered_images.get(self._texture_paths[0])
+            if base is None:
+                raise RuntimeError(f"cannot render {self.label}: {self._texture_paths[0]} was never "
+                                   f"registered (see register_test_image)")
+            fill, channels, full_scale = base["fill"], base["channels"], base["full_scale"]
+        else:
+            fill, channels, full_scale = (10, 10, 10), 3, 255
+        typecode = "H" if full_scale > 255 else "B"
+        model_values = list(fill[:3])
+        if add_alpha:
+            model_values += [full_scale, full_scale] if rebaked else [full_scale]
+        background_values = [0] * len(model_values)
+        margin = max(1, min(width, height) // 8)
+        model_pixel = array.array(typecode, model_values).tobytes()
+        background_pixel = array.array(typecode, background_values).tobytes()
+        background_row = background_pixel * width
+        model_row = background_pixel * margin + model_pixel * (width - 2 * margin) + background_pixel * margin
+        raw = (background_row * margin + model_row * max(0, height - 2 * margin) + background_row * margin)
+        if not add_alpha:
+            channel_layout = "RGB"
+        elif rebaked:
+            channel_layout = "RGBXA"  # the texture's own native alpha (X), then the render's own (A)
+        else:
+            channel_layout = "RGBA"
+        return _Image.fromstring(raw, width, height, channel_layout, "U16" if full_scale > 255 else "U8")
 
 
 class Chunk:
@@ -461,7 +588,8 @@ class Chunk:
 
     def importModel(self, path, format=None, crs=None, shift=None, decode_udim=True, replace_asset=False,
                     frame_paths=None, progress=None):
-        """Read a real OBJ's face count and the texture pages its own MTL names (see module docstring)."""
+        """Read a real OBJ's face count, vertex coordinates and the texture pages its own MTL
+        names (see module docstring)."""
         _record("importModel", self.label)
         face_count = max(1, _count_obj_faces(path))
         mtl_path = os.path.splitext(path)[0] + ".mtl"
@@ -469,6 +597,7 @@ class Chunk:
         label = os.path.splitext(os.path.basename(path))[0]
         model = _Model({"faces": face_count, "textures": max(1, len(texture_paths))}, label=label, chunk=self)
         model._texture_paths = texture_paths
+        model.vertices = [_Vertex(Vector(list(coord))) for coord in _obj_vertex_coords(path)]
         self.models.append(model)
         if replace_asset or self.model is None:
             self.model = model

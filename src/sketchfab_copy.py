@@ -561,6 +561,24 @@ def _tags_string(tags) -> str:
     return " ".join(str(item).strip().replace(" ", "-") for item in items if str(item).strip())
 
 
+def redact_token(text: str, token: Optional[str]) -> str:
+    """`text` with every occurrence of `token` replaced by SKETCHFAB_TOKEN_REDACTED.
+
+    Metashape prints one line per call naming its own arguments (an actual
+    dry-run line read "ImportModel: path = ..., format = ModelFormatOBJ"),
+    and publishData's own arguments include the token; both parents that
+    launch Metashape as a child process (run_phase2.Run.run_child and
+    sketchfab_publish.process_survey) already hold the token they handed
+    that child, so each calls this on every line of its output before any
+    of it is said, written to a console log, or quoted in a reason (review
+    D6). A no-op when there is no token: --dry-run, the step switched off,
+    or a caller that never read one.
+    """
+    if not token:
+        return text
+    return text.replace(token, SKETCHFAB_TOKEN_REDACTED)
+
+
 def run_sketchfab_copy(ms, doc, plan: dict) -> dict:
     """Build and (unless told not to) publish one survey's Sketchfab copy.
 

@@ -51,6 +51,18 @@ class FakeProc:
         return 0
 
 
+class FakeProcWithOutput:
+    """A Popen stand-in whose stdout yields pre-set lines, standing in for Metashape's own
+    per-call echo (review D6's reproduction: a real dry run's log read "ImportModel: path = ...,
+    format = ModelFormatOBJ, replace_asset = on")."""
+
+    def __init__(self, lines):
+        self.stdout = iter(lines)
+
+    def wait(self):
+        return 0
+
+
 def params_with(enabled: bool, keyring_entry: str = "sketchfab_api_key") -> dict:
     return {"sketchfab": {"enabled": enabled, "keyring_entry": keyring_entry}}
 
@@ -138,3 +150,22 @@ def test_run_child_never_prints_the_token(tmp_path, monkeypatch, capsys):
 
     assert "tok-print-check" not in " ".join(run.said)
     assert "tok-print-check" not in capsys.readouterr().out
+
+
+def test_run_child_redacts_the_token_from_a_line_metashape_itself_echoes(tmp_path, monkeypatch, capsys):
+    """Review D6: Metashape prints one line per call naming its own arguments, and publishData's
+    own arguments include the token; a line that echoes it, the way a real dry run's log echoed
+    ImportModel's path, must never reach say() (the console print, and the console log that
+    finish() copies into the output folder and, from there, the driver deposits on the Shelf)."""
+    monkeypatch.setenv("VICARIUS_KEYRING", str(write_keyring(tmp_path, {"sketchfab_api_key": "tok-echo-999"})))
+    echoed = "PublishData: service = ServiceSketchfab, token = tok-echo-999, is_private = True"
+    monkeypatch.setattr(run_phase2.subprocess, "Popen",
+                        lambda cmd, **kwargs: FakeProcWithOutput([echoed]))
+    run = StandInRun(params_with(enabled=True))
+
+    run_phase2.Run.run_child(run, "metashape-bin", tmp_path / "plan.json")
+
+    said = " ".join(run.said)
+    assert "tok-echo-999" not in said
+    assert "tok-echo-999" not in capsys.readouterr().out
+    assert sketchfab_copy.SKETCHFAB_TOKEN_REDACTED in said

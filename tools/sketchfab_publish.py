@@ -97,17 +97,6 @@ def now_ast() -> str:
     return datetime.now(AST).strftime("%Y-%m-%d %H:%M AST")
 
 
-def _redact(text: str, token: Optional[str]) -> str:
-    """`text` with every occurrence of `token` replaced, so Metashape's own console output is
-    safe to write to a log or quote in a reason (review D6: Metashape prints one line per
-    operation naming its arguments, and publishData's own arguments include the token). A no-op
-    when there is no token (--dry-run, or the step switched off, never read one).
-    """
-    if not token:
-        return text
-    return text.replace(token, sketchfab_copy.SKETCHFAB_TOKEN_REDACTED)
-
-
 def sketchfab_output_root() -> Path:
     """<workbench_root>/sketchfab: a sibling of the Voyager 2 and VIGIL stages, under the same
     Workbench every driver-managed stage sits in (locations.stage_root() names the Voyager 2
@@ -318,7 +307,8 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
         # Review D6: redact the token from Metashape's own console output before any of it is
         # written to a file or quoted in a reason; Metashape prints one line per call naming its
         # arguments, and publishData's own arguments include the token.
-        stdout, stderr = _redact(done.stdout or "", token), _redact(done.stderr or "", token)
+        stdout = sketchfab_copy.redact_token(done.stdout or "", token)
+        stderr = sketchfab_copy.redact_token(done.stderr or "", token)
         (out / METASHAPE_LOG_NAME).write_text(stdout + stderr, encoding="utf-8")
         if result_path.is_file():
             outcome = json.loads(result_path.read_text(encoding="utf-8"))

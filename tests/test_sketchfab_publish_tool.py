@@ -251,6 +251,23 @@ def test_read_sketchfab_token_missing_entry_is_a_tool_refusal(tmp_path, monkeypa
         sp.read_sketchfab_token("sketchfab_api_key")
 
 
+def test_a_malformed_keyring_never_puts_the_offending_line_in_the_refusal(tmp_path, monkeypatch):
+    """Review D5: vicarius_keyring parses the keyring as YAML, so a malformed file's own error
+    can carry PyYAML's snippet of the offending line, secret value included; the review's own
+    reproduction read "sketchfab_api_key: sf-REAL:SECRET: 0002" with a caret under it. The
+    message this tool sees (and says on its console, writes to publish.log, and run_phase2.py
+    separately says on the console and the console log) must stay fixed and generic."""
+    keyring_file = tmp_path / "keyring.yaml"
+    keyring_file.write_text("secrets:\n  sketchfab_api_key: sf-REAL:SECRET: 0002\n", encoding="utf-8")
+    monkeypatch.setenv("VICARIUS_KEYRING", str(keyring_file))
+    with pytest.raises(sp.ToolRefusal) as excinfo:
+        sp.read_sketchfab_token("sketchfab_api_key")
+    message = str(excinfo.value)
+    assert "SECRET" not in message
+    assert "0002" not in message
+    assert "sketchfab_api_key" in message
+
+
 # -- process_survey: orchestration of one survey, Metashape stubbed -----------------------------------
 
 def _row(output_location: str, step2_status: str = "complete") -> dict:
@@ -271,6 +288,17 @@ def _stub_metashape_run(outcome: dict):
         result_path = Path(command[command.index("--result-json") + 1])
         result_path.write_text(json.dumps(outcome), encoding="utf-8")
         return subprocess.CompletedProcess(command, 0, "", "")
+    return run
+
+
+def _stub_metashape_run_with_echo(outcome: dict, echoed_stdout: str):
+    """Like _stub_metashape_run, but stdout also carries a line standing in for Metashape's own
+    per-call echo (review D6's reproduction: a real dry run's log echoed ImportModel's path the
+    same way)."""
+    def run(command, **kwargs):
+        result_path = Path(command[command.index("--result-json") + 1])
+        result_path.write_text(json.dumps(outcome), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, echoed_stdout, "")
     return run
 
 
@@ -330,6 +358,27 @@ def test_a_successful_publish_writes_every_registry_fact(tmp_path, monkeypatch):
     # The registry's own storage is text; a written number reads back as its string form.
     assert registry_client.fact_value(READABLE_ID, "sketchfab_faces") == "487213"
     assert registry_client.fact_value(READABLE_ID, "sketchfab_colour_check") == "pass"
+
+
+def test_metashapes_own_echo_of_the_token_never_reaches_the_metashape_log(tmp_path, monkeypatch):
+    """Review D6: Metashape prints one line per call naming its own arguments, and publishData's
+    own arguments include the token; a fake Metashape that echoes it (the default keyring token
+    the _default_keyring fixture sets, "test-default-token-not-real") must never leave the raw
+    value in metashape.log, only the redacted placeholder."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    outcome = {"published": False, "note": "built and checked; not published (--dry-run or the caller "
+                                           "asked not to publish)"}
+    echoed = ("PublishData: service = ServiceSketchfab, token = test-default-token-not-real, "
+             "is_private = True\n")
+
+    out = tmp_path / "out"
+    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, out, force=False, dry_run=False,
+                      timeout_s=60, run=_stub_metashape_run_with_echo(outcome, echoed))
+
+    log_text = (out / READABLE_ID / sp.METASHAPE_LOG_NAME).read_text(encoding="utf-8")
+    assert "test-default-token-not-real" not in log_text
+    assert sketchfab_copy.SKETCHFAB_TOKEN_REDACTED in log_text
 
 
 def test_a_failed_colour_check_writes_no_registry_fact(tmp_path, monkeypatch):

@@ -449,8 +449,15 @@ def read_sketchfab_token(keyring_entry: str) -> str:
         raise Refusal(f"the VICARIUS keyring reader could not be imported from {metadata_dir}: {exc}") from exc
     try:
         return vicarius_keyring.secret(keyring_entry)
-    except vicarius_keyring.KeyringError as exc:
-        raise Refusal(str(exc)) from exc
+    except vicarius_keyring.KeyringError:
+        # Review D5: vicarius_keyring parses the keyring file as YAML, so a malformed file's
+        # own error can carry PyYAML's snippet of the offending line, secret value included (a
+        # throwaway reproduction read "sketchfab_api_key: sf-REAL:SECRET: 0002" with a caret
+        # under it); this message, and every caller that says it (Voyager 2's own console and
+        # console log, the retroactive tool's refusal and publish.log), stays fixed and generic,
+        # and "from None" drops the original exception so it never reaches a traceback either.
+        raise Refusal(f"the keyring entry {keyring_entry!r} could not be read; open the keyring "
+                      f"(Admin, Open the keyring) and check it") from None
 
 
 def acquire_project_lock(folder: Path, what: str):
@@ -763,12 +770,17 @@ class Run:
     def run_child(self, metashape: str, plan: Path) -> int:
         """Launch Metashape on step2_export.py, copy its output to the console log, and act on its events."""
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen", **self._sketchfab_env())
+        token = env.get(sketchfab_copy.SKETCHFAB_TOKEN_ENV)
         cmd = [metashape, "-r", str(EXPORT_SCRIPT), "-platform", "offscreen", str(plan)]
         self.say("Running: " + " ".join(cmd))
         child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                                  cwd=str(SRC_DIR), text=True, bufsize=1)
         for raw in child.stdout:
-            text = raw.rstrip("\n")
+            # Review D6: Metashape prints one line per call naming its own arguments, and
+            # publishData's own arguments include the token; redact it before the line is said
+            # (which also writes the console log that finish() copies into the output folder
+            # and, from there, the driver deposits on the Shelf).
+            text = sketchfab_copy.redact_token(raw.rstrip("\n"), token)
             self.say(text)
             event = events.parse(text)
             if event:

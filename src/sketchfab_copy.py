@@ -424,6 +424,45 @@ def mtl_beside_obj(obj_path: str) -> str:
     return os.path.splitext(obj_path)[0] + ".mtl"
 
 
+# == the registry facts, shared by the live step and the retroactive tool (review D1, D4) =======
+
+def registry_facts(outcome: dict) -> dict:
+    """The sketchfab_* registry facts of one run_sketchfab_copy outcome.
+
+    Called only when the step actually ran this turn (a caller checks that
+    first: tally.py's row_facts only calls this when "sketchfab" is in the
+    chunk's own steps, and tools/sketchfab_publish.py only calls this once
+    Metashape has returned a result at all), so a turn or a retroactive run
+    where the step never ran adds nothing here at all.
+
+    sketchfab_url and sketchfab_uid are included only when they hold a real
+    value. A publish whose link lookup is still pending (outcome["published"]
+    true, outcome["sketchfab_url"] still None) must never blank an earlier
+    publish's resolved link: without this, a rerun's pending lookup would
+    erase the very link the retroactive tool's skip-unless-force check
+    relies on, causing it to publish a duplicate (review D1, D4).
+    sketchfab_uploaded_at is included whenever this attempt published, link
+    pending or not, since it names a genuinely new event; sketchfab_faces,
+    sketchfab_texture_px and sketchfab_colour_check are included whenever
+    the step built anything at all, published or not, since they describe
+    this attempt, not an external link that could be mistakenly erased.
+
+    Returns:
+        A dict of only the keys that should actually be written; a caller
+        passes it straight to registry_client.facts() without filtering.
+    """
+    check = outcome.get("colour_check") if isinstance(outcome.get("colour_check"), dict) else None
+    facts = {"sketchfab_faces": outcome.get("faces"), "sketchfab_texture_px": outcome.get("texture_px"),
+             "sketchfab_colour_check": ("pass" if check["passed"] else "fail") if check else None}
+    if outcome.get("published"):
+        facts["sketchfab_uploaded_at"] = outcome.get("sketchfab_uploaded_at")
+        if outcome.get("sketchfab_url"):
+            facts["sketchfab_url"] = outcome["sketchfab_url"]
+        if outcome.get("sketchfab_uid"):
+            facts["sketchfab_uid"] = outcome["sketchfab_uid"]
+    return facts
+
+
 # == the Metashape pipeline ======================================================================
 
 def now_ast_iso() -> str:

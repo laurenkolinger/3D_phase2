@@ -1,13 +1,16 @@
 """
 Module: tests/test_sketchfab_tally_facts.py
 Purpose: tally.row_facts() surfaces the sketchfab_* registry facts from one
-    timepoint's "sketchfab" step result, and every value it produces passes
-    the 3D registry's own value rule (text or numbers, never a bare bool);
-    the same discipline tests/test_tone_facts_registry.py already holds the
-    tone_* facts to (that file's own docstring records why: a 2026-11-03
-    failure from a bool reaching the registry).
-Inputs: none outside this file; the registry's own value rule is checked
-    only when the 3D registry library is on this machine (skipped otherwise).
+    timepoint's "sketchfab" step result, only when the step actually ran
+    this turn, and never blanks an earlier publish's resolved link
+    (review D1: "with the step off, every survey still gets six blank
+    Sketchfab facts, and a recorded Sketchfab link is erased"). Every
+    value produced passes the 3D registry's own value rule (text or
+    numbers, never a bare bool); the same discipline
+    tests/test_tone_facts_registry.py already holds the tone_* facts to.
+Inputs: none outside this file; the registry's own value rule, and the
+    scratch-registry survival test, run only when the 3D registry library
+    is on this machine (skipped otherwise).
 Outputs: none.
 Environment: runs under the default test Python
     (/mnt/rip/vicarius_drive/vicarius_ui_os/.venv/bin/python).
@@ -29,11 +32,16 @@ def result_with_sketchfab(step: dict) -> dict:
     return {"scan": {}, "steps": {"sketchfab": step}}
 
 
-def test_no_sketchfab_step_gives_every_fact_null():
+# -- D1: the step off adds nothing, and a pending link lookup never blanks a resolved one -----------
+
+def test_no_sketchfab_step_adds_no_sketchfab_fact_at_all():
+    """The step never ran this turn (run_chunk's own outer guard keeps "sketchfab" out of
+    result["steps"] entirely while sketchfab.enabled is false): no sketchfab_* key is added, not
+    even as a null value, so a sketchfab-off tally can never blank an existing one."""
     facts, _links, _units = tally.row_facts({"scan": {}, "steps": {}}, "ref", (None, 0), RUN)
     for key in ("sketchfab_url", "sketchfab_uid", "sketchfab_uploaded_at", "sketchfab_faces",
                "sketchfab_texture_px", "sketchfab_colour_check"):
-        assert facts[key] is None
+        assert key not in facts
 
 
 def test_a_published_copy_surfaces_every_fact():
@@ -49,11 +57,36 @@ def test_a_published_copy_surfaces_every_fact():
     assert facts["sketchfab_colour_check"] == "pass"
 
 
+def test_a_published_copy_with_a_pending_link_never_blanks_url_or_uid():
+    """published true, link not yet resolved (review D4): sketchfab_uploaded_at updates, but
+    sketchfab_url and sketchfab_uid are left out entirely rather than written as null, so a
+    caller merging this into the registry can never erase an earlier resolved link with one."""
+    step = {"published": True, "sketchfab_url": None, "sketchfab_uid": None,
+           "sketchfab_uploaded_at": "2026-11-06T14:35:02-04:00", "faces": 1000000, "texture_px": 8192,
+           "colour_check": {"passed": True}, "note": "published, link pending: ..."}
+    facts, _links, _units = tally.row_facts(result_with_sketchfab(step), "ref", (None, 0), RUN)
+    assert facts["sketchfab_uploaded_at"] == "2026-11-06T14:35:02-04:00"
+    assert "sketchfab_url" not in facts
+    assert "sketchfab_uid" not in facts
+
+
 def test_a_failed_colour_check_reads_as_the_text_fail_never_a_bool():
     step = {"published": False, "colour_check": {"passed": False, "reasons": ["channel r: mean differs"]}}
     facts, _links, _units = tally.row_facts(result_with_sketchfab(step), "ref", (None, 0), RUN)
     assert facts["sketchfab_colour_check"] == "fail"
     assert isinstance(facts["sketchfab_colour_check"], str)
+
+
+def test_an_attempt_that_built_but_did_not_publish_still_records_faces_and_verdict():
+    """The step ran (it is in result["steps"]) but did not publish this time (no token, a size
+    refusal, --dry-run): faces, texture_px and the colour verdict still update (they describe
+    this attempt, not an external link), but url/uid/uploaded_at are absent, never null."""
+    step = {"published": False, "faces": 1000000, "texture_px": 8192, "colour_check": {"passed": True},
+           "note": "built and checked; not published (--dry-run or the caller asked not to publish)"}
+    facts, _links, _units = tally.row_facts(result_with_sketchfab(step), "ref", (None, 0), RUN)
+    assert facts["sketchfab_faces"] == 1000000
+    assert facts["sketchfab_colour_check"] == "pass"
+    assert "sketchfab_url" not in facts and "sketchfab_uid" not in facts and "sketchfab_uploaded_at" not in facts
 
 
 def test_a_step_that_never_reached_the_colour_check_leaves_the_verdict_null():
@@ -71,7 +104,8 @@ def test_sketchfab_faces_and_texture_px_carry_a_count_unit():
 
 
 def test_url_uid_and_uploaded_at_carry_no_unit():
-    step = {"sketchfab_url": "https://x", "sketchfab_uid": "u1", "sketchfab_uploaded_at": "2026-01-01T00:00:00-04:00"}
+    step = {"published": True, "sketchfab_url": "https://x", "sketchfab_uid": "u1",
+           "sketchfab_uploaded_at": "2026-01-01T00:00:00-04:00"}
     _facts, _links, units = tally.row_facts(result_with_sketchfab(step), "ref", (None, 0), RUN)
     assert "sketchfab_url" not in units and "sketchfab_uid" not in units and "sketchfab_uploaded_at" not in units
 
@@ -92,9 +126,55 @@ import registry  # noqa: E402
      "colour_check": {"passed": True}},
     {"published": False, "colour_check": {"passed": False, "reasons": ["x"]}},
     {"published": False, "note": "switched off"},
+    {"published": True, "sketchfab_url": None, "sketchfab_uid": None, "sketchfab_uploaded_at": "2026-01-01T00:00:00-04:00"},
 ])
 def test_every_sketchfab_fact_passes_the_registry_value_rule(step):
     facts, _links, _units = tally.row_facts(result_with_sketchfab(step), "ref", (None, 0), RUN)
     for key, value in facts.items():
         if key.startswith("sketchfab_"):
             registry._normalise_fact_value("MRS_T1_2023ann", "voyager2", key, value)
+
+
+# -- the registry-level reproduction: a sketchfab-off tally never erases an existing link -----------
+
+sys.path.insert(0, HERE)
+import fake_project  # noqa: E402
+import registry_client  # noqa: E402
+
+READABLE_ID = fake_project.IDS[0]
+
+
+def test_a_sketchfab_off_tally_never_erases_an_earlier_published_link(tmp_path, monkeypatch):
+    """Reproduces review D1's own scenario against a real scratch registry: the retroactive tool
+    (or an earlier turn with the step on) already recorded a link; a later tally with no
+    sketchfab step at all (the step switched off, or this chunk simply never reached it) must
+    leave that link exactly as it was."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"sketchfab_url": "https://sketchfab.com/3d-models/already-there",
+                                        "sketchfab_uid": "already-there"})
+
+    facts, links, units = tally.row_facts({"scan": {}, "steps": {}}, "ref", (None, 0), RUN)
+    registry_client.facts(READABLE_ID, facts, links=links, units=units)
+
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_url") == "https://sketchfab.com/3d-models/already-there"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_uid") == "already-there"
+
+
+def test_a_pending_link_tally_never_erases_an_earlier_resolved_link(tmp_path, monkeypatch):
+    """A later run published again (sketchfab_uploaded_at updates) but this time the link lookup
+    is pending (review D4): the earlier resolved url and uid must survive."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.facts(READABLE_ID, {"sketchfab_url": "https://sketchfab.com/3d-models/first",
+                                        "sketchfab_uid": "first"})
+    step = {"published": True, "sketchfab_url": None, "sketchfab_uid": None,
+           "sketchfab_uploaded_at": "2026-11-07T09:00:00-04:00", "faces": 1000000, "texture_px": 8192,
+           "colour_check": {"passed": True}}
+
+    facts, links, units = tally.row_facts(result_with_sketchfab(step), "ref", (None, 0), RUN)
+    registry_client.facts(READABLE_ID, facts, links=links, units=units)
+
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_url") == "https://sketchfab.com/3d-models/first"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_uid") == "first"
+    assert registry_client.fact_value(READABLE_ID, "sketchfab_uploaded_at") == "2026-11-07T09:00:00-04:00"

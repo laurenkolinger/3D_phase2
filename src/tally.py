@@ -21,6 +21,7 @@ import shutil
 import yaml
 
 import measures
+import sketchfab_copy
 from fileio import atomic_write_text, sha256_of
 
 RESULTS_SUBDIR = os.path.join("logs", "step2_results")
@@ -216,22 +217,6 @@ def _coverage_dimensions(scan_extent) -> tuple:
     return spans[0], spans[1]
 
 
-def _sketchfab_facts(result: dict) -> dict:
-    """The sketchfab_* facts of one timepoint's Sketchfab copy step, null when it never ran.
-
-    sketchfab_colour_check is "pass" or "fail" (never a bare bool: the registry stores text
-    or numbers only, the same rule tone_held_back follows); the full comparison, every
-    channel's mean and percentiles, stays in the colour check JSON beside the delivered
-    files (src/sketchfab_copy.py's own record), not duplicated here.
-    """
-    step = _step(result, "sketchfab")
-    check = step.get("colour_check") if isinstance(step.get("colour_check"), dict) else None
-    return {"sketchfab_url": step.get("sketchfab_url"), "sketchfab_uid": step.get("sketchfab_uid"),
-            "sketchfab_uploaded_at": step.get("sketchfab_uploaded_at"), "sketchfab_faces": step.get("faces"),
-            "sketchfab_texture_px": step.get("texture_px"),
-            "sketchfab_colour_check": ("pass" if check["passed"] else "fail") if check else None}
-
-
 def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
     """(facts, links, units) of the `voyager2` section for one timepoint.
 
@@ -279,7 +264,13 @@ def row_facts(result: dict, reference: str, spread: tuple, run: dict) -> tuple:
         "tone_median": before.get("median") if before else None,
         "tone_high": before.get("high") if before else None,
     })
-    facts.update(_sketchfab_facts(result))
+    # Review D1: the sketchfab_* facts are added only when the step actually ran this turn (the
+    # key is present in result["steps"] only then, the outer guard in run_chunk's own call site
+    # already keeps it out entirely while sketchfab.enabled is false), so a turn with the step off
+    # never adds or blanks a single sketchfab_* fact; sketchfab_copy.registry_facts further keeps
+    # a pending link lookup from ever blanking an earlier publish's resolved one.
+    if "sketchfab" in result.get("steps", {}):
+        facts.update(sketchfab_copy.registry_facts(_step(result, "sketchfab")))
     # Additive coverage facts (survey-4 T20261104-170423, data part): no new measurement, only a
     # plainer name and a derived span the atlas can show without a reader having to parse
     # scan_extent or know which of its six numbers is which.

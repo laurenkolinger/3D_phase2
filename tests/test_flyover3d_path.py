@@ -17,10 +17,18 @@ import importlib.util
 import math
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 import flyover3d_path as fp
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+import mrs_t1_2023ann_terrain_profile as mrs_fixture  # noqa: E402  (round 13: MRS_T1_2023ann's
+                                                      # own real, non-flat terrain profile, the
+                                                      # one survey this round's own fix was
+                                                      # measured against; see that module's own
+                                                      # docstring for provenance)
 
 HERE_REPO_ROOT = __file__.rsplit("/tests/", 1)[0]
 
@@ -67,12 +75,20 @@ def _flat_terrain(z_top: float) -> tuple:
     return tuple(z_top for _ in range(fp.TERRAIN_PROFILE_SAMPLE_COUNT))
 
 
+def _all_frame_poses_with_terrain(occupancy_extent, z_top, terrain_profile, diver_altitude_m):
+    """Every one of TOTAL_FRAMES CameraPose3D values for (occupancy_extent, z_top,
+    terrain_profile, diver_altitude_m), in order. Round 13: factored out of _all_frame_poses below
+    so a non-flat profile (every test in this file before round 13 only ever passed a flat one)
+    can share the same frame loop."""
+    return [fp.camera_pose_at(i / fp.FPS, occupancy_extent, z_top, terrain_profile, diver_altitude_m)
+           for i in range(fp.TOTAL_FRAMES)]
+
+
 def _all_frame_poses(occupancy_extent, z_top, diver_altitude_m):
     """Every one of TOTAL_FRAMES CameraPose3D values for (occupancy_extent, z_top,
     diver_altitude_m) on flat terrain, in order."""
-    terrain = _flat_terrain(z_top)
-    return [fp.camera_pose_at(i / fp.FPS, occupancy_extent, z_top, terrain, diver_altitude_m)
-           for i in range(fp.TOTAL_FRAMES)]
+    return _all_frame_poses_with_terrain(occupancy_extent, z_top, _flat_terrain(z_top),
+                                         diver_altitude_m)
 
 
 def _peak_speeds(poses):
@@ -101,6 +117,32 @@ def _width_fit_misses(poses, occupancy_extent, z_top):
                                occupancy_extent, z_top):
             misses.append(frame_index)
     return misses
+
+
+def _load_module_at_commit(tmp_path, commit: str):
+    """Imports src/flyover3d_path.py exactly as it stood at `commit`, as its own fresh module, for
+    a regression test to run the OLD code's own camera_pose_at against: TestRound9Regression's own
+    pre-round-9 check (790c4c8) and
+    TestTerrainFollowingIsContinuousAcrossTheTraverseBoundaries's own pre-round-13 check (442ae2f)
+    both call this, naming their own commit (round 13: generalised from TestRound9Regression's own
+    single-commit _load_old_module, the same shape, so a second regression guard did not need a
+    second copy of it)."""
+    text = subprocess.run(["git", "-C", HERE_REPO_ROOT, "show", f"{commit}:src/flyover3d_path.py"],
+                          capture_output=True, text=True, check=True).stdout
+    module_name = f"flyover3d_path_{commit}"
+    path = tmp_path / f"{module_name}.py"
+    path.write_text(text, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    # Registered in sys.modules before exec: the old file's own `from __future__ import
+    # annotations` makes its dataclass field types strings, resolved lazily via
+    # sys.modules[cls.__module__], which raises if the module was never registered there.
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
+    return module
 
 
 class TestForwardRightUpAreOrthonormal:
@@ -451,26 +493,52 @@ class TestTerrainFollowing:
         assert fp._interpolated_profile_value(profile, -1.0) == pytest.approx(5.0)
         assert fp._interpolated_profile_value(profile, 2.0) == pytest.approx(15.0)
 
-    def test_look_at_z_is_flat_z_top_well_before_the_occupancy_extent_starts(self):
-        terrain = (1.0,) * fp.TERRAIN_PROFILE_SAMPLE_COUNT  # deliberately NOT z_top, to prove the
-                                                            # s < 0 branch ignores it
-        assert fp._traverse_look_at_z(-0.5, z_top=0.43, terrain_smoothed=terrain) == pytest.approx(0.43)
-
-    def test_look_at_z_is_the_real_terrain_once_inside_the_occupancy_extent(self):
+    def test_look_at_z_is_flat_z_top_at_the_traverse_s_own_first_instant(self):
+        """Round 13: the blend is keyed to `offset` (time since TRAVERSE_START_S), not `s`, so it
+        is exactly 0 at the traverse's own first instant whatever `s` and the real terrain under
+        it happen to be; terrain=1.0 here is deliberately NOT z_top, to prove the blend, not a
+        coincidence of the terrain value, is what gives z_top back."""
         terrain = (1.0,) * fp.TERRAIN_PROFILE_SAMPLE_COUNT
-        assert fp._traverse_look_at_z(0.5, z_top=0.43, terrain_smoothed=terrain) == pytest.approx(1.0)
+        z = fp._traverse_look_at_z(fp.TRAVERSE_START_S, s=0.31, z_top=0.43, terrain_smoothed=terrain)
+        assert z == pytest.approx(0.43)
 
-    def test_look_at_z_blends_continuously_across_the_near_edge(self):
-        """No jump as s crosses from the flat z_top region into the real terrain profile's own
-        domain: evaluated at many points either side of the blend's own width, consecutive values
-        never differ by more than the blend allows."""
+    def test_look_at_z_is_the_real_terrain_in_the_middle_of_the_traverse(self):
+        mid_offset = fp.TRAVERSE_START_S + fp.TRAVERSE_S / 2.0
         terrain = (1.0,) * fp.TERRAIN_PROFILE_SAMPLE_COUNT
-        s_values = [-0.1 + 0.001 * i for i in range(201)]  # -0.1 to 0.1
-        z_values = [fp._traverse_look_at_z(s, z_top=0.43, terrain_smoothed=terrain) for s in s_values]
+        z = fp._traverse_look_at_z(mid_offset, s=0.5, z_top=0.43, terrain_smoothed=terrain)
+        assert z == pytest.approx(1.0)
+
+    def test_look_at_z_blends_continuously_across_the_traverse_s_own_start(self):
+        """No jump as `offset` crosses the traverse's own first instant (TRAVERSE_START_S):
+        evaluated at many points either side, consecutive values never differ by more than the
+        ease-in's own short width allows. Round 11's own bug, fixed this round: blending on `s`
+        alone rather than `offset` left exactly this jump unguarded whenever `s` at the
+        traverse's own first instant was not negative, which _end_on_keyframe's own s (+0.31, for
+        every shape this package has ever solved) never is."""
+        terrain = (1.0,) * fp.TERRAIN_PROFILE_SAMPLE_COUNT  # z_top=0.43, terrain=1.0: a 0.57 m
+                                                            # difference, so an unblended switch
+                                                            # would be impossible to miss
+        offsets = [fp.TRAVERSE_START_S + 0.001 * i for i in range(-50, 51)]
+        z_values = [fp._traverse_look_at_z(offset, s=0.31, z_top=0.43, terrain_smoothed=terrain)
+                   for offset in offsets]
         max_step = max(abs(b - a) for a, b in zip(z_values, z_values[1:]))
-        assert max_step < 0.03  # far smaller than the full 0.57 m jump an unblended switch would
-                               # give: at a 0.001 s step over TERRAIN_BLEND_S_WIDTH's own 0.05
-                               # width, the blend's own steepest single step measures about 0.017
+        assert max_step < 0.03
+
+    def test_look_at_z_blends_continuously_across_the_traverse_s_own_end(self):
+        """The mirrored check at the traverse's own LAST instant (TRAVERSE_START_S + TRAVERSE_S),
+        handing off into the climb: the same class of jump, on the same real survey, that the
+        coordinator had not yet reported when this round's own fix closed it (both boundaries
+        share the one blend formula; see _traverse_look_at_z's own docstring). Measured directly
+        against commit 442ae2f on MRS_T1_2023ann's own real terrain before this fix: a 35.8 cm
+        one-frame step right at this boundary, close behind the 35.0 cm one the coordinator found
+        at the traverse's own start."""
+        terrain = (1.0,) * fp.TERRAIN_PROFILE_SAMPLE_COUNT
+        traverse_end = fp.TRAVERSE_START_S + fp.TRAVERSE_S
+        offsets = [traverse_end + 0.001 * i for i in range(-50, 51)]
+        z_values = [fp._traverse_look_at_z(offset, s=1.0, z_top=0.43, terrain_smoothed=terrain)
+                   for offset in offsets]
+        max_step = max(abs(b - a) for a, b in zip(z_values, z_values[1:]))
+        assert max_step < 0.03
 
 
 class TestTraverseReachesAltitudeEarly:
@@ -508,6 +576,76 @@ class TestTraverseReachesAltitudeEarly:
             pose = fp.camera_pose_at(fp.TOPDOWN_START_S + offset, occupancy_extent, z_top, terrain,
                                      diver_altitude_m)
             assert pose.height_above_top_m == pytest.approx(diver_altitude_m, abs=0.01)
+
+
+class TestTerrainFollowingIsContinuousAcrossTheTraverseBoundaries:
+    """Round 13, the coordinator: "I rendered 442ae2f on MRS_T1_2023ann and found a real-data
+    defect your synthetic tests cannot see. At frame 491 (16.4 s) the camera jumps 35 cm in one
+    frame: height above top falls from 1.85 m to 1.50 m while yaw and pitch stay smooth. It is
+    the start of the traverse, where the height switches from the end-on reference to diver
+    altitude over the real terrain profile. On a flat strip the two references agree, so the
+    tests pass. Fix it by blending the height reference continuously across that boundary, and
+    check every other place where a terrain-following height begins or ends."
+
+    Every test below runs against a NON-FLAT terrain profile deliberately: on a flat one (every
+    fixture everywhere else in this file), the broken reference and the fixed one return the
+    identical z_top at every frame, so no test built on a flat profile can tell them apart, which
+    is exactly how the original defect sat undetected through round 12.
+    """
+
+    # Tight enough to fail on the defect this class guards against (a measured 0.35 m one-frame
+    # step at the traverse's own start, 0.358 m at its own end, both at 30 fps, on MRS_T1_2023ann's
+    # real terrain before this round's fix) while leaving comfortable room above the fixed path's
+    # own worst one-frame step anywhere in the whole render (measured directly: about 0.06 m, in
+    # the climb beat, nothing to do with terrain-following at all).
+    MAX_SINGLE_FRAME_HEIGHT_STEP_M = 0.1
+
+    @staticmethod
+    def _max_height_step(occupancy_extent, z_top, terrain_profile, diver_altitude_m):
+        poses = _all_frame_poses_with_terrain(occupancy_extent, z_top, terrain_profile,
+                                              diver_altitude_m)
+        return max(abs(b.height_above_top_m - a.height_above_top_m)
+                  for a, b in zip(poses, poses[1:]))
+
+    def test_a_synthetic_non_flat_profile_has_no_frame_to_frame_jump(self):
+        """A simple synthetic step (not flat, not MRS_T1_2023ann's own noisy real data): the
+        terrain sits 0.5 m below z_top past the first quarter of the long axis, so both traverse
+        boundaries (_end_on_keyframe's own s=+0.31 at the start, s=1.0 at the end) land on real
+        terrain well away from z_top, exactly the condition the original defect needed to show."""
+        occupancy_extent, z_top, diver_altitude_m = (REALISTIC_OCCUPANCY_EXTENT, REALISTIC_Z_TOP,
+                                                      REALISTIC_DIVER_ALTITUDE_M)
+        n = fp.TERRAIN_PROFILE_SAMPLE_COUNT
+        step_profile = tuple(z_top if i < n // 4 else z_top - 0.5 for i in range(n))
+        max_step = self._max_height_step(occupancy_extent, z_top, step_profile, diver_altitude_m)
+        assert max_step < self.MAX_SINGLE_FRAME_HEIGHT_STEP_M, (
+            f"a single frame-to-frame height step of {max_step:.4f} m exceeds the "
+            f"{self.MAX_SINGLE_FRAME_HEIGHT_STEP_M} m cap on a synthetic non-flat profile")
+
+    def test_mrs_t1_2023ann_s_own_real_terrain_profile_has_no_frame_to_frame_jump(self):
+        """MRS_T1_2023ann's own RESULT record (occupancy_extent, z_top, terrain_profile,
+        diver_altitude_m), captured verbatim from a real Blender render
+        (tests/fixtures/mrs_t1_2023ann_terrain_profile.py; see that module's own docstring for
+        provenance): the exact survey and the exact profile the coordinator measured the 35 cm
+        jump against."""
+        max_step = self._max_height_step(mrs_fixture.OCCUPANCY_EXTENT, mrs_fixture.Z_TOP,
+                                         mrs_fixture.TERRAIN_PROFILE, mrs_fixture.DIVER_ALTITUDE_M)
+        assert max_step < self.MAX_SINGLE_FRAME_HEIGHT_STEP_M, (
+            f"a single frame-to-frame height step of {max_step:.4f} m exceeds the "
+            f"{self.MAX_SINGLE_FRAME_HEIGHT_STEP_M} m cap on MRS_T1_2023ann's own real terrain")
+
+    def test_the_old_reference_switch_fails_this_same_cap_on_the_real_survey(self, tmp_path):
+        """Regression guard, TestRound9Regression's own pattern applied to this round's own fix:
+        the OLD s-only blend (commit 442ae2f) fails the exact cap above on the exact data above,
+        so this guard is proven to mean something, not passing by coincidence."""
+        old = _load_module_at_commit(tmp_path, "442ae2f")
+        poses = [old.camera_pose_at(i / old.FPS, mrs_fixture.OCCUPANCY_EXTENT, mrs_fixture.Z_TOP,
+                                    mrs_fixture.TERRAIN_PROFILE, mrs_fixture.DIVER_ALTITUDE_M)
+                for i in range(old.TOTAL_FRAMES)]
+        max_step = max(abs(b.height_above_top_m - a.height_above_top_m)
+                       for a, b in zip(poses, poses[1:]))
+        assert max_step >= self.MAX_SINGLE_FRAME_HEIGHT_STEP_M, (
+            f"the old path's own worst one-frame height step ({max_step:.4f} m) no longer "
+            "exceeds the cap: this regression guard has stopped meaning anything")
 
 
 class TestTopdownFrameMatchesHoldAndStaysInsideTheEnds:
@@ -682,26 +820,8 @@ class TestRound9Regression:
     smoothness caps TestSmoothnessCaps asserts the new path passes, pinned as a regression so a
     future change cannot silently reintroduce the old jerkiness."""
 
-    @staticmethod
-    def _load_old_module(tmp_path):
-        text = subprocess.run(["git", "-C", HERE_REPO_ROOT, "show", "790c4c8:src/flyover3d_path.py"],
-                              capture_output=True, text=True, check=True).stdout
-        path = tmp_path / "flyover3d_path_790c4c8.py"
-        path.write_text(text, encoding="utf-8")
-        spec = importlib.util.spec_from_file_location("flyover3d_path_790c4c8", path)
-        module = importlib.util.module_from_spec(spec)
-        # Registered in sys.modules before exec: the old file's own `from __future__ import
-        # annotations` makes its dataclass field types strings, resolved lazily via
-        # sys.modules[cls.__module__], which raises if the module was never registered there.
-        sys.modules[spec.name] = module
-        try:
-            spec.loader.exec_module(module)
-        finally:
-            del sys.modules[spec.name]
-        return module
-
     def test_the_old_path_exceeds_at_least_one_of_the_new_paths_own_caps(self, tmp_path):
-        old = self._load_old_module(tmp_path)
+        old = _load_module_at_commit(tmp_path, "790c4c8")
         bbox_min, bbox_max = (0.0, 0.0, -0.5), (20.0, 4.0, 0.5)  # the coordinator's own 20 x 4 m
         poses = [old.camera_pose_at(i / old.FPS, bbox_min, bbox_max)
                 for i in range(old.TOTAL_FRAMES)]

@@ -1349,49 +1349,57 @@ def _cached_flight_plan(occupancy_extent: Tuple[float, float, float, float], z_t
     return geo, s_spline, yaw_spline, pitch_spline, dist_spline, terrain_smoothed
 
 
-TERRAIN_BLEND_S_WIDTH = 0.05  # how much of the long axis, just before the occupancy extent's own
-                             # near end (s in [-TERRAIN_BLEND_S_WIDTH, 0]), blends the descent's
-                             # own flat z_top look-at plane into the real terrain profile's own
-                             # first sample, rather than switching between the two at a single
-                             # instant (s == 0 exactly): real terrain is never guaranteed to sit
-                             # exactly at z_top at the occupancy extent's own near edge (z_top is
-                             # the survey's own highest point, not necessarily located there), so
-                             # an unblended switch would leave one small, genuine step in an
-                             # otherwise continuous path. A flat synthetic profile (every test in
-                             # this package, and the simulator's own strip) already has its first
-                             # sample AT z_top, so this blend changes nothing measurable there;
-                             # it only matters for a real, undulating survey, not yet rendered.
+def _traverse_look_at_z(offset: float, s: float, z_top: float,
+                        terrain_smoothed: Sequence[float]) -> float:
+    """The traverse's own look-at Z at `offset` seconds into the flight (TOPDOWN_START_S-relative,
+    the same clock camera_pose_at's own `offset` already runs on) and long-axis fraction `s`: the
+    real, smoothed terrain height at `s`, blended against the flat z_top plane every beat outside
+    the traverse uses, over the SAME two short windows the traverse already eases pitch and
+    distance across (TRAVERSE_EASE_IN_FRACTION of TRAVERSE_S at the start, TRAVERSE_SETTLE_S at
+    the end), so the height reference is anchored to the traverse's own time boundaries, not to
+    `s`, which the end-on view's own geometry sets and this function has no say over.
 
+    Round 11 blended on `s` alone (flat z_top for s <= -TERRAIN_BLEND_S_WIDTH; the real terrain
+    outright for s >= 0), reasoning that _end_on_keyframe's own s "usually" sits behind the near
+    end (s < 0) at the traverse's own first instant, so the camera would already be inside the
+    blend, or past it, before terrain-following ever turned on. That reasoning was wrong: measured
+    directly, s at the traverse's own first instant (_end_on_keyframe's own s) is +0.31 for every
+    shape this package has ever solved, not negative at all, already well inside the old "read the
+    real terrain outright" branch with no blend run at all. On a FLAT terrain profile this was
+    invisible (the unblended real terrain IS z_top everywhere, so the skipped blend cost nothing);
+    on MRS_T1_2023ann's own real, undulating profile it produced a measured 35 cm one-frame jump
+    at frame 491 (16.4 s, the traverse's own first frame): height above the top fell from 1.85 m
+    to 1.50 m in a single frame while yaw and pitch stayed smooth, because the flat z_top plane
+    used one frame earlier (0.14 m, this survey's own highest point) met the real terrain at
+    s=0.31 (-0.20 m, this survey's own actual height that far along the transect) with no
+    transition between them at all.
 
-def _traverse_look_at_z(s: float, z_top: float, terrain_smoothed: Sequence[float]) -> float:
-    """The traverse's own look-at Z at long-axis fraction `s`: the real, smoothed terrain height
-    at `s` once `s` is at least TERRAIN_BLEND_S_WIDTH into the occupancy extent proper (0 to 1);
-    exactly `z_top` before the blend starts (s <= -TERRAIN_BLEND_S_WIDTH, where the descent from
-    the end-on view hands off into the traverse; see _end_on_keyframe's own s, usually negative,
-    sitting behind the near end); eased between the two over the blend's own short width.
-
-    This is the one change that lets the traverse sit a real survey's own camera at the diver's
-    altitude above the ACTUAL reef surface rather than above a single flat z_top plane, without
-    ever switching position formulas: every beat, including the traverse, still places the camera
-    through _position_from_look_at (look-at point, yaw, pitch, distance), the same call every
-    other beat already uses; only the look-at point's own Z changes here, continuously in `s`, so
-    the whole path stays one smooth curve. The hold, the descent (hence the flat-z_top case below,
-    matching the descent's own unchanged look-at plane with no seam at the handoff) and the
-    end-on view are never reached through this function at all (camera_pose_at calls it only
-    inside the traverse's own time window), so they stay exactly as round 10 built them, flat-
-    z_top throughout, as the coordinator's own instruction requires.
+    Blending on TIME since the traverse's own start, and time until its own end, instead, fixes
+    this by construction for whatever `s` the end-on view's own geometry hands off at, not only a
+    negative one: at `offset == TRAVERSE_START_S` exactly (the traverse's own first instant),
+    blend_in is 0 by definition (ease_in_out's own zero), so this function returns exactly z_top,
+    matching the flat plane camera_pose_at used one sample earlier outside the traverse, whatever
+    `s` and the real terrain under it happen to be. The same construction, mirrored, covers the
+    traverse's own OTHER boundary, the hand-off into the climb at `offset == TRAVERSE_START_S +
+    TRAVERSE_S`: blend_out is 0 there too, so this function again returns exactly z_top, matching
+    the flat plane the climb is about to use. Taking the min of the two blends, rather than
+    branching on which window `offset` falls in, costs nothing while the windows do not overlap
+    (true for every shape this package solves: TRAVERSE_S runs tens of seconds, the two windows a
+    few each) and degrades safely if they ever did (the smaller of the two still reaches 0 right
+    at each true boundary).
 
     A real captured terrain_profile is smoothed (smoothed_terrain_profile) before this function
     ever sees it, and _interpolated_profile_value reads it between samples rather than snapping to
-    the nearest one, so camera_pose_at's own output is continuous in `s` everywhere, including at
-    every TERRAIN_PROFILE_SAMPLE_COUNT-th sample boundary.
+    the nearest one (and clamps `s` outside [0, 1] to its nearest end sample), so camera_pose_at's
+    own output stays continuous everywhere `s` and `offset` range, including at every
+    TERRAIN_PROFILE_SAMPLE_COUNT-th sample boundary.
     """
-    if s <= -TERRAIN_BLEND_S_WIDTH:
-        return z_top
     terrain_z = _interpolated_profile_value(terrain_smoothed, s)
-    if s >= 0.0:
-        return terrain_z
-    blend = ease_in_out((s + TERRAIN_BLEND_S_WIDTH) / TERRAIN_BLEND_S_WIDTH)
+    traverse_end_s = TRAVERSE_START_S + TRAVERSE_S
+    ease_in_width_s = TRAVERSE_EASE_IN_FRACTION * TRAVERSE_S
+    blend_in = ease_in_out((offset - TRAVERSE_START_S) / ease_in_width_s)
+    blend_out = ease_in_out((traverse_end_s - offset) / TRAVERSE_SETTLE_S)
+    blend = min(blend_in, blend_out)
     return z_top + (terrain_z - z_top) * blend
 
 
@@ -1448,7 +1456,7 @@ def camera_pose_at(t_s: float, occupancy_extent: Tuple[float, float, float, floa
     pitch = pitch_spline.value_at(offset)
     distance = dist_spline.value_at(offset)
     in_traverse = TRAVERSE_START_S <= offset <= TRAVERSE_START_S + TRAVERSE_S
-    look_at_z = _traverse_look_at_z(s, z_top, terrain_smoothed) if in_traverse else z_top
+    look_at_z = _traverse_look_at_z(offset, s, z_top, terrain_smoothed) if in_traverse else z_top
     look_at = (*geo.along_world(s), look_at_z)
     x, y, z = _position_from_look_at(look_at, yaw, pitch, distance)
     return CameraPose3D(x=x, y=y, z=z, yaw_deg=yaw, pitch_deg=pitch, shift_y=0.0,

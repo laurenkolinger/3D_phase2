@@ -45,6 +45,11 @@ PREPARED_VERSION = "v1.0.0"
 # has been 3 (both cards) since 2026-11-03 (decision record 0002, Amendment), and
 # 1.0.0 keeps its 0 as history.
 PREPARED_GPU_MASK = 0
+# 1.0.0 also predates the Sketchfab copy (sketchfab: added 2026-11-06): the key is inherited from
+# the module defaults when v1.0.0 is loaded through params.load (it carries no sketchfab: line of
+# its own to override), so a live comparison needs it folded in; the raw file on disk never gains
+# it, the same historical-snapshot rule gpu_mask follows above.
+NEW_SINCE_PREPARED = ("sketchfab",)
 # The header keys the parameter store writes, in its order (voyagertools/paramsstore.py HEADER_KEYS).
 STORE_HEADER_ORDER = ("params_version", "phase", "kind", "status", "branch", "base_ref", "run_id",
                       "description", "why", "saved_at", "saved_by")
@@ -143,7 +148,9 @@ def test_the_prepared_version_holds_the_module_defaults_but_the_card_mask():
     assert values == defaults and version == "1.0.0"
     assert params.load()[0]["compute"]["gpu_mask"] == 3, "the module default builds on the cards"
     raw = yaml.safe_load(PREPARED.read_text(encoding="utf-8"))
-    assert list(raw) == [PHASE] and raw[PHASE] == defaults
+    on_disk = {k: v for k, v in defaults.items() if k not in NEW_SINCE_PREPARED}
+    assert list(raw) == [PHASE] and raw[PHASE] == on_disk
+    assert not (set(raw[PHASE]) & set(NEW_SINCE_PREPARED)), "a key new since 1.0.0 must stay out of the frozen file"
 
 
 def test_the_prepared_version_carries_the_store_header_in_the_store_order():

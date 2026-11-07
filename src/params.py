@@ -21,6 +21,14 @@ VERSION_LINE = re.compile(r"^#\s*params_version:\s*(\S+)\s*$", re.MULTILINE)
 MAX_PREVIEW_SIDE_PX = 16384
 MIN_PREVIEW_SIDE_PX = 64
 MAX_GPU_MASK = 2 ** 16 - 1
+# sketchfab.max_faces and sketchfab.texture_size_px: the same order of magnitude as preview's own
+# pixel bounds, wide enough for a real survey (the brief's default is 1,000,000 faces and an 8192
+# texture page) while still refusing an obvious typo (0, or a texture far past what Sketchfab or
+# a browser GPU can hold).
+MIN_SKETCHFAB_FACES = 1000
+MAX_SKETCHFAB_FACES = 10_000_000
+MIN_SKETCHFAB_TEXTURE_PX = 64
+MAX_SKETCHFAB_TEXTURE_PX = 16384
 # The DEM source Voyager 2 rebuilds itself; any other source is exported as built.
 DEM_REBUILT = "model"
 # texture_tone.MAX_THREADS, copied rather than imported: this file is also loaded under the UI venv
@@ -37,7 +45,7 @@ CHOICES = {
 NON_NEGATIVE = {("min_free_disk_gb",), ("compute", "min_available_gb"), ("dem", "resolution_mm"),
                 ("orthomosaic", "resolution_mm")}
 POSITIVE = {("output_estimate_gb_per_timepoint",), ("working_estimate_gb_per_timepoint",), ("psx", "upload_cap_gb"),
-           ("colour_correction", "timeout_s"), ("flyover", "timeout_s")}
+           ("colour_correction", "timeout_s"), ("flyover", "timeout_s"), ("sketchfab", "max_upload_mb")}
 GB = 1_000_000_000
 
 
@@ -118,6 +126,28 @@ def _validate(params: dict, path: Path) -> None:
     flyover = params["flyover"]
     if not isinstance(flyover["interpreter"], str) or not flyover["interpreter"].strip():
         raise ParamsError(f"{path}: flyover.interpreter must be the path of a python interpreter")
+    _validate_sketchfab(params["sketchfab"], path)
+
+
+def _validate_sketchfab(sketchfab: dict, path: Path) -> None:
+    """Range and type checks on the sketchfab: block, split out of _validate for its own clarity."""
+    faces = sketchfab["max_faces"]
+    if isinstance(faces, bool) or not isinstance(faces, int) or not MIN_SKETCHFAB_FACES <= faces <= MAX_SKETCHFAB_FACES:
+        raise ParamsError(f"{path}: sketchfab.max_faces must be a whole number from "
+                          f"{MIN_SKETCHFAB_FACES} to {MAX_SKETCHFAB_FACES}")
+    texture_px = sketchfab["texture_size_px"]
+    if isinstance(texture_px, bool) or not isinstance(texture_px, int) or not (
+            MIN_SKETCHFAB_TEXTURE_PX <= texture_px <= MAX_SKETCHFAB_TEXTURE_PX):
+        raise ParamsError(f"{path}: sketchfab.texture_size_px must be a whole number from "
+                          f"{MIN_SKETCHFAB_TEXTURE_PX} to {MAX_SKETCHFAB_TEXTURE_PX}")
+    if not isinstance(sketchfab["keyring_entry"], str) or not sketchfab["keyring_entry"].strip():
+        raise ParamsError(f"{path}: sketchfab.keyring_entry must be the keyring entry name")
+    tags = sketchfab["tags"]
+    if not isinstance(tags, list) or not all(isinstance(t, str) and t.strip() for t in tags):
+        raise ParamsError(f"{path}: sketchfab.tags must be a list of non-empty strings")
+    for flag in ("enabled", "is_private", "is_draft"):
+        if not isinstance(sketchfab[flag], bool):
+            raise ParamsError(f"{path}: sketchfab.{flag} must be true or false")
 
 
 def run_estimate_bytes(params: dict, timepoints: int) -> int:

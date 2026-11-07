@@ -98,10 +98,23 @@ KEYFRAME_SETTLE_S = 1.5  # how long the designed shape holds the hold's own exac
                          # segments in _flight_keyframes's own docstring): small next to any
                          # beat's own duration (5 to 20 s), so it does not change the pacing Lauren
                          # approved in any way a person would notice.
-ZOOM_SETTLE_S = 1.0  # a second, shorter settle, between the early and late parts of the zoom
+ZOOM_SETTLE_S = 0.4  # a second, shorter settle, between the early and late parts of the zoom
                      # return (see f5b and f5c in _flight_keyframes's own body): the same fix as
                      # KEYFRAME_SETTLE_S, for the same reason, at a second boundary round 10 added
-                     # and round 11 keeps ("the zoom return is unchanged").
+                     # and round 11 keeps ("the zoom return is unchanged"). Round 12: every top-down
+                     # frame now sharing the hold's own yaw (not a separate nadir convention)
+                     # makes the early zoom return's own unwind a full, consistent 360 degrees on
+                     # every survey (confirmed directly, by proof and by measurement), where an
+                     # earlier version sometimes unwound less by a coincidence of which absolute
+                     # yaw values the nadir and hold conventions happened to differ by; shortening
+                     # this settle (1.0 to 0.4) hands the unwind the time that frees up, without
+                     # touching the late zoom return's own share, and keeps every shape tested
+                     # (including a 20 x 4 m survey, this round's own widest) under the smoothness
+                     # cap again.
+# A full 360-degree unwind, not a shorter, shape-dependent one, is now simply what every survey's
+# own early zoom return does: the loop closes exactly regardless (the orbit's own +360 and this
+# unwind's own -360 are equal and opposite in every case, by the accumulate-yaw proof above), it
+# is just not always the smaller number an earlier version sometimes got by coincidence.
 MIN_SAMPLES_PER_SEGMENT = 4  # every segment, however short, gets at least this many keyframes:
                             # see n_samples's own comment in _flight_keyframes for why a short,
                             # two-keyframe segment is not enough on its own to hold a shape flat.
@@ -159,12 +172,21 @@ WIDTH_FIT_VISIBILITY_SLACK_FRACTION = 0.2  # how far past the frame's own opposi
 # the diver above the model, but at an angle"). The altitude is a real, per-survey input
 # (DEFAULT_DIVER_ALTITUDE_M below is this module's own fallback only; flyover.py's own
 # --diver-altitude-m is the real setting); pitch is SOLVED from that altitude (the pitch at which
-# the full width spans the bottom edge of frame at exactly that height), not the other way round,
-# bounded and held constant through the whole beat so the camera never tilts mid-glide.
+# the full width spans the frame's own centre, the look-at point, at exactly that height; round
+# 12, Lauren: "Check the full width at the look-at point... not at the bottom edge"), not the
+# other way round. Held constant through the steady part of the beat, after a brief descent (round
+# 12: "Descend from the end-on view to the diver's altitude within the first 15 percent of the
+# traverse, then hold that altitude... for the rest of the length"), so the camera never tilts
+# mid-glide once it has settled.
 DEFAULT_DIVER_ALTITUDE_M = 1.0  # used only when no caller passes a real, per-survey altitude
-TRAVERSE_PITCH_MIN_DEG = 25.0
+TRAVERSE_PITCH_MIN_DEG = 15.0  # round 12, Lauren: "bounded 15 to 60 degrees"
 TRAVERSE_PITCH_MAX_DEG = 60.0
 TRAVERSE_PITCH_BISECTION_TOLERANCE_DEG = 0.01
+TRAVERSE_EASE_IN_FRACTION = 0.15  # round 12, Lauren: "within the first 15 percent of the traverse"
+TRAVERSE_SETTLE_S = 1.0  # matches ZOOM_SETTLE_S's own magnitude: a short settle at the steady
+                         # traverse pitch and distance, on each side of the ease-in's own short
+                         # span, the same kink-removing fix KEYFRAME_SETTLE_S and ZOOM_SETTLE_S
+                         # already use elsewhere in this file
 TERRAIN_PROFILE_SAMPLE_COUNT = 200  # how many evenly spaced samples along the occupancy extent's
                                     # own long axis terrain_profile carries, near to far; the
                                     # caller (blender_flyover_render.py, from the real
@@ -918,25 +940,24 @@ def width_is_fit(x: float, y: float, z: float, yaw_deg: float, pitch_deg: float,
     return all(abs(c) <= limit + WIDTH_FIT_TOLERANCE for c in width_coords)
 
 
-def _width_fit_height_at_bottom_edge(short_extent: float, pitch_deg: float,
-                                     margin_fraction: float = WIDTH_FIT_MARGIN_FRACTION) -> float:
+def _width_fit_height_at_centre(short_extent: float, pitch_deg: float,
+                                margin_fraction: float = WIDTH_FIT_MARGIN_FRACTION) -> float:
     """The height above z_top at which a camera looking forward at `pitch_deg` sees `short_extent`
-    (with `margin_fraction` of extra room) spanning exactly the BOTTOM edge of its own frame
-    (Lauren: "the traverse... at the height where the full width spans the bottom edge of the
-    frame with the margin").
+    (with `margin_fraction` of extra room) spanning exactly the full WIDTH at the frame's own
+    CENTRE (the look-at point, screen u=0, v=0), not the bottom edge (Lauren, round 12: "Check the
+    full width at the look-at point (the frame centre), not at the bottom edge. The near reef may
+    be cut at the bottom corners"): width_is_fit itself already checks at the camera's own gaze
+    point (_gaze_ground_point), so this aligns the DESIGN target with what the TEST predicate
+    actually measures, rather than the stricter, taller bottom-edge target an earlier version used.
 
     Derivation: the camera's own RIGHT vector has no vertical (Z) component at any pitch, so for
-    any fixed screen-row v, every point along it reaches z_top at the SAME ray parameter t(v)
-    (varying u changes only the horizontal part of the ray, never its Z component); the row's own
-    full width is then 2 * t(v) * half_h_tan. At the bottom row (v=-1, the steepest, nearest ray)
-    t = height / (sin(pitch) + cos(pitch) * half_v_tan) (the v=-1 ray's own downward angle is
-    pitch plus the half vertical field of view). Solving 2 * t * half_h_tan =
-    short_extent * (1 + margin_fraction) for height gives the formula below. Floored at
-    MIN_HEIGHT_ABOVE_TOP_M.
+    any fixed screen-row v, every point along it reaches z_top at the SAME ray parameter t(v); the
+    row's own full width is then 2 * t(v) * half_h_tan. At the centre row (v=0, the forward ray
+    itself) t = height / sin(pitch) (the forward ray's own downward angle is exactly pitch).
+    Solving 2 * t * half_h_tan = short_extent * (1 + margin_fraction) for height gives the formula
+    below. Floored at MIN_HEIGHT_ABOVE_TOP_M.
     """
-    pitch_rad = math.radians(pitch_deg)
-    height = (short_extent * (1.0 + margin_fraction)
-             * (math.sin(pitch_rad) + math.cos(pitch_rad) * _HALF_V_FOV_TAN) / (2.0 * _HALF_H_FOV_TAN))
+    height = short_extent * (1.0 + margin_fraction) * math.sin(math.radians(pitch_deg)) / (2.0 * _HALF_H_FOV_TAN)
     return max(MIN_HEIGHT_ABOVE_TOP_M, height)
 
 
@@ -945,25 +966,24 @@ def _solve_traverse_pitch(short_extent: float, altitude_m: float,
                           pitch_min_deg: float = TRAVERSE_PITCH_MIN_DEG,
                           pitch_max_deg: float = TRAVERSE_PITCH_MAX_DEG) -> float:
     """The pitch, bounded to [`pitch_min_deg`, `pitch_max_deg`], at which
-    _width_fit_height_at_bottom_edge(short_extent, pitch) exactly equals `altitude_m` (Lauren: "The
-    camera is tilted forward and down at the pitch that makes the full width span the bottom edge
-    of the frame at that altitude, bounded between 25 and 60 degrees").
+    _width_fit_height_at_centre(short_extent, pitch) exactly equals `altitude_m` (Lauren, round
+    12: "Solve the pitch from that, bounded 15 to 60 degrees; for a 1.5 m strip at 0.685 m that
+    gives about 31 degrees" -- verified directly: 31.51 degrees).
 
-    _width_fit_height_at_bottom_edge is strictly increasing in pitch over this bound's own range
-    (its own derivative, cos(pitch) - sin(pitch) * half_v_tan, stays positive until pitch exceeds
-    about 71 degrees, comfortably past pitch_max_deg's own default of 60), so a bisection is
-    well-posed; clamped to the nearer bound when `altitude_m` is outside what any in-range pitch
-    can produce (an unusually close or far altitude on an unusually wide or narrow transect), a
-    tight-as-possible answer rather than an out-of-range pitch.
+    _width_fit_height_at_centre is strictly increasing in pitch over [0, 90) degrees (sin is
+    strictly increasing there), so a bisection is well-posed; clamped to the nearer bound when
+    `altitude_m` is outside what any in-range pitch can produce (an unusually close or far
+    altitude on an unusually wide or narrow transect), a tight-as-possible answer rather than an
+    out-of-range pitch.
     """
-    if _width_fit_height_at_bottom_edge(short_extent, pitch_min_deg, margin_fraction) >= altitude_m:
+    if _width_fit_height_at_centre(short_extent, pitch_min_deg, margin_fraction) >= altitude_m:
         return pitch_min_deg
-    if _width_fit_height_at_bottom_edge(short_extent, pitch_max_deg, margin_fraction) <= altitude_m:
+    if _width_fit_height_at_centre(short_extent, pitch_max_deg, margin_fraction) <= altitude_m:
         return pitch_max_deg
     lo, hi = pitch_min_deg, pitch_max_deg
     while hi - lo > TRAVERSE_PITCH_BISECTION_TOLERANCE_DEG:
         mid = (lo + hi) / 2.0
-        if _width_fit_height_at_bottom_edge(short_extent, mid, margin_fraction) < altitude_m:
+        if _width_fit_height_at_centre(short_extent, mid, margin_fraction) < altitude_m:
             lo = mid
         else:
             hi = mid
@@ -1002,9 +1022,9 @@ def _orbit_width_fit_distance(short_extent: float, pitch_deg: float = ORBIT_PITC
     on its own terms but answers the wrong question: it is the worst case only among angles where
     the width stays perpendicular to the camera's own view direction. At the OTHER extreme, where
     the camera's own FORWARD direction points along the width instead, the width's two edges sit
-    at different depths from the camera (nearer and farther along the view axis, exactly the near
-    and far asymmetry _width_fit_height_at_bottom_edge's own derivation already handles for the
-    transect's length), which the old formula never accounted for at all (confirmed directly: at
+    at different depths from the camera (nearer and farther along the view axis, the same kind of
+    near and far asymmetry _solve_end_on_pose's own angle-to-screen-v mapping already handles for
+    the transect's length), which the old formula never accounted for at all (confirmed directly: at
     its own distance, roughly half of a full sweep's own angles failed width_is_fit, the near/far
     edge having swept well past the margin). This solves for the worst case AT THAT extreme
     instead, which a fine sweep (3600 points per shape, several shapes) confirms is itself the
@@ -1080,22 +1100,68 @@ def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
     dist_traverse = diver_altitude_m / math.sin(math.radians(traverse_pitch))
     d_topdown = _width_fit_height_at_frame_height(geo.short_extent)
     d_orbit = _orbit_width_fit_distance(geo.short_extent)
-    yaw_nadir = geo.nadir_yaw_deg
+    # The topdown pass (and, to meet it, the climb's own late yaw and the orbit's own early yaw)
+    # use the HOLD's own yaw, not a separate nadir convention, so every top-down frame reads the
+    # same way the hold itself does (round 12, Lauren: "Every top-down frame keeps the hold's own
+    # orientation, start end on the left"; an earlier version used geo.nadir_yaw_deg instead,
+    # deliberately the OPPOSITE of hold_yaw_deg, which is exactly the 180-degree flip Lauren
+    # found: "at 52.8 s the green start end is on the right").
     yaw_facing = _yaw_facing(*geo.direction)
     yaw_hold = geo.hold_yaw_deg
     s_hold = 0.5  # the occupancy extent's own centre, by definition of near_world/far_world
 
+    # The topdown pass's own frame, at nadir height d_topdown, spans this many real metres along
+    # the long axis either side of its own centre (half_h_tan's own ground reach at that height);
+    # inset_fraction is that reach as a fraction of the whole long axis, so starting and ending the
+    # pass this far short of each true end keeps the pass's own FRAME (not just its centre) inside
+    # the transect throughout (round 12, Lauren: "The pass also runs past the end, leaving a third
+    # of the frame black beyond it... the pass's frame stays inside the strip's ends"). Clamped to
+    # 0.49 so an unusually short, wide survey (the frame's own length reach already exceeding half
+    # the transect's own length) still leaves a valid, if narrow, s range rather than an inverted one.
+    inset_fraction = min(0.49, (d_topdown * _HALF_H_FOV_TAN) / geo.long_extent)
+
     f1 = ORBIT_DOWN_S
+    f1e = f1 + TRAVERSE_EASE_IN_FRACTION * TRAVERSE_S  # the traverse's own brief descent from the
+                                                       # end-on view's own height to the diver's
+                                                       # own altitude (round 12, Lauren: "Descend
+                                                       # from the end-on view to the diver's
+                                                       # altitude within the first 15 percent of
+                                                       # the traverse, then hold that altitude,
+                                                       # terrain-following, for the rest of the
+                                                       # length"): an earlier version eased pitch
+                                                       # and distance across the WHOLE traverse,
+                                                       # so the camera was still descending when it
+                                                       # reached the far end (confirmed directly:
+                                                       # the diver's own altitude was reached only
+                                                       # at about 33 s, near the end of an about 22
+                                                       # s beat). s_e below follows the same 15
+                                                       # percent fraction of the REMAINING distance
+                                                       # to the far end, so the glide's own pacing
+                                                       # stays smooth through the split.
+    s_e = s_endon + TRAVERSE_EASE_IN_FRACTION * (1.0 - s_endon)
+    f1_settle = f1e + TRAVERSE_SETTLE_S  # a short settle at the steady traverse pitch and
+                                        # distance, the same fix KEYFRAME_SETTLE_S and
+                                        # ZOOM_SETTLE_S are built for: the ease-in's own few
+                                        # samples (a short span) meeting the hold's own long, flat
+                                        # stretch right at f1e creates a kink the spline answers
+                                        # with real, measured overshoot (height dipping below the
+                                        # diver's own altitude by several centimetres just past the
+                                        # split, confirmed directly). A matching settle before f2
+                                        # (f2_settle below) removes the same kink where the hold
+                                        # meets the climb.
     f2 = f1 + TRAVERSE_S
-    f2b = f2 + 0.5 * FLY_UP_S  # the climb's own yaw starts rotating toward yaw_nadir only after
-                              # this point, once pitch and distance are already most of the way
-                              # to their own nadir values: rotating yaw while pitch is still
-                              # oblique AND close to yaw_nadir's own convention is exactly the
-                              # combination that failed width-fit (measured directly: pitch near
-                              # 80 degrees together with yaw already within about 20 degrees of
-                              # yaw_nadir pushed the gaze point's own width outside frame, though
-                              # the climb's own two endpoints, each safe on their own, never showed
-                              # it); finishing pitch and distance first removes that combination
+    f2_settle = f2 - TRAVERSE_SETTLE_S
+    f2b = f2 + 0.5 * FLY_UP_S  # the climb's own yaw starts rotating toward the topdown pass's own
+                              # orientation only after this point, once pitch and distance are
+                              # already most of the way to their own nadir values: rotating yaw
+                              # while pitch is still oblique AND close to the nadir convention is
+                              # exactly the combination that failed width-fit (measured directly:
+                              # pitch near 80 degrees together with yaw already within about 20
+                              # degrees of nadir pushed the gaze point's own width outside frame,
+                              # though the climb's own two endpoints, each safe on their own, never
+                              # showed it); finishing pitch and distance first removes that
+                              # combination, regardless of which nadir-compatible yaw value the
+                              # pass itself ends up using
     f3 = f2 + FLY_UP_S
     f4 = f3 + TOPDOWN_PASS_S
     f4_settle = f4 + 0.05 * ORBIT_AROUND_S  # a short settle at the topdown pass's own exact
@@ -1168,17 +1234,23 @@ def _flight_keyframes(geo: _Geometry, diver_altitude_m: float
         d_contain, d_contain, False, False),                              # settle out of the hold
         (settle_out_end, f1, s_hold, s_endon, yaw_endon, TOPDOWN_PITCH_DEG, pitch_endon,
         d_contain, dist_endon, False, False),                            # (2) descend to end-on
-        (f1, f2, s_endon, 1.0, yaw_facing, pitch_endon, traverse_pitch,
-        dist_endon, dist_traverse, False, False),                        # (3) traverse
+        (f1, f1e, s_endon, s_e, yaw_facing, pitch_endon, traverse_pitch,
+        dist_endon, dist_traverse, False, False),                        # (3a) traverse: descend
+        (f1e, f1_settle, s_e, s_e, yaw_facing, traverse_pitch, traverse_pitch,
+        dist_traverse, dist_traverse, False, False),                     # settle after the descend
+        (f1_settle, f2_settle, s_e, 1.0, yaw_facing, traverse_pitch, traverse_pitch,
+        dist_traverse, dist_traverse, False, False),                     # (3b) traverse: hold
+        (f2_settle, f2, 1.0, 1.0, yaw_facing, traverse_pitch, traverse_pitch,
+        dist_traverse, dist_traverse, False, False),                     # settle before the climb
         (f2, f2b, 1.0, 1.0, yaw_facing, traverse_pitch, TOPDOWN_PITCH_DEG,
         dist_traverse, d_topdown, False, False),                         # (4a) climb: pitch first
-        (f2b, f3, 1.0, 1.0, yaw_nadir, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
+        (f2b, f3, 1.0, 1.0 - inset_fraction, yaw_hold, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
         d_topdown, d_topdown, False, False),                             # (4b) climb: yaw second
-        (f3, f4, 1.0, 0.0, yaw_nadir, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
+        (f3, f4, 1.0 - inset_fraction, inset_fraction, yaw_hold, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
         d_topdown, d_topdown, False, False),                              # (5) topdown pass
-        (f4, f4_settle, 0.0, 0.0, yaw_nadir, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
+        (f4, f4_settle, inset_fraction, inset_fraction, yaw_hold, TOPDOWN_PITCH_DEG, TOPDOWN_PITCH_DEG,
         d_topdown, d_topdown, False, False),                              # settle before the orbit
-        (f4_settle, f4b, 0.0, 0.5, yaw_nadir, TOPDOWN_PITCH_DEG, ORBIT_PITCH_DEG,
+        (f4_settle, f4b, inset_fraction, 0.5, yaw_hold, TOPDOWN_PITCH_DEG, ORBIT_PITCH_DEG,
         d_topdown, d_orbit, False, True),                                 # (6) orbit ease-in
         (f4b, f5, 0.5, 0.5, None, ORBIT_PITCH_DEG, ORBIT_PITCH_DEG,
         d_orbit, d_orbit, True, False),                                  # (6) orbit sweep

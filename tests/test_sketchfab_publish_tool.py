@@ -27,6 +27,7 @@ sys.path.insert(0, str(CLONE / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fake_project  # noqa: E402
+import params as params_mod  # noqa: E402
 import registry_client  # noqa: E402
 import sketchfab_copy  # noqa: E402
 import sketchfab_publish as sp  # noqa: E402
@@ -475,6 +476,27 @@ def test_main_exit_code_ok_when_every_survey_is_published_or_skipped(tmp_path, m
     code = sp.main([])
 
     assert code == sp.EXIT_OK
+
+
+def test_main_forces_sketchfab_enabled_even_though_the_module_default_is_off(tmp_path, monkeypatch):
+    """Caught by this build's own real integration run: without this, the tool silently did
+    nothing (the module default sketchfab.enabled is false), since running this tool at all is
+    itself the enabling action, independent of the automatic per-survey step's own switch."""
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    registry_client.update(READABLE_ID, step2_status="complete")
+    assert params_mod.load()[0]["sketchfab"]["enabled"] is False  # the module default, unchanged
+    captured = {}
+
+    def capture(row, settings, *a, **k):
+        captured["settings"] = settings
+        return {"readable_id": row["readable_id"], "status": "dry_run", "reason": "", "sketchfab_url": None}
+
+    monkeypatch.setattr(sp, "process_survey", capture)
+
+    sp.main(["--readable-id", READABLE_ID, "--dry-run"])
+
+    assert captured["settings"]["enabled"] is True
 
 
 def test_main_with_explicit_readable_ids_only_processes_those(tmp_path, monkeypatch):

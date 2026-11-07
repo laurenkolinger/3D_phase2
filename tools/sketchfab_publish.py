@@ -345,7 +345,12 @@ def main(argv: Optional[list] = None) -> int:
     except params_mod.ParamsError as exc:
         print(f"sketchfab_publish refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    settings = values["sketchfab"]
+    # This tool's own invocation is the enabling action: an operator runs it precisely to build
+    # (and unless --dry-run, publish) a survey's Sketchfab copy regardless of whether the
+    # automatic per-survey step (sketchfab.enabled, read by step2_export.py on every Voyager 2
+    # run) happens to be on or off; every other setting (max_faces, texture_size_px, and so on)
+    # still comes from the configured defaults or --params-file.
+    settings = dict(values["sketchfab"], enabled=True)
     registry_client.configure(test_run=False)
     ids = requested_ids(args.readable_ids)
     try:

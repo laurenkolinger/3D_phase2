@@ -196,9 +196,9 @@ def parse_readable_id(readable_id: str) -> Optional[SurveyId]:
 
 
 def season_token(parsed: SurveyId) -> str:
-    """The exact token sketchfab.skip_seasons lists for a survey: its year immediately followed
-    by its season token, for example "2023ann" or "2024_pbl". The year is part of the token
-    because Lauren's own exclusion ruling is made year by year, never by season alone.
+    """The exact token SKETCHFAB_EXCLUDED_SEASONS lists for a survey: its year immediately
+    followed by its season token, for example "2023ann" or "2024_pbl". The year is part of the
+    token because Lauren's own exclusion ruling is made year by year, never by season alone.
 
     Example:
         >>> season_token(SurveyId("MRS", 1, 2024, "_pbl"))
@@ -207,26 +207,36 @@ def season_token(parsed: SurveyId) -> str:
     return f"{parsed.year}{parsed.season_token}"
 
 
-def skip_reason(readable_id: str, skip_seasons) -> Optional[str]:
-    """None when readable_id's season is not in `skip_seasons`; otherwise the plain reason a
-    caller can fold into its own note or refusal, naming the excluded token. Shared by
-    step2_export.py's step_sketchfab (a note, never a failure) and tools/sketchfab_publish.py's
-    process_survey (a refusal unless --force), so the wording stays identical between the
-    automatic and the retroactive path.
+#  Lauren's own ruling, hardcoded rather than a setting (review, T20261107: "hardcode hide the
+# 23 ann and 24 pbl, but keep everything else"): these two survey seasons never reach Sketchfab
+# through the automatic per-survey step, no matter what a params file says; every other season
+# does, 2025 annual and later included. Each token is a survey year immediately followed by its
+# season (ann or _pbl), so the exclusion is decided year by year, never blanket across every
+# year's annual or post-bleaching survey. tools/sketchfab_publish.py's own --force still
+# overrides this for a deliberate one-off; nothing overrides it for the automatic step.
+SKETCHFAB_EXCLUDED_SEASONS = ("2023ann", "2024_pbl")
+
+
+def skip_reason(readable_id: str) -> Optional[str]:
+    """None when readable_id's season is not one of SKETCHFAB_EXCLUDED_SEASONS; otherwise the
+    plain reason a caller can fold into its own note or refusal, naming the excluded token.
+    Shared by step2_export.py's step_sketchfab (a note, never a failure) and
+    tools/sketchfab_publish.py's process_survey (a refusal unless --force), so the wording stays
+    identical between the automatic and the retroactive path.
 
     Example:
-        >>> skip_reason("MRS_T1_2023ann", ["2023ann", "2024_pbl"])
-        'its season, 2023ann, is in sketchfab.skip_seasons'
-        >>> skip_reason("MRS_T1_2025ann", ["2023ann", "2024_pbl"]) is None
+        >>> skip_reason("MRS_T1_2023ann")
+        'its season, 2023ann, is excluded from Sketchfab'
+        >>> skip_reason("MRS_T1_2025ann") is None
         True
     """
     parsed = parse_readable_id(readable_id)
     if parsed is None:
         return None
     token = season_token(parsed)
-    if token not in skip_seasons:
+    if token not in SKETCHFAB_EXCLUDED_SEASONS:
         return None
-    return f"its season, {token}, is in sketchfab.skip_seasons"
+    return f"its season, {token}, is excluded from Sketchfab"
 
 
 def period_words(parsed: SurveyId) -> str:

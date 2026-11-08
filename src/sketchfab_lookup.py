@@ -21,7 +21,9 @@ the current human title first, then readable_id, so a survey published either be
 that change is still found.
 Environment: runs under an ordinary Python (tools/sketchfab_publish.py, directly; src/run_phase2.py,
     after step 2's Metashape child has already exited), never inside Metashape. Pure standard
-    library (urllib, json, time), so it needs nothing this project does not already carry.
+    library (urllib, json, time, os, subprocess, tempfile, zipfile), so it needs nothing this
+    project does not already carry; the one external dependency the processing-failure recovery
+    below needs (Pillow) runs in a separate interpreter, never this module's own.
 
 Three callers, each bounded to SKETCHFAB_LOOKUP_TIMEOUT_S (a couple of minutes), never a wait for
 Sketchfab's own processing (that already happened inside publishData):
@@ -38,14 +40,27 @@ is known: patch_model_metadata (name, description, tags, PATCH /v3/models/{uid})
 patch_model_options (shading, background colour, orientation, PATCH /v3/models/{uid}/options),
 both from Sketchfab's own documented swagger (docs.sketchfab.com/data-api/v3/swagger.json), for
 the identical ssl reason the lookup itself lives here and never in sketchfab_copy.py.
+
+recover_failed_processing (review T20261107): BPT_T5_2025_pbl processed as FAILED on Sketchfab
+("localStorage is not defined", Sketchfab's own error) from both the original publishData call
+and a PUT re-upload of the identical zip; a Pillow re-encode of the same texture (baseline,
+quality 92, no chroma subsampling, src/sketchfab_reencode.py, run under
+sketchfab.reencode_interpreter, never this module's own interpreter) processed successfully for
+real. The same two callers that confirm a fresh publish's link call this right after
+(process_survey and Run._resolve_sketchfab_link), waiting for processing, re-encoding and
+PUT-ing again up to SKETCHFAB_REENCODE_MAX_RETRIES times, each attempt logged.
 """
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
+import zipfile
 from typing import Optional
 from datetime import datetime, timezone
 
@@ -102,6 +117,31 @@ def created_after_from_uploaded_at(uploaded_at_ast: str) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def _send_request(request: urllib.request.Request, opener, context: str) -> bytes:
+    """Send `request` through opener (urllib.request.urlopen by default; tests pass a stub) and
+    return its body; every one of this module's own API calls shares this try/except, written
+    once rather than once per call (GET, PATCH and PUT alike).
+
+    Parameters:
+        context: named in a raised SketchfabCopyError (a URL, or "a PUT re-upload of <uid>"), so
+            the message says what the call was doing when it failed.
+
+    Raises:
+        SketchfabCopyError: the status code (401 phrased as a bad token) or the network error.
+    """
+    opener = opener or urllib.request.urlopen
+    try:
+        with opener(request, timeout=SKETCHFAB_REQUEST_TIMEOUT_S) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == HTTP_UNAUTHORIZED:
+            raise SketchfabCopyError("Sketchfab refused the token (401 unauthorized); check the keyring entry "
+                                      "sketchfab_token") from exc
+        raise SketchfabCopyError(f"Sketchfab's API answered {exc.code} for {context}: {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise SketchfabCopyError(f"Sketchfab's API could not be reached for {context}: {exc.reason}") from exc
+
+
 def _api_get(url: str, token: str, opener=None) -> dict:
     """GET url with the Sketchfab token, parsed as JSON.
 
@@ -109,20 +149,12 @@ def _api_get(url: str, token: str, opener=None) -> dict:
         opener: urllib.request.urlopen by default; tests pass a stub.
     Raises:
         SketchfabCopyError: naming the status code (401 phrased as a bad
-            token) or the network error.
+            token), the network error, or an answer that is not valid JSON.
     """
-    opener = opener or urllib.request.urlopen
     request = urllib.request.Request(url, headers={"Authorization": f"Token {token}"})
+    body = _send_request(request, opener, url)
     try:
-        with opener(request, timeout=SKETCHFAB_REQUEST_TIMEOUT_S) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code == HTTP_UNAUTHORIZED:
-            raise SketchfabCopyError("Sketchfab refused the token (401 unauthorized); check the keyring entry "
-                                      "sketchfab_token") from exc
-        raise SketchfabCopyError(f"Sketchfab's API answered {exc.code} for {url}: {exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise SketchfabCopyError(f"Sketchfab's API could not be reached at {url}: {exc.reason}") from exc
+        return json.loads(body.decode("utf-8"))
     except ValueError as exc:
         raise SketchfabCopyError(f"Sketchfab's API answer for {url} is not valid JSON: {exc}") from exc
 
@@ -252,12 +284,22 @@ def find_uploaded_model_trying_titles(token: str, titles: list, created_after: s
 
 # -- PATCHing an already-published model: metadata, then viewer options -------------------------
 
+def _form_value(value) -> str:
+    """value as the one text form a multipart/form-data field actually carries: Sketchfab's own
+    curl examples for a boolean formData field (PATCH /v3/models/{uid}'s own private and
+    isPublished) use lowercase true and false, never Python's own str(True) == "True"; every
+    other value (a string, an int) is unaffected."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
 def _multipart_body(fields: dict) -> tuple:
     """(body bytes, Content-Type header value) of `fields` as multipart/form-data.
 
-    A plain string, int or float value becomes one form field; a list or tuple value becomes one
-    field per item, under the same name (Sketchfab's own collectionFormat: multi for tags, PATCH
-    /v3/models/{uid}'s own swagger entry).
+    A plain string, int, float or bool value becomes one form field (_form_value's own rule for
+    a bool); a list or tuple value becomes one field per item, under the same name (Sketchfab's
+    own collectionFormat: multi for tags, PATCH /v3/models/{uid}'s own swagger entry).
     """
     boundary = uuid.uuid4().hex
     lines = []
@@ -267,7 +309,7 @@ def _multipart_body(fields: dict) -> tuple:
             lines.append(f"--{boundary}")
             lines.append(f'Content-Disposition: form-data; name="{name}"')
             lines.append("")
-            lines.append(str(one))
+            lines.append(_form_value(one))
     lines.append(f"--{boundary}--")
     lines.append("")
     return "\r\n".join(lines).encode("utf-8"), f"multipart/form-data; boundary={boundary}"
@@ -282,20 +324,70 @@ def _api_patch(url: str, token: str, fields: dict, opener=None) -> None:
         SketchfabCopyError: naming the status code (401 phrased as a bad
             token) or the network error.
     """
-    opener = opener or urllib.request.urlopen
     body, content_type = _multipart_body(fields)
     request = urllib.request.Request(url, data=body, method="PATCH",
                                       headers={"Authorization": f"Token {token}", "Content-Type": content_type})
+    _send_request(request, opener, url)
+
+
+def _multipart_body_with_file(fields: dict, file_field_name: str, filename: str, file_bytes: bytes) -> tuple:
+    """(body bytes, Content-Type header value) of `fields` (_form_value's own rule for each,
+    the same as _multipart_body) plus one binary file part, as multipart/form-data.
+
+    _multipart_body's own body is built as text and only encoded to bytes at the very end, which
+    cannot carry an arbitrary file's bytes safely (a zip is not valid UTF-8 in general, so
+    decoding and re-encoding it that way would corrupt it); this instead builds the body as bytes
+    throughout, joined with the same b"\\r\\n" _multipart_body joins its own text lines with, so
+    the file's own bytes are never decoded or re-encoded, only concatenated.
+    """
+    boundary = uuid.uuid4().hex
+    lines = []
+    for name, value in fields.items():
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for one in values:
+            lines.append(f"--{boundary}".encode("utf-8"))
+            lines.append(f'Content-Disposition: form-data; name="{name}"'.encode("utf-8"))
+            lines.append(b"")
+            lines.append(_form_value(one).encode("utf-8"))
+    lines.append(f"--{boundary}".encode("utf-8"))
+    lines.append(f'Content-Disposition: form-data; name="{file_field_name}"; filename="{filename}"'
+                .encode("utf-8"))
+    lines.append(b"Content-Type: application/zip")
+    lines.append(b"")
+    lines.append(file_bytes)
+    lines.append(f"--{boundary}--".encode("utf-8"))
+    lines.append(b"")
+    return b"\r\n".join(lines), f"multipart/form-data; boundary={boundary}"
+
+
+def put_model_file(token: str, uid: str, zip_path: str, opener=None) -> None:
+    """PUT a new archive onto the already-published model `uid` (Sketchfab's own swagger PUT
+    /v3/models/{uid}: "Reuploads a model", modelFile the one required field), replacing its
+    files but leaving its name, description, tags and every other field as they already are
+    (every optional PUT field left out here).
+
+    The Sketchfab processing-failure recovery's own re-upload step (review T20261107): Metashape's
+    own JPEG texture occasionally trips Sketchfab's own processing pipeline ("localStorage is not
+    defined", Sketchfab's own error); rebuild_zip_with_reencoded_texture builds the archive this
+    sends, a Pillow re-encode of the identical texture that processed successfully for real on
+    BPT_T5_2025_pbl.
+
+    Parameters:
+        opener: urllib.request.urlopen by default; tests pass a stub.
+
+    Raises:
+        SketchfabCopyError: zip_path cannot be read, the status code (401 phrased as a bad
+            token), or the network error.
+    """
     try:
-        with opener(request, timeout=SKETCHFAB_REQUEST_TIMEOUT_S) as response:
-            response.read()
-    except urllib.error.HTTPError as exc:
-        if exc.code == HTTP_UNAUTHORIZED:
-            raise SketchfabCopyError("Sketchfab refused the token (401 unauthorized); check the keyring entry "
-                                      "sketchfab_token") from exc
-        raise SketchfabCopyError(f"Sketchfab's API answered {exc.code} for {url}: {exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise SketchfabCopyError(f"Sketchfab's API could not be reached at {url}: {exc.reason}") from exc
+        with open(zip_path, "rb") as handle:
+            file_bytes = handle.read()
+    except OSError as exc:
+        raise SketchfabCopyError(f"{zip_path} cannot be read for a PUT re-upload: {exc}") from exc
+    body, content_type = _multipart_body_with_file({}, "modelFile", os.path.basename(zip_path), file_bytes)
+    request = urllib.request.Request(SKETCHFAB_MODEL_URL.format(uid=uid), data=body, method="PUT",
+                                      headers={"Authorization": f"Token {token}", "Content-Type": content_type})
+    _send_request(request, opener, f"a PUT re-upload of {uid}")
 
 
 def patch_model_metadata(token: str, uid: str, title: str, description: str, tags: list, opener=None) -> None:
@@ -307,6 +399,224 @@ def patch_model_metadata(token: str, uid: str, title: str, description: str, tag
     """
     _api_patch(SKETCHFAB_MODEL_URL.format(uid=uid), token,
               {"name": title, "description": description, "tags": list(tags)}, opener=opener)
+
+
+def model_detail(token: str, uid: str, opener=None) -> dict:
+    """GET /v3/models/{uid}: the model's own current detail (confirmed from Sketchfab's own
+    swagger ModelDetail schema), including isDownloadable, a plain boolean."""
+    return _api_get(SKETCHFAB_MODEL_URL.format(uid=uid), token, opener)
+
+
+def patch_model_visibility(token: str, uid: str, *, private: bool, is_published: bool, opener=None) -> None:
+    """PATCH private and isPublished onto the already-published model `uid`.
+
+    Never includes a license (Sketchfab's own swagger, PATCH /v3/models/{uid}'s own license
+    field: "Sets a license (slug). This makes the model downloadable to others."): Lauren's own
+    ruling is public but never downloadable, and this call alone can never make a model
+    downloadable regardless of what private or is_published are set to, since nothing here ever
+    sends a license.
+    """
+    _api_patch(SKETCHFAB_MODEL_URL.format(uid=uid), token, {"private": private, "isPublished": is_published},
+              opener=opener)
+
+
+def publish_publicly(token: str, uid: str, opener=None) -> Optional[str]:
+    """PATCH the already-published model `uid` public (private false, isPublished true, no
+    license), then read it back to confirm it is still not downloadable.
+
+    Lauren's own ruling: "don't make it private. Public, but no download." No license is ever
+    sent (patch_model_visibility's own guarantee), so isDownloadable should always read false
+    afterward; this reads the model back anyway, rather than trusting that guarantee blindly, so
+    a note ever being written here is itself the alarm (review, "there must be no gaps").
+
+    Returns:
+        A plain-language note naming the problem when the model reads isDownloadable true
+        despite no license ever being sent; None when it reads false, as expected.
+    """
+    patch_model_visibility(token, uid, private=False, is_published=True, opener=opener)
+    detail = model_detail(token, uid, opener=opener)
+    if detail.get("isDownloadable"):
+        return (f"Sketchfab model {uid} reads isDownloadable true although no license was ever "
+                f"set; it should not be downloadable")
+    return None
+
+
+# == recovering from a processing failure (review T20261107) ====================================
+#
+# BPT_T5_2025_pbl processed as FAILED on Sketchfab ("localStorage is not defined", Sketchfab's own
+# error), both from the original publishData call and from a PUT re-upload of the identical zip;
+# every other survey published so far processed fine. Re-encoding the same texture with Pillow
+# (baseline, quality 92, no chroma subsampling, src/sketchfab_reencode.py) and re-uploading by PUT
+# processed successfully for real: Metashape's own JPEG encoder (4:2:0 chroma subsampling) is what
+# occasionally trips Sketchfab's own pipeline, not the model itself. This never runs inside
+# Metashape (no ssl, no Pillow there either); it is the one place src/run_phase2.py and
+# tools/sketchfab_publish.py both call into after their own Metashape child has exited.
+
+SKETCHFAB_PROCESSING_FAILED = "failed"
+SKETCHFAB_PROCESSING_TERMINAL = frozenset({"succeeded", SKETCHFAB_PROCESSING_FAILED})
+# A couple of minutes (SKETCHFAB_LOOKUP_TIMEOUT_S) is not meant to cover Sketchfab's own
+# processing itself, only the account's model list catching up with an upload that already
+# finished (this module's own docstring); real processing of a model this size (a 100 MB plus OBJ,
+# an 8192 px texture) can run for several minutes, so this wait is its own, longer bound: no
+# official figure is published, so this is a working value, generous since nothing here holds a
+# card or blocks a person meanwhile (the Metashape child that did the work has already exited).
+SKETCHFAB_PROCESSING_WAIT_TIMEOUT_S = 600
+SKETCHFAB_PROCESSING_WAIT_POLL_S = 15
+SKETCHFAB_REENCODE_MAX_RETRIES = 2
+
+
+def processing_status(detail: dict) -> Optional[str]:
+    """detail["status"]["processing"] (Sketchfab's own swagger ProcessingStatus enum: "pending",
+    "processing", "succeeded" or "failed", lowercase; model_detail's own return shape), or None
+    when `detail` carries no readable status.processing at all (an unexpected answer shape,
+    never raised here: the caller decides what an unreadable status means for its own retry).
+    """
+    status = detail.get("status")
+    if not isinstance(status, dict):
+        return None
+    value = status.get("processing")
+    return value if isinstance(value, str) else None
+
+
+def wait_for_processing(token: str, uid: str, *, timeout_s: float = SKETCHFAB_PROCESSING_WAIT_TIMEOUT_S,
+                        poll_interval_s: float = SKETCHFAB_PROCESSING_WAIT_POLL_S,
+                        opener=None, sleep=None) -> Optional[str]:
+    """Poll GET /v3/models/{uid} until processing_status reaches a terminal state ("succeeded" or
+    "failed") or timeout_s elapses.
+
+    Parameters:
+        opener: urllib.request.urlopen by default; tests pass a stub.
+        sleep: time.sleep by default; tests pass a stub.
+
+    Returns:
+        The last status read: "succeeded", "failed", a non-terminal one ("pending" or
+        "processing", when timeout_s elapsed first) or None (the API's own answer never carried a
+        readable status.processing at all). Never raises for a non-terminal or unreadable status:
+        the caller decides what either means for the survey, a note or a retry, never a crash.
+    """
+    sleep = sleep or time.sleep
+    deadline = time.monotonic() + timeout_s
+    while True:
+        status = processing_status(model_detail(token, uid, opener=opener))
+        if status in SKETCHFAB_PROCESSING_TERMINAL or time.monotonic() >= deadline:
+            return status
+        sleep(poll_interval_s)
+
+
+def rebuild_zip_with_reencoded_texture(zip_path: str, output_zip_path: str, *, interpreter: str,
+                                       script_path: str, run=None) -> str:
+    """A copy of zip_path at output_zip_path with its one JPEG texture re-encoded by
+    src/sketchfab_reencode.py (Pillow, baseline, quality 92, no chroma subsampling), run under
+    `interpreter`; the OBJ, MTL and every other entry are copied unchanged.
+
+    Parameters:
+        interpreter: a Python with Pillow installed (sketchfab.reencode_interpreter), never the
+            interpreter running this function itself.
+        script_path: src/sketchfab_reencode.py's own path (the caller's to resolve: run_phase2.py
+            and tools/sketchfab_publish.py each keep their own src/ path already).
+        run: subprocess.run by default; tests pass a stand-in.
+
+    Returns:
+        output_zip_path.
+
+    Raises:
+        SketchfabCopyError: zip_path cannot be opened, carries no exactly-one JPEG entry, or the
+            re-encode subprocess exits non-zero (its own stderr names why: Pillow not installed,
+            or the image itself could not be read).
+    """
+    run = run or subprocess.run
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            names = archive.namelist()
+            jpeg_names = [name for name in names if name.lower().endswith((".jpg", ".jpeg"))]
+            if len(jpeg_names) != 1:
+                raise SketchfabCopyError(f"{zip_path} carries {len(jpeg_names)} JPEG entries, expected exactly 1")
+            jpeg_name = jpeg_names[0]
+            with tempfile.TemporaryDirectory() as scratch:
+                src_jpg = os.path.join(scratch, "source.jpg")
+                dst_jpg = os.path.join(scratch, "reencoded.jpg")
+                with open(src_jpg, "wb") as handle:
+                    handle.write(archive.read(jpeg_name))
+                command = [interpreter, script_path, src_jpg, dst_jpg]
+                done = run(command, capture_output=True, text=True)
+                if done.returncode != 0:
+                    raise SketchfabCopyError(f"re-encoding {jpeg_name} failed: "
+                                             f"{(done.stderr or '').strip() or f'exit {done.returncode}'}")
+                with open(dst_jpg, "rb") as handle:
+                    reencoded_bytes = handle.read()
+            with zipfile.ZipFile(output_zip_path, "w", zipfile.ZIP_DEFLATED) as out_archive:
+                for name in names:
+                    out_archive.writestr(name, reencoded_bytes if name == jpeg_name else archive.read(name))
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise SketchfabCopyError(f"{zip_path} could not be rebuilt with a re-encoded texture: {exc}") from exc
+    return output_zip_path
+
+
+def recover_failed_processing(token: str, uid: str, zip_path: str, *, interpreter: str, script_path: str,
+                              scratch_dir: str, log, opener=None, sleep=None, run=None,
+                              timeout_s: float = SKETCHFAB_PROCESSING_WAIT_TIMEOUT_S,
+                              poll_interval_s: float = SKETCHFAB_PROCESSING_WAIT_POLL_S) -> Optional[str]:
+    """When `uid`'s own processing has failed, re-encode its texture and PUT it again, up to
+    SKETCHFAB_REENCODE_MAX_RETRIES times, each attempt logged.
+
+    Parameters:
+        zip_path: the archive sketchfab_copy.py's own publish already built and uploaded once.
+        interpreter, script_path: rebuild_zip_with_reencoded_texture's own parameters.
+        scratch_dir: an existing folder this survey already owns (its own output folder, never a
+            shared or temporary one), for the rebuilt zip of each retry
+            (<scratch_dir>/sketchfab_reencode_retry_<n>.zip).
+        log: one line per step (every retry attempted, its own outcome); the caller's own
+            logging (print and append, or self.say), never this module's to invent.
+        opener: urllib.request.urlopen by default; tests pass a stub.
+        sleep: time.sleep by default; tests pass a stub.
+        run: subprocess.run by default; tests pass a stand-in for the re-encode subprocess.
+        timeout_s, poll_interval_s: wait_for_processing's own parameters, forwarded to every
+            wait this makes (the initial one and one per retry); tests pass values small enough
+            to run in well under a second rather than SKETCHFAB_PROCESSING_WAIT_TIMEOUT_S's own
+            several minutes.
+
+    Returns:
+        None when `uid` already processed, or came to process, successfully (nothing wrong to
+        report); a plain-language note naming `uid` otherwise, when it is still failed after
+        every retry, when a retry's own rebuild or re-upload could not be sent, or when a status
+        never reached succeeded or failed within wait_for_processing's own bound.
+    """
+    status = wait_for_processing(token, uid, timeout_s=timeout_s, poll_interval_s=poll_interval_s,
+                                 opener=opener, sleep=sleep)
+    if status != SKETCHFAB_PROCESSING_FAILED:
+        if status != "succeeded":
+            log(f"Sketchfab model {uid}'s own processing status is {status or 'unreadable'}, "
+               f"not confirmed succeeded within {timeout_s:.0f} seconds")
+            return (f"Sketchfab model {uid}'s own processing status is {status or 'unreadable'}, "
+                   f"not confirmed succeeded")
+        return None
+    log(f"Sketchfab model {uid}'s own processing failed; re-encoding its texture and re-uploading "
+       f"(up to {SKETCHFAB_REENCODE_MAX_RETRIES} tries)")
+    for attempt in range(1, SKETCHFAB_REENCODE_MAX_RETRIES + 1):
+        retry_zip = os.path.join(scratch_dir, f"sketchfab_reencode_retry_{attempt}.zip")
+        try:
+            rebuild_zip_with_reencoded_texture(zip_path, retry_zip, interpreter=interpreter,
+                                               script_path=script_path, run=run)
+            put_model_file(token, uid, retry_zip, opener=opener)
+        except SketchfabCopyError as exc:
+            log(f"Sketchfab model {uid}'s own retry {attempt} of {SKETCHFAB_REENCODE_MAX_RETRIES} "
+               f"could not be sent: {exc}")
+            return f"Sketchfab model {uid}'s own processing still fails and retry {attempt} could not be sent: {exc}"
+        log(f"Sketchfab model {uid}'s own retry {attempt} of {SKETCHFAB_REENCODE_MAX_RETRIES} sent; "
+           f"waiting for processing")
+        status = wait_for_processing(token, uid, timeout_s=timeout_s, poll_interval_s=poll_interval_s,
+                                     opener=opener, sleep=sleep)
+        if status == "succeeded":
+            log(f"Sketchfab model {uid}'s own retry {attempt} processed successfully")
+            return None
+        if status != SKETCHFAB_PROCESSING_FAILED:
+            log(f"Sketchfab model {uid}'s own retry {attempt} left its processing status "
+               f"{status or 'unreadable'}, not confirmed succeeded")
+            return (f"Sketchfab model {uid}'s own retry {attempt} left its processing status "
+                   f"{status or 'unreadable'}, not confirmed succeeded")
+        log(f"Sketchfab model {uid}'s own retry {attempt} of {SKETCHFAB_REENCODE_MAX_RETRIES} still failed")
+    return (f"Sketchfab model {uid}'s own processing still fails after "
+           f"{SKETCHFAB_REENCODE_MAX_RETRIES} retries")
 
 
 def patch_model_options(token: str, uid: str, *, shading: Optional[str] = None,

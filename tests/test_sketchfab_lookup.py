@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import urllib.error
+import zipfile
 
 import pytest
 
@@ -440,3 +442,393 @@ def test_find_uploaded_model_trying_titles_raises_naming_every_title_tried():
         sl.find_uploaded_model_trying_titles(TOKEN, ["Meri Shoal T1 TCRMP, 2024 Annual", "MRS_T1_2024ann"],
                                              created_after="2026-11-06T00:00:00", opener=opener,
                                              timeout_s=0.01, poll_interval_s=0.01)
+
+
+# -- model_detail, patch_model_visibility and publish_publicly: public, never downloadable ------
+#
+# Lauren's own ruling: "You MUST add the sketchfab upload to V2 and implement it. There must be
+# no gaps. Also don't make it private. Public, but no download." Sketchfab's own swagger for
+# PATCH /v3/models/{uid}: "license ... Sets a license (slug). This makes the model downloadable
+# to others." No license is ever sent here, by construction; publish_publicly reads the model
+# back anyway (GET /v3/models/{uid}, its own ModelDetail schema's isDownloadable, a plain
+# boolean) rather than trusting that construction blindly.
+
+def test_model_detail_gets_the_model_url():
+    captured = {}
+
+    def opener(request, timeout=None):
+        captured["url"] = request.full_url
+        return FakeResponse(b'{"uid": "abc123", "isDownloadable": false}')
+
+    detail = sl.model_detail(TOKEN, "abc123", opener=opener)
+
+    assert captured["url"] == "https://api.sketchfab.com/v3/models/abc123"
+    assert detail == {"uid": "abc123", "isDownloadable": False}
+
+
+def test_patch_model_visibility_sends_private_and_ispublished_never_a_license():
+    captured = {}
+
+    def opener(request, timeout=None):
+        captured["method"] = request.get_method()
+        captured["url"] = request.full_url
+        captured["fields"] = dict(_parse_multipart(request.data, request.get_header("Content-type")))
+        return FakeResponse(b"{}")
+
+    sl.patch_model_visibility(TOKEN, "abc123", private=False, is_published=True, opener=opener)
+
+    assert captured["method"] == "PATCH"
+    assert captured["url"] == "https://api.sketchfab.com/v3/models/abc123"
+    # Lowercase, matching Sketchfab's own documented curl examples (-F "isPublished=true"
+    # -F "private=false"), never Python's own str(True) == "True".
+    assert captured["fields"] == {"private": "false", "isPublished": "true"}
+    assert "license" not in captured["fields"]
+
+
+def test_form_value_encodes_a_bool_lowercase_not_the_python_str():
+    assert sl._form_value(True) == "true"
+    assert sl._form_value(False) == "false"
+
+
+def test_form_value_leaves_a_string_unchanged():
+    assert sl._form_value("shadeless") == "shadeless"
+
+
+def test_publish_publicly_patches_then_reads_back_and_is_silent_when_not_downloadable():
+    calls = []
+
+    def opener(request, timeout=None):
+        calls.append(request.get_method())
+        if request.get_method() == "PATCH":
+            return FakeResponse(b"{}")
+        return FakeResponse(b'{"isDownloadable": false}')
+
+    note = sl.publish_publicly(TOKEN, "abc123", opener=opener)
+
+    assert calls == ["PATCH", "GET"]
+    assert note is None
+
+
+def test_publish_publicly_names_the_model_when_the_read_back_still_shows_downloadable():
+    """Should never happen, since no license is ever sent; the whole point of reading the model
+    back is to catch it if it somehow still does."""
+    def opener(request, timeout=None):
+        if request.get_method() == "PATCH":
+            return FakeResponse(b"{}")
+        return FakeResponse(b'{"isDownloadable": true}')
+
+    note = sl.publish_publicly(TOKEN, "abc123", opener=opener)
+
+    assert note is not None
+    assert "abc123" in note
+    assert "isDownloadable" in note
+
+
+def test_publish_publicly_a_patch_failure_raises_before_any_read_back():
+    def opener(request, timeout=None):
+        raise urllib.error.HTTPError("https://x", 500, "Server Error", {}, None)
+
+    with pytest.raises(sl.SketchfabCopyError, match="500"):
+        sl.publish_publicly(TOKEN, "abc123", opener=opener)
+
+
+# -- recovering from a processing failure (review T20261107) -------------------------------------
+#
+# BPT_T5_2025_pbl processed as FAILED on Sketchfab from both the original publishData call and a
+# PUT re-upload of the identical zip; a Pillow re-encode of the same texture (baseline, quality
+# 92, no chroma subsampling) processed successfully for real. put_model_file, processing_status,
+# wait_for_processing, rebuild_zip_with_reencoded_texture and recover_failed_processing cover
+# that recovery, each against a stubbed opener and a stubbed subprocess run, never the real
+# network or a real Pillow.
+
+def test_multipart_body_with_file_embeds_fields_and_the_file_part():
+    body, content_type = sl._multipart_body_with_file({"isPublished": True}, "modelFile",
+                                                       "x.zip", b"ZIPBYTES")
+    assert content_type.startswith("multipart/form-data; boundary=")
+    assert b'name="isPublished"' in body and b"true" in body
+    assert b'name="modelFile"; filename="x.zip"' in body
+    assert b"Content-Type: application/zip" in body
+    assert b"ZIPBYTES" in body
+
+
+def test_multipart_body_with_file_never_decodes_the_files_own_bytes():
+    """Bytes that are not valid UTF-8 (unlike _multipart_body's own all-text fields) must still
+    reach the body exactly, never corrupted by a decode-and-re-encode round trip."""
+    not_utf8 = bytes([0xFF, 0xFE, 0x00, 0x80])
+    body, _content_type = sl._multipart_body_with_file({}, "modelFile", "x.zip", not_utf8)
+    assert not_utf8 in body
+
+
+def test_put_model_file_sends_the_zip_as_a_file_part_and_no_other_field(tmp_path):
+    """PUT /v3/models/{uid}'s own swagger: every field but modelFile is optional, and leaving
+    one out keeps that field as it already is (name, description, tags included); this call
+    sends nothing but the file, on purpose, to change only the archive."""
+    zip_path = tmp_path / "model.zip"
+    zip_path.write_bytes(b"fake zip bytes")
+    captured = {}
+
+    def opener(request, timeout=None):
+        captured["method"] = request.get_method()
+        captured["url"] = request.full_url
+        captured["auth"] = request.get_header("Authorization")
+        captured["content_type"] = request.get_header("Content-type")
+        captured["body"] = request.data
+        return FakeResponse(b"")
+
+    sl.put_model_file(TOKEN, "abc123", str(zip_path), opener=opener)
+
+    assert captured["method"] == "PUT"
+    assert captured["url"] == "https://api.sketchfab.com/v3/models/abc123"
+    assert captured["auth"] == f"Token {TOKEN}"
+    assert captured["content_type"].startswith("multipart/form-data; boundary=")
+    assert b'name="modelFile"; filename="model.zip"' in captured["body"]
+    assert b"fake zip bytes" in captured["body"]
+
+
+def test_put_model_file_a_missing_zip_is_refused():
+    with pytest.raises(sl.SketchfabCopyError, match="cannot be read"):
+        sl.put_model_file(TOKEN, "abc123", "/no/such/file.zip", opener=lambda *a, **k: FakeResponse(b""))
+
+
+def test_put_model_file_an_http_error_is_refused(tmp_path):
+    zip_path = tmp_path / "model.zip"
+    zip_path.write_bytes(b"x")
+
+    def opener(request, timeout=None):
+        raise urllib.error.HTTPError("https://x", 500, "Server Error", {}, None)
+
+    with pytest.raises(sl.SketchfabCopyError, match="500"):
+        sl.put_model_file(TOKEN, "abc123", str(zip_path), opener=opener)
+
+
+def test_processing_status_reads_the_nested_field():
+    assert sl.processing_status({"status": {"processing": "succeeded"}}) == "succeeded"
+
+
+@pytest.mark.parametrize("detail", [{}, {"status": "not a dict"}, {"status": {}},
+                                    {"status": {"processing": None}}, {"status": {"processing": 7}}])
+def test_processing_status_is_none_for_an_unreadable_answer(detail):
+    assert sl.processing_status(detail) is None
+
+
+def test_wait_for_processing_returns_as_soon_as_it_is_terminal():
+    opener = opener_sequence({"status": {"processing": "processing"}},
+                             {"status": {"processing": "succeeded"}})
+    slept = []
+
+    status = sl.wait_for_processing(TOKEN, "abc123", timeout_s=100, poll_interval_s=1,
+                                    opener=opener, sleep=slept.append)
+
+    assert status == "succeeded"
+    assert slept == [1]  # exactly one sleep, between the two polls
+
+
+def test_wait_for_processing_returns_failed_as_a_terminal_state_too():
+    opener = opener_sequence({"status": {"processing": "failed"}})
+    status = sl.wait_for_processing(TOKEN, "abc123", timeout_s=100, poll_interval_s=1,
+                                    opener=opener, sleep=lambda s: None)
+    assert status == "failed"
+
+
+def test_wait_for_processing_gives_up_at_the_timeout_with_the_last_status_read():
+    """timeout_s negative: the deadline is already past before the first poll even returns, so
+    this never actually sleeps and still reads the status at least once."""
+    opener = opener_sequence({"status": {"processing": "pending"}})
+    status = sl.wait_for_processing(TOKEN, "abc123", timeout_s=-1, poll_interval_s=1,
+                                    opener=opener, sleep=lambda s: (_ for _ in ()).throw(
+                                        AssertionError("must not sleep once the deadline has passed")))
+    assert status == "pending"
+
+
+def test_wait_for_processing_an_unreadable_status_still_returns_at_the_timeout():
+    opener = opener_sequence({"uid": "abc123"})  # no "status" key at all
+    status = sl.wait_for_processing(TOKEN, "abc123", timeout_s=-1, poll_interval_s=1,
+                                    opener=opener, sleep=lambda s: None)
+    assert status is None
+
+
+# -- rebuild_zip_with_reencoded_texture: the retry's own zip, obj and mtl untouched --------------
+
+def _make_zip(tmp_path, name: str = "model.zip", jpeg_bytes: bytes = b"ORIGINAL_JPEG_BYTES") -> str:
+    """A zip of the same flat shape sketchfab_copy.py's own _zip_variant writes: one OBJ, one
+    MTL, one JPEG, no subfolders."""
+    zip_path = tmp_path / name
+    with zipfile.ZipFile(zip_path, "w") as archive:
+        archive.writestr("model.obj", "v 0 0 0\n")
+        archive.writestr("model.mtl", "newmtl m\n")
+        archive.writestr("model.jpg", jpeg_bytes)
+    return str(zip_path)
+
+
+def _fake_reencode_run(marker: bytes = b"REENCODED"):
+    """A `run` stand-in: writes argv[2] (source) read back with `marker` appended to argv[3]
+    (destination), the same shape sketchfab_reencode.py's own real main() leaves behind (a new
+    file at dst_path), so a test can tell the re-encoded bytes apart from the original ones."""
+    def run(command, **kwargs):
+        src_path, dst_path = command[2], command[3]
+        with open(src_path, "rb") as handle:
+            data = handle.read()
+        with open(dst_path, "wb") as handle:
+            handle.write(data + marker)
+        return subprocess.CompletedProcess(command, 0, "Step complete", "")
+    return run
+
+
+def test_rebuild_zip_with_reencoded_texture_replaces_only_the_jpeg(tmp_path):
+    zip_path = _make_zip(tmp_path)
+    output_zip = str(tmp_path / "rebuilt.zip")
+
+    result = sl.rebuild_zip_with_reencoded_texture(
+        zip_path, output_zip, interpreter="/fake/python", script_path="/fake/reencode.py",
+        run=_fake_reencode_run())
+
+    assert result == output_zip
+    with zipfile.ZipFile(output_zip) as archive:
+        assert archive.namelist() == ["model.obj", "model.mtl", "model.jpg"]
+        assert archive.read("model.obj") == b"v 0 0 0\n"
+        assert archive.read("model.mtl") == b"newmtl m\n"
+        assert archive.read("model.jpg") == b"ORIGINAL_JPEG_BYTES" + b"REENCODED"
+
+
+def test_rebuild_zip_with_reencoded_texture_passes_the_interpreter_and_script_on_argv(tmp_path):
+    zip_path = _make_zip(tmp_path)
+    captured = {}
+
+    def run(command, **kwargs):
+        captured["command"] = command
+        open(command[3], "wb").write(b"x")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    sl.rebuild_zip_with_reencoded_texture(zip_path, str(tmp_path / "out.zip"), interpreter="/env/python",
+                                          script_path="/src/sketchfab_reencode.py", run=run)
+
+    assert captured["command"][0] == "/env/python"
+    assert captured["command"][1] == "/src/sketchfab_reencode.py"
+
+
+def test_rebuild_zip_with_reencoded_texture_a_failed_subprocess_is_refused(tmp_path):
+    zip_path = _make_zip(tmp_path)
+
+    def failing_run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 1, "", "Pillow is not installed")
+
+    with pytest.raises(sl.SketchfabCopyError, match="Pillow is not installed"):
+        sl.rebuild_zip_with_reencoded_texture(zip_path, str(tmp_path / "out.zip"), interpreter="/fake/python",
+                                              script_path="/fake/reencode.py", run=failing_run)
+
+
+def test_rebuild_zip_with_reencoded_texture_needs_exactly_one_jpeg(tmp_path):
+    zip_path = tmp_path / "no_jpeg.zip"
+    with zipfile.ZipFile(zip_path, "w") as archive:
+        archive.writestr("model.obj", "v 0 0 0\n")
+        archive.writestr("model.mtl", "newmtl m\n")
+
+    with pytest.raises(sl.SketchfabCopyError, match="0 JPEG entries"):
+        sl.rebuild_zip_with_reencoded_texture(str(zip_path), str(tmp_path / "out.zip"), interpreter="/fake/python",
+                                              script_path="/fake/reencode.py", run=_fake_reencode_run())
+
+
+def test_rebuild_zip_with_reencoded_texture_a_missing_source_zip_is_refused(tmp_path):
+    with pytest.raises(sl.SketchfabCopyError, match="could not be rebuilt"):
+        sl.rebuild_zip_with_reencoded_texture("/no/such.zip", str(tmp_path / "out.zip"), interpreter="/fake/python",
+                                              script_path="/fake/reencode.py", run=_fake_reencode_run())
+
+
+# -- recover_failed_processing: the whole retry loop, each step logged ---------------------------
+
+def test_recover_failed_processing_does_nothing_when_already_succeeded():
+    opener = opener_sequence({"status": {"processing": "succeeded"}})
+    logged = []
+
+    note = sl.recover_failed_processing(TOKEN, "abc123", "/fake.zip", interpreter="/fake/python",
+                                        script_path="/fake/reencode.py", scratch_dir="/fake",
+                                        log=logged.append, opener=opener, sleep=lambda s: None)
+
+    assert note is None
+    assert logged == []  # nothing wrong to report, nothing printed
+
+
+def test_recover_failed_processing_notes_a_status_that_never_reaches_a_terminal_state():
+    """timeout_s negative (see test_wait_for_processing_gives_up_at_the_timeout_... above): the
+    deadline is already past before the first poll even returns, so this runs in well under a
+    second rather than wait_for_processing's own default of several minutes."""
+    opener = opener_sequence({"status": {"processing": "pending"}})
+    logged = []
+
+    note = sl.recover_failed_processing(TOKEN, "abc123", "/fake.zip", interpreter="/fake/python",
+                                        script_path="/fake/reencode.py", scratch_dir="/fake",
+                                        log=logged.append, opener=opener, sleep=lambda s: None,
+                                        timeout_s=-1, poll_interval_s=1)
+
+    assert note is not None and "abc123" in note and "pending" in note
+    assert len(logged) == 1
+
+
+def test_recover_failed_processing_recovers_on_the_first_retry(tmp_path):
+    zip_path = _make_zip(tmp_path)
+    opener = opener_sequence(
+        {"status": {"processing": "failed"}}, {}, {"status": {"processing": "succeeded"}})
+    logged = []
+
+    note = sl.recover_failed_processing(TOKEN, "abc123", zip_path, interpreter="/fake/python",
+                                        script_path="/fake/reencode.py", scratch_dir=str(tmp_path),
+                                        log=logged.append, opener=opener, sleep=lambda s: None,
+                                        run=_fake_reencode_run())
+
+    assert note is None
+    assert any("processing failed" in line and "re-encoding" in line for line in logged)
+    assert any("retry 1" in line and "successfully" in line for line in logged)
+    assert (tmp_path / "sketchfab_reencode_retry_1.zip").is_file()
+    assert not (tmp_path / "sketchfab_reencode_retry_2.zip").exists()  # one retry was enough
+
+
+def test_recover_failed_processing_recovers_on_the_second_retry(tmp_path):
+    zip_path = _make_zip(tmp_path)
+    opener = opener_sequence(
+        {"status": {"processing": "failed"}}, {}, {"status": {"processing": "failed"}}, {},
+        {"status": {"processing": "succeeded"}})
+    logged = []
+
+    note = sl.recover_failed_processing(TOKEN, "abc123", zip_path, interpreter="/fake/python",
+                                        script_path="/fake/reencode.py", scratch_dir=str(tmp_path),
+                                        log=logged.append, opener=opener, sleep=lambda s: None,
+                                        run=_fake_reencode_run())
+
+    assert note is None
+    assert (tmp_path / "sketchfab_reencode_retry_1.zip").is_file()
+    assert (tmp_path / "sketchfab_reencode_retry_2.zip").is_file()
+
+
+def test_recover_failed_processing_gives_up_after_the_max_retries(tmp_path):
+    zip_path = _make_zip(tmp_path)
+    opener = opener_sequence(
+        {"status": {"processing": "failed"}}, {}, {"status": {"processing": "failed"}}, {},
+        {"status": {"processing": "failed"}})
+    logged = []
+
+    note = sl.recover_failed_processing(TOKEN, "abc123", zip_path, interpreter="/fake/python",
+                                        script_path="/fake/reencode.py", scratch_dir=str(tmp_path),
+                                        log=logged.append, opener=opener, sleep=lambda s: None,
+                                        run=_fake_reencode_run())
+
+    assert note is not None
+    assert "abc123" in note and str(sl.SKETCHFAB_REENCODE_MAX_RETRIES) in note
+    assert any("still failed" in line for line in logged)
+
+
+def test_recover_failed_processing_a_retry_that_cannot_be_sent_stops_immediately(tmp_path):
+    """A rebuild or re-upload failure (a bad zip, a network error) ends the whole recovery right
+    there, never silently trying a second retry stacked on a first that could not even be sent."""
+    zip_path = _make_zip(tmp_path)
+    opener = opener_sequence({"status": {"processing": "failed"}})
+
+    def failing_run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 1, "", "Pillow is not installed")
+
+    note = sl.recover_failed_processing(TOKEN, "abc123", zip_path, interpreter="/fake/python",
+                                        script_path="/fake/reencode.py", scratch_dir=str(tmp_path),
+                                        log=lambda text: None, opener=opener, sleep=lambda s: None,
+                                        run=failing_run)
+
+    assert note is not None
+    assert "abc123" in note and "retry 1" in note

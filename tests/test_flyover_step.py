@@ -300,7 +300,10 @@ def test_with_flyover_disabled_run_chunk_emits_no_flyover_event_at_all(tmp_path,
     """A turn with flyover.enabled false emits exactly the events a turn before this step existed
     would: no "stage": "flyover" (run_step always announces one before calling its function, so the
     guard belongs at the call site, not only inside step_flyover), no flyover note, and step_flyover
-    itself is never reached. Review defect 1 (T20261104-171356)."""
+    itself is never reached. Review defect 1 (T20261104-171356). step_sketchfab is stubbed like
+    every other non-focal step below (sketchfab is on by default, review T20261107, and READABLE_ID's
+    own season is one flyover.SKETCHFAB_EXCLUDED_SEASONS excludes, so the real function would add a
+    skip note here that has nothing to do with what this test is about)."""
     exporter = make_exporter(tmp_path, enabled=False)
     seen = []
     monkeypatch.setattr(step2_export.events, "emit", lambda kind, **kw: seen.append((kind, kw)))
@@ -320,6 +323,7 @@ def test_with_flyover_disabled_run_chunk_emits_no_flyover_event_at_all(tmp_path,
                                                 "height_px": 10, "tfw": "x.tfw"})
     exporter.step_model = record_call("model_export")
     exporter.step_colour_correction = record_call("colour_correction")
+    exporter.step_sketchfab = record_call("sketchfab")
     exporter.step_markers = record_call("markers")
     exporter.step_report = record_call("report")
     exporter.step_manual_edit_report = record_call("manual_edit_report")
@@ -329,7 +333,7 @@ def test_with_flyover_disabled_run_chunk_emits_no_flyover_event_at_all(tmp_path,
     exporter.run_chunk(READABLE_ID, chunk=None, scan={"photos_missing": 0}, mode="fresh")
 
     stages = [kw["stage"] for kind, kw in seen if kind == "stage"]
-    assert stages == ["dem_export", "ortho", "model_export", "colour_correction", "markers",
+    assert stages == ["dem_export", "ortho", "model_export", "colour_correction", "sketchfab", "markers",
                       "report", "report", "preview"]  # manual_edit_report announces itself as "report" too
     assert "flyover" not in stages
     assert not any(kind == "note" for kind, _kw in seen)

@@ -47,34 +47,42 @@ def test_period_words_for_both_seasons():
     assert flyover.period_words(flyover.SurveyId("MRS", 1, 2025, "_pbl")) == "2025 Post bleaching"
 
 
-# -- sketchfab.skip_seasons: the token and the shared exclusion reason -----------------------------
+# -- flyover.SKETCHFAB_EXCLUDED_SEASONS: the token and the shared exclusion reason -----------------
+#
+# Hardcoded (review, T20261107: "hardcode hide the 23 ann and 24 pbl, but keep everything
+# else"), not a setting any longer, so these tests exercise the actual constant directly rather
+# than passing a list of their own.
 
 def test_season_token_joins_year_and_season_with_no_extra_separator():
     assert flyover.season_token(flyover.SurveyId("MRS", 1, 2023, "ann")) == "2023ann"
     assert flyover.season_token(flyover.SurveyId("MRS", 1, 2024, "_pbl")) == "2024_pbl"
 
 
+def test_excluded_seasons_is_exactly_2023ann_and_2024_pbl():
+    assert flyover.SKETCHFAB_EXCLUDED_SEASONS == ("2023ann", "2024_pbl")
+
+
 def test_skip_reason_names_the_excluded_token():
-    reason = flyover.skip_reason("MRS_T1_2023ann", ["2023ann", "2024_pbl"])
-    assert reason == "its season, 2023ann, is in sketchfab.skip_seasons"
+    reason = flyover.skip_reason("MRS_T1_2023ann")
+    assert reason == "its season, 2023ann, is excluded from Sketchfab"
 
 
-def test_skip_reason_is_none_for_a_season_not_listed():
-    assert flyover.skip_reason("MRS_T1_2025ann", ["2023ann", "2024_pbl"]) is None
+def test_skip_reason_is_none_for_a_season_not_excluded():
+    assert flyover.skip_reason("MRS_T1_2025ann") is None
 
 
 def test_skip_reason_excludes_by_year_not_by_season_alone():
     """2023ann excludes only the 2023 annual survey; 2024's own annual survey, a different
     year of the same season, is untouched (Lauren's ruling is year by year)."""
-    assert flyover.skip_reason("MRS_T1_2024ann", ["2023ann"]) is None
+    assert flyover.skip_reason("MRS_T1_2024ann") is None
 
 
-def test_skip_reason_is_none_for_an_empty_skip_list():
-    assert flyover.skip_reason("MRS_T1_2023ann", []) is None
+def test_skip_reason_also_excludes_2024_pbl():
+    assert flyover.skip_reason("MRS_T1_2024_pbl") == "its season, 2024_pbl, is excluded from Sketchfab"
 
 
-def test_skip_reason_is_none_for_text_that_is_not_a_readable_id():
-    assert flyover.skip_reason("not a readable id", ["2023ann"]) is None
+def test_skip_reason_is_none_for_an_id_that_is_not_a_readable_id():
+    assert flyover.skip_reason("not-a-readable-id") is None
 
 
 # -- the site table and its fallback --------------------------------------------------------------

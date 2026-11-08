@@ -35,7 +35,8 @@ import sketchfab_publish as sp  # noqa: E402
 
 READABLE_ID = fake_project.IDS[0]
 SETTINGS = {"enabled": True, "max_faces": 1000, "texture_size_px": 64, "max_upload_mb": 200,
-           "is_private": True, "is_draft": False, "keyring_entry": "sketchfab_api_key", "tags": ["TCRMP"]}
+           "is_private": True, "is_draft": False, "keyring_entry": "sketchfab_api_key", "tags": ["TCRMP"],
+           "reencode_interpreter": "/fake/reencode/python"}
 
 
 @pytest.fixture(autouse=True)
@@ -53,13 +54,18 @@ def _default_keyring(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _stub_viewer_options(monkeypatch):
-    """Every test in this file gets patch_model_options stubbed to a no-op, file-wide: process_survey
-    and update_metadata_for_survey both call apply_viewer_options on every successful publish or
-    update now, and an earlier version of this suite, before this fixture existed, stubbed only
-    patch_model_metadata, leaving patch_model_options unstubbed, and that reached the real
-    network with a fake token (a real 401 came back) before it was caught. A test that cares about
-    the options PATCH itself (test_apply_viewer_options_* below) overrides this stub for itself."""
+    """Every test in this file gets patch_model_options, publish_publicly and
+    recover_failed_processing stubbed to a no-op, file-wide: process_survey calls all three (and
+    update_metadata_for_survey the first two) on every successful publish or update now, and an
+    earlier version of this suite, before this fixture existed, stubbed only patch_model_metadata,
+    leaving patch_model_options unstubbed, and that reached the real network with a fake token (a
+    real 401 came back) before it was caught. recover_failed_processing joined the same fixture
+    straight away (review T20261107) rather than repeat that history a second time. A test that
+    cares about one of these calls itself (test_apply_viewer_options_*, test_publish_publicly_*
+    or test_process_survey_recovers_* below) overrides its own stub."""
     monkeypatch.setattr(sketchfab_lookup, "patch_model_options", lambda *a, **k: None)
+    monkeypatch.setattr(sketchfab_lookup, "publish_publicly", lambda *a, **k: None)
+    monkeypatch.setattr(sketchfab_lookup, "recover_failed_processing", lambda *a, **k: None)
 
 
 # -- sketchfab_output_root ---------------------------------------------------------------------------
@@ -551,14 +557,25 @@ def _stub_metashape_run_with_echo(outcome: dict, echoed_stdout: str):
 
 
 def test_already_published_is_skipped_without_touching_metashape(tmp_path, monkeypatch):
-    fake_project.make_world(tmp_path, monkeypatch)
+    """READABLE_ID (fake_project.IDS[0]) is now unconditionally excluded
+    (flyover.SKETCHFAB_EXCLUDED_SEASONS, review T20261107), so it would be refused for its
+    season before ever reaching the already-published check; a survey outside that constant is
+    built directly instead, the same way test_a_season_not_excluded_is_never_refused_for_it
+    does, to keep the already-published skip itself under test. The already-published check
+    returns before resolve_model_folder is ever reached, so no model folder is needed here."""
+    world = fake_project.make_world(tmp_path, monkeypatch)
     registry_client.configure(test_run=False)
-    registry_client.facts(READABLE_ID, {"sketchfab_url": "https://sketchfab.com/3d-models/old"})
+    not_excluded_id = "MRS_T1_2025ann"
+    # registry_client.facts needs a row to attach to; fake_project seeds only its own two
+    # (excluded) ids, so this one gets a bare row, the same way the fixture creates its own.
+    world.registry().upsert(not_excluded_id, {"site": "MRS", "transect": "T1"}, actor="test")
+    registry_client.facts(not_excluded_id, {"sketchfab_url": "https://sketchfab.com/3d-models/old"})
+    row = {"readable_id": not_excluded_id, "output_location": "", "step2_status": "complete"}
 
     def must_not_run(*_a, **_k):
         raise AssertionError("Metashape must not run for an already-published survey without --force")
 
-    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+    record = sp.process_survey(row, SETTINGS, tmp_path / "out", force=False,
                                dry_run=False, timeout_s=60, run=must_not_run)
 
     assert record["status"] == "skipped"
@@ -580,55 +597,64 @@ def test_force_republishes_an_already_published_survey(tmp_path, monkeypatch):
     assert registry_client.fact_value(READABLE_ID, "sketchfab_url") == "https://sketchfab.com/3d-models/new"
 
 
-# -- sketchfab.skip_seasons: refused unless --force ------------------------------------------------
+# -- flyover.SKETCHFAB_EXCLUDED_SEASONS: hardcoded, refused unless --force -------------------------
+#
+# READABLE_ID (fake_project.IDS[0]) is MRS_T1_2023ann, exactly one of the two hardcoded tokens
+# (review, T20261107: "hardcode hide the 23 ann and 24 pbl, but keep everything else"), so these
+# tests exercise the real constant directly, with no settings override to build any more.
 
 def test_an_excluded_season_is_refused_before_resolving_the_model_folder(tmp_path, monkeypatch):
-    """READABLE_ID (fake_project.IDS[0]) is MRS_T1_2023ann, exactly the token named here; an
-    empty output_location would otherwise be refused for that reason instead (see
+    """An empty output_location would otherwise be refused for that reason instead (see
     test_a_missing_model_folder_is_refused), so seeing the season reason here proves the
     exclusion is checked first, before resolve_model_folder is ever reached."""
     fake_project.make_world(tmp_path, monkeypatch)
     registry_client.configure(test_run=False)
-    settings = dict(SETTINGS, skip_seasons=["2023ann"])
 
     def must_not_run(*_a, **_k):
-        raise AssertionError("Metashape must not run for a season sketchfab.skip_seasons excludes")
+        raise AssertionError("Metashape must not run for a season flyover.SKETCHFAB_EXCLUDED_SEASONS excludes")
 
-    record = sp.process_survey(_row(""), settings, tmp_path / "out", force=False, dry_run=False,
+    record = sp.process_survey(_row(""), SETTINGS, tmp_path / "out", force=False, dry_run=False,
                                timeout_s=60, run=must_not_run)
 
     assert record["status"] == "refused"
     assert "2023ann" in record["reason"]
-    assert "skip_seasons" in record["reason"]
+    assert "excluded from Sketchfab" in record["reason"]
 
 
 def test_force_publishes_a_survey_whose_season_is_excluded(tmp_path, monkeypatch):
     fake_project.make_world(tmp_path, monkeypatch)
     registry_client.configure(test_run=False)
-    settings = dict(SETTINGS, skip_seasons=["2023ann"])
     outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/forced",
               "sketchfab_uid": "forced", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
               "faces": 500, "texture_px": 64, "colour_check": {"passed": True}}
 
-    record = sp.process_survey(_with_model_folder(tmp_path), settings, tmp_path / "out", force=True,
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=True,
                                dry_run=False, timeout_s=60, run=_stub_metashape_run(outcome))
 
     assert record["status"] == "published"
     assert registry_client.fact_value(READABLE_ID, "sketchfab_url") == "https://sketchfab.com/3d-models/forced"
 
 
-def test_a_season_not_listed_in_skip_seasons_is_never_refused_for_it(tmp_path, monkeypatch):
+def test_a_season_not_excluded_is_never_refused_for_it(tmp_path, monkeypatch):
+    """A survey outside flyover.SKETCHFAB_EXCLUDED_SEASONS (2025, neither ann nor the excluded
+    _pbl year): fake_project's own two fixture ids are both excluded tokens, so this one is
+    built directly, the same way _with_model_folder builds READABLE_ID's own. --dry-run keeps
+    this to the one thing it checks (the exclusion never fires for this season), without also
+    needing a registry row and a keyring entry fake_project never seeds for a third id."""
     fake_project.make_world(tmp_path, monkeypatch)
     registry_client.configure(test_run=False)
-    settings = dict(SETTINGS, skip_seasons=["2099ann"])  # not MRS_T1_2023ann's own token
-    outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/ok", "sketchfab_uid": "ok",
-              "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00", "faces": 500, "texture_px": 64,
-              "colour_check": {"passed": True}}
+    not_excluded_id = "MRS_T1_2025ann"
+    output = tmp_path / "MRS_T1_3doutput"
+    model_dir = output / "models" / not_excluded_id
+    model_dir.mkdir(parents=True)
+    (model_dir / f"{not_excluded_id}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    row = {"readable_id": not_excluded_id, "output_location": str(output), "step2_status": "complete"}
+    outcome = {"published": False, "files": {}, "note": "built and checked; not published (--dry-run)"}
 
-    record = sp.process_survey(_with_model_folder(tmp_path), settings, tmp_path / "out", force=False,
-                               dry_run=False, timeout_s=60, run=_stub_metashape_run(outcome))
+    record = sp.process_survey(row, SETTINGS, tmp_path / "out", force=False,
+                               dry_run=True, timeout_s=60, run=_stub_metashape_run(outcome))
 
-    assert record["status"] == "published"
+    assert record["status"] == "dry_run"
 
 
 # -- disk space: the fetched model copy, once a verified publish means nothing reads it again ------
@@ -649,7 +675,7 @@ def test_a_verified_publish_removes_the_shelf_fetched_copy(tmp_path, monkeypatch
               "sketchfab_uid": "shelf", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
               "faces": 500, "texture_px": 64, "colour_check": {"passed": True}}
 
-    record = sp.process_survey(row, SETTINGS, out_root, force=False, dry_run=False, timeout_s=60,
+    record = sp.process_survey(row, SETTINGS, out_root, force=True, dry_run=False, timeout_s=60,
                                run=_stub_metashape_run(outcome), ssh_run=fake_ssh_run)
 
     assert record["status"] == "published"
@@ -677,7 +703,7 @@ def test_a_publish_whose_link_is_still_pending_keeps_the_fetched_copy(tmp_path, 
     monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", refuse)
 
     row = _row("146.226.147.140:/volume6/driver_deposits/MRS_T1_3doutput")
-    record = sp.process_survey(row, SETTINGS, out_root, force=False, dry_run=False, timeout_s=60,
+    record = sp.process_survey(row, SETTINGS, out_root, force=True, dry_run=False, timeout_s=60,
                                run=_stub_metashape_run(_realistic_publish_outcome()), ssh_run=fake_ssh_run)
 
     assert record["status"] == "published"
@@ -700,7 +726,7 @@ def test_a_verified_publish_from_a_stage_copy_never_removes_the_stage(tmp_path, 
               "faces": 500, "texture_px": 64, "colour_check": {"passed": True}}
     row = dict(_row("146.226.147.140:/volume6/driver_deposits/MRS_T1_3doutput"), site="MRS", transect="T1")
 
-    record = sp.process_survey(row, SETTINGS, tmp_path / "out", force=False, dry_run=False, timeout_s=60,
+    record = sp.process_survey(row, SETTINGS, tmp_path / "out", force=True, dry_run=False, timeout_s=60,
                                run=_stub_metashape_run(outcome), stage_root=stage_root,
                                ssh_run=lambda *a, **k: (_ for _ in ()).throw(
                                    AssertionError("the verified stage copy must be used; no Shelf fetch")))
@@ -714,7 +740,7 @@ def test_a_missing_model_folder_is_refused(tmp_path, monkeypatch):
     fake_project.make_world(tmp_path, monkeypatch)
     registry_client.configure(test_run=False)
 
-    record = sp.process_survey(_row(""), SETTINGS, tmp_path / "out", force=False, dry_run=False,
+    record = sp.process_survey(_row(""), SETTINGS, tmp_path / "out", force=True, dry_run=False,
                                timeout_s=60, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no run")))
 
     assert record["status"] == "refused"
@@ -728,7 +754,7 @@ def test_a_successful_publish_writes_every_registry_fact(tmp_path, monkeypatch):
               "sketchfab_uid": "abc", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
               "faces": 487213, "texture_px": 8192, "colour_check": {"passed": True}}
 
-    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=True,
                                dry_run=False, timeout_s=60, run=_stub_metashape_run(outcome))
 
     assert record["status"] == "published"
@@ -736,6 +762,96 @@ def test_a_successful_publish_writes_every_registry_fact(tmp_path, monkeypatch):
     # The registry's own storage is text; a written number reads back as its string form.
     assert registry_client.fact_value(READABLE_ID, "sketchfab_faces") == "487213"
     assert registry_client.fact_value(READABLE_ID, "sketchfab_colour_check") == "pass"
+
+
+# -- processing-failure recovery wiring (review T20261107) ---------------------------------------
+#
+# recover_failed_processing's own retry logic is tested directly, against a stubbed opener, in
+# tests/test_sketchfab_lookup.py; these tests cover only process_survey's own wiring to it (the
+# right arguments, the right handling of what it returns), with recover_failed_processing itself
+# stubbed by _stub_viewer_options above, overridden where a test needs the call.
+
+def test_process_survey_calls_recover_failed_processing_with_the_outcomes_own_zip_path(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/abc",
+              "sketchfab_uid": "abc", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+              "faces": 487213, "texture_px": 8192, "colour_check": {"passed": True},
+              "zip_path": "/out/MRS_T1_2023ann/MRS_T1_2023ann_sketchfab.zip"}
+    captured = {}
+
+    def fake_recover(token, uid, zip_path, *, interpreter, script_path, scratch_dir, log, run=None):
+        captured.update(token=token, uid=uid, zip_path=zip_path, interpreter=interpreter,
+                        script_path=script_path, scratch_dir=scratch_dir)
+        return None
+    monkeypatch.setattr(sketchfab_lookup, "recover_failed_processing", fake_recover)
+
+    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=True,
+                      dry_run=False, timeout_s=60, run=_stub_metashape_run(outcome))
+
+    assert captured["uid"] == "abc"
+    assert captured["zip_path"] == "/out/MRS_T1_2023ann/MRS_T1_2023ann_sketchfab.zip"
+    assert captured["interpreter"] == SETTINGS["reencode_interpreter"]
+    assert captured["scratch_dir"] == str(tmp_path / "out" / READABLE_ID)
+    assert captured["script_path"].endswith("sketchfab_reencode.py")
+
+
+def test_process_survey_logs_a_processing_recovery_note(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/abc",
+              "sketchfab_uid": "abc", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+              "faces": 487213, "texture_px": 8192, "colour_check": {"passed": True},
+              "zip_path": "/out/MRS_T1_2023ann/MRS_T1_2023ann_sketchfab.zip"}
+    monkeypatch.setattr(sketchfab_lookup, "recover_failed_processing",
+                        lambda *a, **k: "Sketchfab model abc's own processing still fails")
+
+    out = tmp_path / "out"
+    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, out, force=True, dry_run=False,
+                      timeout_s=60, run=_stub_metashape_run(outcome))
+
+    log_text = (out / READABLE_ID / sp.LOG_NAME).read_text(encoding="utf-8")
+    assert "Sketchfab model abc's own processing still fails" in log_text
+
+
+def test_process_survey_with_no_zip_path_never_calls_recover_failed_processing(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/abc",
+              "sketchfab_uid": "abc", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+              "faces": 487213, "texture_px": 8192, "colour_check": {"passed": True}}  # no zip_path
+
+    def must_not_be_called(*a, **k):
+        raise AssertionError("recover_failed_processing must not run without a zip_path")
+    monkeypatch.setattr(sketchfab_lookup, "recover_failed_processing", must_not_be_called)
+
+    out = tmp_path / "out"
+    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, out, force=True, dry_run=False,
+                      timeout_s=60, run=_stub_metashape_run(outcome))
+
+    log_text = (out / READABLE_ID / sp.LOG_NAME).read_text(encoding="utf-8")
+    assert "no zip_path" in log_text
+
+
+def test_process_survey_a_recovery_failure_is_logged_never_raised(tmp_path, monkeypatch):
+    fake_project.make_world(tmp_path, monkeypatch)
+    registry_client.configure(test_run=False)
+    outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/abc",
+              "sketchfab_uid": "abc", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+              "faces": 487213, "texture_px": 8192, "colour_check": {"passed": True},
+              "zip_path": "/out/MRS_T1_2023ann/MRS_T1_2023ann_sketchfab.zip"}
+
+    def raise_error(*a, **k):
+        raise sketchfab_copy.SketchfabCopyError("the zip could not be read")
+    monkeypatch.setattr(sketchfab_lookup, "recover_failed_processing", raise_error)
+
+    out = tmp_path / "out"
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, out, force=True, dry_run=False,
+                               timeout_s=60, run=_stub_metashape_run(outcome))
+
+    assert record["status"] == "published"  # never turned into a failure
+    log_text = (out / READABLE_ID / sp.LOG_NAME).read_text(encoding="utf-8")
+    assert "processing recovery not attempted" in log_text
 
 
 # -- the link lookup, moved here from sketchfab_copy.py (Metashape has no ssl module) -----------
@@ -758,7 +874,7 @@ def test_a_fresh_publish_resolves_the_link_after_metashape_exits(tmp_path, monke
     monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model",
                         lambda token, title, **kwargs: {"uid": "resolved-123"})
 
-    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=True,
                                dry_run=False, timeout_s=60, run=_stub_metashape_run(_realistic_publish_outcome()))
 
     assert record["status"] == "published"
@@ -782,7 +898,7 @@ def test_the_lookup_floor_comes_from_sketchfab_uploaded_at_not_the_lookup_s_own_
         return {"uid": "resolved-123"}
     monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", fake_find_uploaded_model)
 
-    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False, dry_run=False,
+    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=True, dry_run=False,
                       timeout_s=60, run=_stub_metashape_run(_realistic_publish_outcome()))
 
     assert captured["created_after"] == "2026-11-06T16:00:00"  # 12:00 AST == 16:00 UTC
@@ -799,7 +915,7 @@ def test_a_publish_whose_link_lookup_fails_still_records_published_and_uploaded_
         raise sketchfab_copy.SketchfabCopyError("no Sketchfab model named 'x' was found")
     monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", refuse)
 
-    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=True,
                                dry_run=False, timeout_s=60, run=_stub_metashape_run(_realistic_publish_outcome()))
 
     assert record["status"] == "published"
@@ -821,7 +937,7 @@ def test_an_outcome_that_already_carries_a_link_is_never_looked_up_again(tmp_pat
               "sketchfab_uid": "already", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
               "faces": 487213, "texture_px": 8192, "colour_check": {"passed": True}}
 
-    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=True,
                                dry_run=False, timeout_s=60, run=_stub_metashape_run(outcome))
 
     assert record["sketchfab_url"] == "https://sketchfab.com/3d-models/already"
@@ -840,7 +956,7 @@ def test_metashapes_own_echo_of_the_token_never_reaches_the_metashape_log(tmp_pa
              "is_private = True\n")
 
     out = tmp_path / "out"
-    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, out, force=False, dry_run=False,
+    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, out, force=True, dry_run=False,
                       timeout_s=60, run=_stub_metashape_run_with_echo(outcome, echoed))
 
     log_text = (out / READABLE_ID / sp.METASHAPE_LOG_NAME).read_text(encoding="utf-8")
@@ -854,7 +970,7 @@ def test_a_failed_colour_check_writes_no_registry_fact(tmp_path, monkeypatch):
     outcome = {"published": False, "note": "the colour check failed, so nothing was zipped or published: x",
               "colour_check": {"passed": False, "reasons": ["x"]}}
 
-    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=True,
                                dry_run=False, timeout_s=60, run=_stub_metashape_run(outcome))
 
     assert record["status"] == "built_not_published"
@@ -870,7 +986,7 @@ def test_dry_run_never_reads_the_keyring_and_never_writes_a_registry_fact(tmp_pa
     outcome = {"published": False, "note": "built and checked; not published (--dry-run)",
               "colour_check": {"passed": True}}
 
-    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=True,
                                dry_run=True, timeout_s=60, run=_stub_metashape_run(outcome))
 
     assert record["status"] == "dry_run"
@@ -884,7 +1000,7 @@ def test_metashape_exiting_without_a_result_file_is_a_failure(tmp_path, monkeypa
     def run(command, **kwargs):
         return subprocess.CompletedProcess(command, 1, "", "a crash before any result was written")
 
-    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=True,
                                dry_run=False, timeout_s=60, run=run)
 
     assert record["status"] == "failed"
@@ -898,7 +1014,7 @@ def test_a_metashape_timeout_is_refused_not_a_crash(tmp_path, monkeypatch):
     def run(command, **kwargs):
         raise subprocess.TimeoutExpired(cmd=command, timeout=kwargs.get("timeout"))
 
-    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=False,
+    record = sp.process_survey(_with_model_folder(tmp_path), SETTINGS, tmp_path / "out", force=True,
                                dry_run=False, timeout_s=5, run=run)
 
     assert record["status"] == "refused"
@@ -913,7 +1029,7 @@ def test_every_action_is_logged_signed_lo(tmp_path, monkeypatch):
               "colour_check": {"passed": True}}
     out = tmp_path / "out"
 
-    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, out, force=False, dry_run=False, timeout_s=60,
+    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, out, force=True, dry_run=False, timeout_s=60,
                       run=_stub_metashape_run(outcome))
 
     log_text = (out / READABLE_ID / sp.LOG_NAME).read_text(encoding="utf-8")
@@ -938,7 +1054,7 @@ def test_the_token_never_appears_in_the_plan_or_the_log(tmp_path, monkeypatch):
         return _stub_metashape_run({"published": False, "note": "x"})(command, **kwargs)
 
     out = tmp_path / "out"
-    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, out, force=False, dry_run=False, timeout_s=60,
+    sp.process_survey(_with_model_folder(tmp_path), SETTINGS, out, force=True, dry_run=False, timeout_s=60,
                       run=run)
 
     assert captured["env_token"] == secret           # the token did reach the subprocess environment
@@ -994,14 +1110,27 @@ def test_main_exit_code_ok_when_every_survey_is_published_or_skipped(tmp_path, m
     assert code == sp.EXIT_OK
 
 
-def test_main_forces_sketchfab_enabled_even_though_the_module_default_is_off(tmp_path, monkeypatch):
+def test_the_module_default_enables_sketchfab_and_makes_it_public():
+    """Lauren's own ruling: "don't make it private. Public, but no download." Both defaults
+    changed in the same turn; is_draft was already false and stays that way."""
+    defaults = params_mod.load()[0]["sketchfab"]
+    assert defaults["enabled"] is True
+    assert defaults["is_private"] is False
+    assert defaults["is_draft"] is False
+
+
+def test_main_forces_sketchfab_enabled_even_when_a_params_file_turns_it_off(tmp_path, monkeypatch):
     """Caught by this build's own real integration run: without this, the tool silently did
-    nothing (the module default sketchfab.enabled is false), since running this tool at all is
-    itself the enabling action, independent of the automatic per-survey step's own switch."""
+    nothing whenever a params file's own sketchfab.enabled read false, since running this tool
+    at all is itself the enabling action, independent of the automatic per-survey step's own
+    switch (now true by default, Lauren's own ruling, but a specific turn's own params file can
+    still turn it off for that turn alone, and this tool must still run regardless)."""
     fake_project.make_world(tmp_path, monkeypatch)
     registry_client.configure(test_run=False)
     registry_client.update(READABLE_ID, step2_status="complete")
-    assert params_mod.load()[0]["sketchfab"]["enabled"] is False  # the module default, unchanged
+    off = tmp_path / "off.yaml"
+    off.write_text("voyager2:\n  sketchfab:\n    enabled: false\n", encoding="utf-8")
+    assert params_mod.load(str(off))[0]["sketchfab"]["enabled"] is False  # the file's own override
     captured = {}
 
     def capture(row, settings, *a, **k):
@@ -1010,7 +1139,7 @@ def test_main_forces_sketchfab_enabled_even_though_the_module_default_is_off(tmp
 
     monkeypatch.setattr(sp, "process_survey", capture)
 
-    sp.main(["--readable-id", READABLE_ID, "--dry-run"])
+    sp.main(["--readable-id", READABLE_ID, "--dry-run", "--params-file", str(off)])
 
     assert captured["settings"]["enabled"] is True
 
@@ -1274,9 +1403,14 @@ def test_title_and_description_uses_scale_error_facts_when_recorded(tmp_path, mo
 
     _title, description = sp.title_and_description({"readable_id": READABLE_ID}, READABLE_ID, SETTINGS, SITE_NAMES)
 
-    # No coverage facts are recorded in this test, so the scale clause reads as its own sentence
-    # (sketchfab_metadata.build_description's own fallback for a scale known with no dimensions).
-    assert "The scale error is 4.5 mm (0.60% of scale-bar length)." in description
+    # No coverage facts are recorded in this test: the default template nests the scale clause
+    # inside the same [optional] span as the dimensions sentence itself (review T20261107), so a
+    # scale known with no dimensions known drops the whole sentence, scale included, rather than
+    # reading as a standalone sentence of its own (the hand-written code's own former fallback,
+    # tests/test_sketchfab_metadata.py's own test_missing_dimensions_drops_the_whole_sentence_
+    # scale_included covers sketchfab_metadata.build_description directly).
+    assert "m long" not in description
+    assert "scale error" not in description
 
 
 def test_title_and_description_uses_the_settings_target_face_count_and_texture_size(tmp_path, monkeypatch):

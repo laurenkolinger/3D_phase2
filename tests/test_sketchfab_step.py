@@ -147,26 +147,29 @@ def test_a_missing_delivered_obj_is_a_note_never_a_raise(tmp_path):
 
 
 def test_an_excluded_season_returns_a_note_without_ever_building_anything(tmp_path, monkeypatch):
-    """READABLE_ID is MRS_T1_2024ann (year 2024, season "ann"); listing its own token in
-    skip_seasons must stop step_sketchfab before it ever reaches run_sketchfab_copy."""
-    exporter = make_exporter(tmp_path, enabled=True, skip_seasons=["2024ann"])
+    """Review T20261107: the exclusion is hardcoded (flyover.SKETCHFAB_EXCLUDED_SEASONS), never
+    a setting any more, so this uses a readable id whose own season token (2023ann) is one of
+    the two it names directly, rather than READABLE_ID (2024ann, not excluded; see
+    test_a_season_not_excluded_still_builds_normally below) or an inert settings override."""
+    excluded_id = "MRS_T1_2023ann"
+    exporter = make_exporter(tmp_path, enabled=True)
 
     def must_not_run(ms, doc, plan):
-        raise AssertionError("run_sketchfab_copy must not run for a season sketchfab.skip_seasons excludes")
+        raise AssertionError("run_sketchfab_copy must not run for a season flyover.SKETCHFAB_EXCLUDED_SEASONS excludes")
     monkeypatch.setattr(sketchfab_copy_module, "run_sketchfab_copy", must_not_run)
 
-    record = exporter.step_sketchfab(READABLE_ID, MODEL_EXPORT)
+    record = exporter.step_sketchfab(excluded_id, dict(MODEL_EXPORT, path="/x/models/MRS_T1_2023ann/MRS_T1_2023ann.obj"))
 
     assert record["enabled"] is True
     assert record["published"] is False
-    assert "2024ann" in record["note"]
-    assert "skip_seasons" in record["note"]
+    assert "2023ann" in record["note"]
+    assert "excluded from Sketchfab" in record["note"]
 
 
-def test_a_season_not_in_skip_seasons_still_builds_normally(tmp_path, monkeypatch):
-    """2023ann is excluded, but READABLE_ID's own season (2024ann) is not, so the step must
-    still reach run_sketchfab_copy exactly as it would with skip_seasons empty."""
-    exporter = make_exporter(tmp_path, enabled=True, skip_seasons=["2023ann"])
+def test_a_season_not_excluded_still_builds_normally(tmp_path, monkeypatch):
+    """READABLE_ID's own season (2024ann) is not one of flyover.SKETCHFAB_EXCLUDED_SEASONS's two
+    tokens (2023ann, 2024_pbl), so the step must still reach run_sketchfab_copy."""
+    exporter = make_exporter(tmp_path, enabled=True)
     captured = {}
 
     def fake_run_sketchfab_copy(ms, doc, plan):
@@ -388,6 +391,11 @@ def test_with_sketchfab_disabled_run_chunk_emits_no_sketchfab_event_at_all(tmp_p
     assert not any(kind == "note" for kind, _kw in seen)
 
 
-def test_sketchfab_disabled_by_default_in_the_module_defaults():
+def test_sketchfab_enabled_by_default_in_the_module_defaults():
+    """Lauren's own ruling: "You MUST add the sketchfab upload to V2 and implement it... don't
+    make it private. Public, but no download." Every other test above builds its own params
+    dict and sets sketchfab.enabled explicitly, so this is the one place the real module
+    default itself is checked (test_sketchfab_default.py's own concern in full)."""
     values = params_module.load()[0]
-    assert values["sketchfab"]["enabled"] is False
+    assert values["sketchfab"]["enabled"] is True
+    assert values["sketchfab"]["is_private"] is False

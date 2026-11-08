@@ -958,7 +958,7 @@ def redact_token(text: str, token: Optional[str]) -> str:
 def skipped_result(settings: dict, note: str) -> dict:
     """The result shape run_sketchfab_copy always returns, for a caller that must skip a survey
     before run_sketchfab_copy is even called (step_sketchfab's own season exclusion,
-    sketchfab.skip_seasons): every field false, empty or None except "enabled" (true; the
+    flyover.SKETCHFAB_EXCLUDED_SEASONS): every field false, empty or None except "enabled" (true; the
     feature itself is switched on for this run) and "texture_px" (settings's own target, so a
     result that was never attempted still names what would have been asked for), with `note`
     explaining why.

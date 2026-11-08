@@ -60,11 +60,13 @@ import registry_client  # noqa: E402
 import run_state  # noqa: E402
 import sketchfab_copy  # noqa: E402
 import sketchfab_lookup  # noqa: E402
+import sketchfab_metadata  # noqa: E402
 import space_check  # noqa: E402
 import tally  # noqa: E402
 
 MODULE = "3D_phase2"
 EXPORT_SCRIPT = SRC_DIR / "step2_export.py"
+REENCODE_SCRIPT = SRC_DIR / "sketchfab_reencode.py"
 PAUSE_EXIT_CODE = 42
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -157,6 +159,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--shelf-source", default="", help="a driver run: the Shelf path host:/.../<SITE>_<T#>_3D "
                                                       "the processing folder was pulled from")
     p.add_argument("--cpu-only", action="store_true", help="never touch a card, whatever the parameters say")
+    p.add_argument("--sketchfab", choices=("", "on", "off"), default="",
+                   help="override sketchfab.enabled for this run only, on or off; left out, the setting "
+                        "(config/voyager2_defaults.yaml or a version file's own voyager2.sketchfab block) stands")
+    p.add_argument("--sketchfab-description-template", default="",
+                   help="a UTF-8 text file whose contents override sketchfab.description_template for "
+                        "this run only; left out, the setting stands")
     p.add_argument("--initials", default=DEFAULT_INITIALS, help="initials for the run's access log")
     p.add_argument("--purpose", default="", help="purpose of the run, for the access log")
     p.add_argument("--yes", action="store_true", help="accepted for the runner; Voyager 2 never prompts")
@@ -547,6 +555,27 @@ class Run:
         except params_mod.ParamsError as exc:
             raise Refusal(str(exc)) from exc
         self.params_version = args.params_version or version
+        # --sketchfab on|off overrides the setting for this run only (review, T20261107: the
+        # Voyager 2 setup checkbox, "upload to Sketchfab", drives this); left out (""), the
+        # setting from params_mod.load above stands, whatever it says.
+        if args.sketchfab:
+            self.params["sketchfab"]["enabled"] = args.sketchfab == "on"
+        # --sketchfab-description-template overrides the setting for this run only, the same way
+        # (review, T20261107: the Voyager 2 setup window shows the setting's own text so Lauren can
+        # edit it per batch); parsed here, eagerly, so a broken template is refused before Metashape
+        # ever starts, not partway through a multi-hour run.
+        if args.sketchfab_description_template:
+            try:
+                template_text = Path(args.sketchfab_description_template).read_text(encoding="utf-8")
+            except OSError as exc:
+                raise Refusal(f"--sketchfab-description-template {args.sketchfab_description_template!r} "
+                              f"could not be read: {exc}") from exc
+            try:
+                sketchfab_metadata.parse_description_template(template_text)
+            except ValueError as exc:
+                raise Refusal(f"--sketchfab-description-template {args.sketchfab_description_template!r}: "
+                              f"{exc}") from exc
+            self.params["sketchfab"]["description_template"] = template_text
         self.scale_utils_dir = root.joinpath(*SCALE_UTILS_REL)
         if not (self.scale_utils_dir / "scale_utils.py").is_file():
             raise Refusal(f"scale_utils.py of Voyager 1 is not at {self.scale_utils_dir}")
@@ -650,10 +679,14 @@ class Run:
             for row in self.rows:
                 registry_client.update(row["readable_id"], console_log=str(console))
         self.log = open(self.log_path, "a", encoding="utf-8")
+        sketchfab_choice = self.args.sketchfab or "not set"
+        template_choice = self.args.sketchfab_description_template or "not set"
         self.say(f"VOYAGER 2 {self.run_id}: {', '.join(self.ids)} in {self.processing}; output {self.output}; "
-                 f"{'test run' if self.test else 'driver run'}; compute {'gpu' if self.gpu_mask else 'cpu'}")
+                 f"{'test run' if self.test else 'driver run'}; compute {'gpu' if self.gpu_mask else 'cpu'}; "
+                 f"--sketchfab {sketchfab_choice}; --sketchfab-description-template {template_choice}")
         run_state.update_project_json(str(self.run_dir), steps={1: "running"}, current_step=1,
-                                      project_dir=str(self.processing),
+                                      project_dir=str(self.processing), sketchfab=sketchfab_choice,
+                                      sketchfab_description_template=template_choice,
                                       access={"initials": self.initials, "action": "start",
                                               "purpose": self.args.purpose or f"Voyager 2 {self.run_id}"})
         self.output.mkdir(exist_ok=True)
@@ -971,6 +1004,11 @@ class Run:
         in place with sketchfab_uid and sketchfab_url on success: tally.row_facts, called right
         after this for the same survey, reads them through the same sketchfab_copy.registry_facts
         it already uses, so no other change is needed for a resolved link to reach the registry.
+        Once the link is confirmed, also PATCHes the model public and never downloadable
+        (sketchfab_lookup.publish_publicly), and notes it when that PATCH's own read-back still
+        shows the model downloadable; then waits for Sketchfab's own processing and, when it
+        failed, recovers (sketchfab_lookup.recover_failed_processing, review T20261107:
+        Metashape's own JPEG texture occasionally trips Sketchfab's own pipeline).
 
         A failure is a note on the step, never raised: Metashape's own embedded Python has no
         ssl module for an https:// call ("unknown url type: https", found running this feature
@@ -997,6 +1035,31 @@ class Run:
             return
         step["sketchfab_uid"] = found["uid"]
         step["sketchfab_url"] = sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid=found["uid"])
+        try:
+            # Lauren's own ruling, "there must be no gaps": every publish is PATCHed public, never
+            # downloadable, right after its link is confirmed, not left to whatever is_private and
+            # is_draft happened to be at publish time.
+            download_warning = sketchfab_lookup.publish_publicly(token, found["uid"])
+            if download_warning:
+                step["note"] = download_warning
+                self.say(f"VOYAGER 2: {download_warning}")
+        except sketchfab_copy.SketchfabCopyError as exc:
+            step["note"] = f"published, not yet confirmed public: {exc}"
+            self.say(f"VOYAGER 2: {readable_id}'s own Sketchfab visibility could not be confirmed ({exc})")
+        if not step.get("zip_path"):
+            self.say(f"VOYAGER 2: {readable_id} has no zip_path on its own step; processing could not be checked")
+            return
+        try:
+            processing_note = sketchfab_lookup.recover_failed_processing(
+                token, found["uid"], step["zip_path"], interpreter=settings["reencode_interpreter"],
+                script_path=str(REENCODE_SCRIPT), scratch_dir=os.path.dirname(step["zip_path"]),
+                log=lambda text: self.say(f"VOYAGER 2: {text}"))
+            if processing_note:
+                step["note"] = processing_note
+                self.say(f"VOYAGER 2: {processing_note}")
+        except sketchfab_copy.SketchfabCopyError as exc:
+            step["note"] = f"published, processing recovery not attempted: {exc}"
+            self.say(f"VOYAGER 2: {readable_id}'s own Sketchfab processing could not be checked ({exc})")
 
     def _real_tally(self, rid: str, result: dict, manifest_path: Path, settings: str, analysis) -> None:
         """A real run's registry cells, step 2 snapshot, artifact log and per-product sidecars for one timepoint."""

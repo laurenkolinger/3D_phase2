@@ -64,27 +64,47 @@ voyager2:
   # Lauren's ruling: a Sketchfab-ready copy of the delivered, colour-corrected model, built inside
   # Metashape's own Python API, never Blender (src/sketchfab_copy.py): a decimated, re-textured copy
   # of the delivered OBJ, its texture baked from the delivered pages (never the photos, which would
-  # undo the correction), checked against those pages before anything is zipped or published. Default
-  # false; flip explicitly when a turn should publish automatically (the retroactive tool,
-  # tools/sketchfab_publish.py, is used survey by survey for now). A failure of any kind is a note
-  # on the survey, never a failed timepoint.
+  # undo the correction), checked against those pages before anything is zipped or published. On by
+  # default (review T20261107: "You MUST add the sketchfab upload to V2 and implement it... Public,
+  # but no download"), public, no licence (so Sketchfab never offers a download); flip explicitly
+  # when a turn should not publish automatically (the retroactive tool, tools/sketchfab_publish.py,
+  # is also used survey by survey). A failure of any kind is a note on the survey, never a failed
+  # timepoint.
   sketchfab:
-    enabled: false                     # true builds and (unless told not to) publishes a Sketchfab copy after colour correction; false (default) skips it with a note, never failing the chunk
-    # Lauren's ruling: these two survey seasons never reach Sketchfab, even with the step on; every
-    # other season does, 2025 annual and later included. Each token is a survey year immediately
-    # followed by its season (ann or _pbl, flyover.parse_readable_id's own shape), so the exclusion
-    # is decided year by year, never blanket across every year's annual or post-bleaching survey.
-    skip_seasons: [2023ann, 2024_pbl]
+    enabled: true                      # true (default, Lauren's ruling) builds and publishes a Sketchfab copy after colour correction, on every turn whose own params file names no sketchfab block; false skips it with a note, never failing the chunk
+    # 2023ann and 2024_pbl never reach Sketchfab, even with the step on; every other season does.
+    # This is hardcoded (flyover.SKETCHFAB_EXCLUDED_SEASONS), not a setting, so it carries no
+    # entry here; tools/sketchfab_publish.py's own --force still overrides it for a one-off.
     max_faces: 1000000                 # the low-poly copy's face target; decimateModel is a verified no-op above the delivered model's own face count, so a small survey is never changed by this
     texture_size_px: 8192              # one UV page baked at this pixel size from the delivered, corrected texture pages
     max_upload_mb: 200                 # the Sketchfab Pro upload limit; a zip over this is rebuilt at a smaller face count, up to 3 tries, before the survey is refused with a reason
-    is_private: true                   # true (default) keeps the upload visible only to the account that owns the token; false makes it public on Sketchfab
+    is_private: false                  # false (default, Lauren's ruling) makes the upload public on Sketchfab; true keeps it visible only to the account that owns the token
     is_draft: false                    # true marks the upload a draft on Sketchfab, visible only to the account, before anyone there chooses to publish it
     keyring_entry: sketchfab_token     # the VICARIUS keyring entry (Admin, Open the keyring) this step reads the Sketchfab API token from by name; the token itself is never stored here
+    # Review T20261107: Metashape's own JPEG texture occasionally trips Sketchfab's own processing
+    # pipeline ("localStorage is not defined", seen on BPT_T5_2025_pbl); src/sketchfab_lookup.py's
+    # own recover_failed_processing re-encodes the texture under this interpreter (never the one
+    # that runs run_phase2.py or tools/sketchfab_publish.py, neither of which carries Pillow) and
+    # re-uploads. The same conda environment colour_correction.interpreter and flyover.interpreter
+    # already use; a missing or Pillow-less interpreter here is a note, never a failed survey.
+    reencode_interpreter: /home/bizon/anaconda3/envs/vicarius-tagfab/bin/python
     tags:                              # Sketchfab tags attached to every upload, joined with a space
       - TCRMP
       - coral reef
       - 3D model
+    # The Sketchfab description, one paragraph: "{variable}" is replaced by a value named below;
+    # "[...]" marks an optional part, dropped whole when a variable it names directly has no
+    # value (nestable, so the area and scale parentheses can each drop on their own without
+    # taking the whole dimensions sentence with them). Variables: site, transect, date_filmed,
+    # season (year plus season in words, "2024 annual"), length_m, width_m, area_m2,
+    # scale_error_mm, scale_error_pct (the registry's own facts, each optional), faces and
+    # texture_px (max_faces and texture_size_px above, required: always a real number). The
+    # Voyager 2 setup window shows this text filled with a recent survey's own values so Lauren
+    # can edit it per batch (review T20261107); run_phase2.py's own
+    # --sketchfab-description-template overrides it for one run from a text file. Filled by
+    # src/sketchfab_metadata.py's build_description, which refuses an unknown variable or an
+    # unmatched bracket or brace.
+    description_template: "The Territorial Coral Reef Monitoring Program (TCRMP), US Virgin Islands, filmed transect {transect} at {site}[ on {date_filmed}] during its {season} survey.[ The model is about {length_m} m long and {width_m} m wide[ ({area_m2} m² of reef surface)][, with a scale error of {scale_error_mm} mm ({scale_error_pct}% of scale-bar length)].] This web version has {faces} faces and one {texture_px} px texture. See https://vitcrmp.org and https://vicarlab.org for more."
   psx:
     save: true                       # write the Voyager 2 psx into psx/ of the output folder
     keep_ortho_and_dem: false        # true keeps every orthomosaic and DEM asset in the saved psx (939 GB for MRS_T1)

@@ -20,12 +20,33 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 CLONE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CLONE / "src"))
 
 import run_phase2  # noqa: E402
 import sketchfab_copy  # noqa: E402
 import sketchfab_lookup  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _stub_publish_publicly(monkeypatch):
+    """Every test in this file gets publish_publicly stubbed to a no-op, file-wide:
+    _resolve_sketchfab_link calls it on every successful link resolution now, and leaving it
+    unstubbed would reach the real network with a fake token. A test that cares about the call
+    itself (test_a_successful_lookup_also_calls_publish_publicly below) overrides this stub."""
+    monkeypatch.setattr(sketchfab_lookup, "publish_publicly", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
+def _stub_recover_failed_processing(monkeypatch):
+    """Every test in this file gets recover_failed_processing stubbed to a no-op, file-wide, the
+    same reason and the same way as _stub_publish_publicly just above: _resolve_sketchfab_link
+    calls it on every successful link resolution too (review T20261107), and leaving it unstubbed
+    would reach the real network. tests/test_sketchfab_lookup_processing_recovery.py covers the
+    call itself; the tests in this file that care about the wiring override this stub."""
+    monkeypatch.setattr(sketchfab_lookup, "recover_failed_processing", lambda *a, **k: None)
 
 
 class StandInRun:
@@ -41,8 +62,8 @@ class StandInRun:
         print(text, flush=True)
 
 
-def params_with(keyring_entry: str = "sketchfab_token") -> dict:
-    return {"sketchfab": {"keyring_entry": keyring_entry}}
+def params_with(keyring_entry: str = "sketchfab_token", reencode_interpreter: str = "/fake/python") -> dict:
+    return {"sketchfab": {"keyring_entry": keyring_entry, "reencode_interpreter": reencode_interpreter}}
 
 
 def write_keyring(tmp_path: Path, entries: dict) -> Path:
@@ -54,7 +75,8 @@ def write_keyring(tmp_path: Path, entries: dict) -> Path:
 
 def published_step(**overrides) -> dict:
     step = {"published": True, "sketchfab_uid": None, "sketchfab_url": None,
-           "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00"}
+           "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
+           "zip_path": "/fake/out/MRS_T1_2024ann/MRS_T1_2024ann_sketchfab.zip"}
     step.update(overrides)
     return step
 
@@ -198,3 +220,79 @@ def test_the_token_never_reaches_say(tmp_path, monkeypatch, capsys):
 
     assert "tok-print-check" not in " ".join(run.said)
     assert "tok-print-check" not in capsys.readouterr().out
+
+
+# -- processing-failure recovery wiring (review T20261107) ---------------------------------------
+#
+# recover_failed_processing's own retry logic is tested directly, against a stubbed opener, in
+# tests/test_sketchfab_lookup.py; these tests cover only _resolve_sketchfab_link's own wiring to
+# it (the right arguments, the right handling of what it returns), with recover_failed_processing
+# itself stubbed by _stub_recover_failed_processing above, overridden where a test needs the call.
+
+def test_a_successful_lookup_calls_recover_failed_processing_with_the_steps_own_zip_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("VICARIUS_KEYRING", str(write_keyring(tmp_path, {"sketchfab_token": "tok-xyz"})))
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", lambda *a, **k: {"uid": "resolved-321"})
+    captured = {}
+
+    def fake_recover(token, uid, zip_path, *, interpreter, script_path, scratch_dir, log):
+        captured.update(token=token, uid=uid, zip_path=zip_path, interpreter=interpreter,
+                        script_path=script_path, scratch_dir=scratch_dir)
+        return None
+    monkeypatch.setattr(sketchfab_lookup, "recover_failed_processing", fake_recover)
+    run = StandInRun(params_with(reencode_interpreter="/env/python"))
+    step = published_step(zip_path="/out/MRS_T1_2024ann/MRS_T1_2024ann_sketchfab.zip")
+
+    run._resolve_sketchfab_link("MRS_T1_2024ann", step)
+
+    assert captured["token"] == "tok-xyz"
+    assert captured["uid"] == "resolved-321"
+    assert captured["zip_path"] == "/out/MRS_T1_2024ann/MRS_T1_2024ann_sketchfab.zip"
+    assert captured["interpreter"] == "/env/python"
+    assert captured["scratch_dir"] == "/out/MRS_T1_2024ann"  # the zip's own directory
+    assert captured["script_path"].endswith("sketchfab_reencode.py")
+    assert step.get("note") is None  # nothing wrong to report
+
+
+def test_a_processing_note_is_recorded_on_the_step_and_said(tmp_path, monkeypatch):
+    monkeypatch.setenv("VICARIUS_KEYRING", str(write_keyring(tmp_path, {"sketchfab_token": "tok-xyz"})))
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", lambda *a, **k: {"uid": "resolved-321"})
+    monkeypatch.setattr(sketchfab_lookup, "recover_failed_processing",
+                        lambda *a, **k: "Sketchfab model resolved-321's own processing still fails")
+    run = StandInRun(params_with())
+    step = published_step(zip_path="/out/MRS_T1_2024ann/MRS_T1_2024ann_sketchfab.zip")
+
+    run._resolve_sketchfab_link("MRS_T1_2024ann", step)
+
+    assert step["note"] == "Sketchfab model resolved-321's own processing still fails"
+    assert any("resolved-321" in line for line in run.said)
+
+
+def test_a_step_with_no_zip_path_never_calls_recover_failed_processing(tmp_path, monkeypatch):
+    monkeypatch.setenv("VICARIUS_KEYRING", str(write_keyring(tmp_path, {"sketchfab_token": "tok-xyz"})))
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", lambda *a, **k: {"uid": "resolved-321"})
+
+    def must_not_be_called(*a, **k):
+        raise AssertionError("recover_failed_processing must not run without a zip_path")
+    monkeypatch.setattr(sketchfab_lookup, "recover_failed_processing", must_not_be_called)
+    run = StandInRun(params_with())
+    step = published_step(zip_path=None)
+
+    run._resolve_sketchfab_link("MRS_T1_2024ann", step)
+
+    assert any("no zip_path" in line for line in run.said)
+
+
+def test_a_recovery_failure_is_a_note_never_a_raise(tmp_path, monkeypatch):
+    monkeypatch.setenv("VICARIUS_KEYRING", str(write_keyring(tmp_path, {"sketchfab_token": "tok-xyz"})))
+    monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", lambda *a, **k: {"uid": "resolved-321"})
+
+    def raise_error(*a, **k):
+        raise sketchfab_copy.SketchfabCopyError("the zip could not be read")
+    monkeypatch.setattr(sketchfab_lookup, "recover_failed_processing", raise_error)
+    run = StandInRun(params_with())
+    step = published_step(zip_path="/out/MRS_T1_2024ann/MRS_T1_2024ann_sketchfab.zip")
+
+    run._resolve_sketchfab_link("MRS_T1_2024ann", step)
+
+    assert "processing recovery not attempted" in step["note"]
+    assert any("MRS_T1_2024ann" in line and "could not be checked" in line for line in run.said)

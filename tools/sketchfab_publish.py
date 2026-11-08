@@ -24,12 +24,12 @@ Purpose: The retroactive Sketchfab copy tool, for a survey Voyager 2
 Inputs: --readable-id (repeatable; without it, every Voyager 2 survey the
     registry marks step2_status complete, or, with --resolve-links, every
     survey with a pending link), --force (publish again even if already
-    published, and publish a survey whose season sketchfab.skip_seasons
+    published, and publish a survey whose season flyover.SKETCHFAB_EXCLUDED_SEASONS
     excludes), --dry-run (build and check only; never reads the keyring
     or uploads), --resolve-links (look up and record the link for a survey
     already published whose sketchfab_url is still empty; no Metashape
     run), --params-file (a voyagerparams version file for its sketchfab:
-    block, including skip_seasons), --timeout-s.
+    block), --timeout-s.
 Outputs: <sketchfab output root>/<readable_id>/ (sketchfab_plan.json,
     sketchfab_result.json, metashape.log, publish.log, and, on success,
     the OBJ, MTL, JPEG and zip sketchfab_copy.py writes); a real publish's
@@ -41,7 +41,7 @@ Outputs: <sketchfab output root>/<readable_id>/ (sketchfab_plan.json,
     and neither is a copy still on the Voyager 2 stage. Exit 0 when every
     survey published, was skipped, or was only built (--dry-run); 1 when
     any survey failed or was refused (including a season
-    sketchfab.skip_seasons excludes, without --force); 3 when the whole
+    flyover.SKETCHFAB_EXCLUDED_SEASONS excludes, without --force); 3 when the whole
     run is refused before anything started (a bad --params-file, or the
     registry rows cannot be read). Every action is logged to the console
     and to publish.log, each line signed LO: this is an operator tool, run
@@ -81,6 +81,7 @@ import tally  # noqa: E402
 
 AST = timezone(timedelta(hours=-4))
 SCRIPT = SRC / "sketchfab_copy.py"
+REENCODE_SCRIPT = SRC / "sketchfab_reencode.py"
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_REFUSED = 3
@@ -336,12 +337,15 @@ def title_and_description(row: dict, readable_id: str, settings: dict, site_name
     """(title, description) for readable_id: sketchfab_metadata.build_title and build_description,
     fed from `row` (the registry's own core columns: original_videos, for the filmed date) and
     its voyager2 facts (scale_error_pct, scale_error_mm, and _coverage_facts's own area, length
-    and width). target_faces and texture_size_px come from `settings`, the decimation and texture
-    target this copy was built to, not a promise about the exact delivered count: a zip over
-    sketchfab.max_upload_mb can be rebuilt at a smaller face count (up to 3 tries) after this
-    plan, hence this description, is already built (review: known, accepted; see this tool's own
-    report for the alternative, publishing title and description only after the zip is final).
-    A fact this function could not find is simply left out (sketchfab_metadata's own rule).
+    and width). target_faces, texture_size_px and description_template come from `settings`:
+    the first two are the decimation and texture target this copy was built to, not a promise
+    about the exact delivered count (a zip over sketchfab.max_upload_mb can be rebuilt at a
+    smaller face count, up to 3 tries, after this plan, hence this description, is already
+    built; review: known, accepted; see this tool's own report for the alternative, publishing
+    title and description only after the zip is final); the third is sketchfab.description_template
+    (or a version file's own override, review T20261107), build_description's own template text.
+    A fact this function could not find drops its own part of the template (sketchfab_metadata's
+    own rule).
     """
     area_m2, length_m, width_m = _coverage_facts(readable_id)
     description = sketchfab_metadata.build_description(
@@ -350,7 +354,8 @@ def title_and_description(row: dict, readable_id: str, settings: dict, site_name
         coverage_area_m2=area_m2, coverage_length_m=length_m, coverage_width_m=width_m,
         scale_error_pct=_fact_float(readable_id, "scale_error_pct"),
         scale_error_mm=_fact_float(readable_id, "scale_error_mm"),
-        target_faces=settings.get("max_faces"), texture_size_px=settings.get("texture_size_px"))
+        target_faces=settings.get("max_faces"), texture_size_px=settings.get("texture_size_px"),
+        description_template=settings.get("description_template"))
     return sketchfab_metadata.build_title(readable_id, site_names), description
 
 
@@ -389,7 +394,7 @@ def _remove_fetched_model_copy(model_folder: Path, out: Path, log) -> None:
 def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dry_run: bool,
                    timeout_s: float, site_names: Optional[dict] = None,
                    reference_angle: Optional[tuple] = None, ssh_run=None, run=None,
-                   stage_root: Optional[Path] = None) -> dict:
+                   stage_root: Optional[Path] = None, reencode_run=None) -> dict:
     """Build, and (unless dry_run) publish, one survey's Sketchfab copy; never raises.
 
     Parameters:
@@ -405,6 +410,9 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
         run: the Metashape subprocess runner; None means subprocess.run (tests pass a stand-in).
         stage_root: the Voyager 2 stage to search for a local copy before trying the Shelf;
             locations.stage_root() by default (tests pass a stand-in).
+        reencode_run: the processing-recovery re-encode subprocess runner (review T20261107),
+            distinct from `run`, the Metashape one; None means subprocess.run (tests pass a
+            stand-in).
 
     Returns:
         {"readable_id", "status" ("published", "built_not_published",
@@ -438,11 +446,12 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
         if holding:
             raise ToolRefusal(f"{readable_id}: {holding}; wait until that turn finishes")
         if not force:
-            # Lauren's ruling: 2023ann and 2024_pbl never reach Sketchfab, every other season
-            # does; flyover.skip_reason is the one place that token is built and checked, shared
-            # with step2_export.py's own automatic step_sketchfab so the two paths never drift.
-            # --force overrides this exactly like the already-published skip just below.
-            excluded = flyover.skip_reason(readable_id, settings.get("skip_seasons", []))
+            # Lauren's ruling, hardcoded in flyover.SKETCHFAB_EXCLUDED_SEASONS, never a setting:
+            # 2023ann and 2024_pbl never reach Sketchfab, every other season does; flyover.skip_reason
+            # is the one place that token is built and checked, shared with step2_export.py's own
+            # automatic step_sketchfab so the two paths never drift. --force overrides this exactly
+            # like the already-published skip just below, for a deliberate one-off.
+            excluded = flyover.skip_reason(readable_id)
             if excluded:
                 raise ToolRefusal(f"{readable_id}: {excluded}; rerun with --force to publish it anyway")
         if not force:
@@ -541,6 +550,30 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
                                          log=log, ssh_run=ssh_run, stage_root=stage_root)
                 except sketchfab_copy.SketchfabCopyError as exc:
                     log(f"viewer options not applied: {exc}")
+                # Lauren's own ruling, "there must be no gaps": every publish is PATCHed public,
+                # never downloadable, regardless of what is_private and is_draft happened to be
+                # at publish time.
+                try:
+                    download_warning = sketchfab_lookup.publish_publicly(token, outcome["sketchfab_uid"])
+                    if download_warning:
+                        log(download_warning)
+                except sketchfab_copy.SketchfabCopyError as exc:
+                    log(f"visibility not confirmed: {exc}")
+                # Review T20261107: Metashape's own JPEG texture occasionally trips Sketchfab's
+                # own processing pipeline; wait for it, and recover (re-encode and re-upload, up
+                # to twice) when it failed.
+                if outcome.get("zip_path"):
+                    try:
+                        processing_note = sketchfab_lookup.recover_failed_processing(
+                            token, outcome["sketchfab_uid"], outcome["zip_path"],
+                            interpreter=settings["reencode_interpreter"], script_path=str(REENCODE_SCRIPT),
+                            scratch_dir=str(out), log=log, run=reencode_run)
+                        if processing_note:
+                            log(processing_note)
+                    except sketchfab_copy.SketchfabCopyError as exc:
+                        log(f"processing recovery not attempted: {exc}")
+                else:
+                    log(f"{readable_id}: no zip_path on the outcome; processing could not be checked")
             registry_client.configure(test_run=False)
             registry_client.facts(readable_id, sketchfab_copy.registry_facts(outcome))
             record["status"] = "published"
@@ -678,8 +711,8 @@ def apply_viewer_options(token: str, uid: str, row: dict, output_root: Path, ref
 
 def update_metadata_for_survey(row: dict, settings: dict, site_names: dict, token: str, output_root: Path,
                                reference_angle: Optional[tuple]) -> dict:
-    """PATCH the current title, description, tags and viewer options onto readable_id's already-
-    published Sketchfab model, with no Metashape run at all.
+    """PATCH the current title, description, tags, viewer options and visibility onto
+    readable_id's already-published Sketchfab model, with no Metashape run at all.
 
     Finds the model by its own recorded sketchfab_uid when the registry has one; when it does
     not, by sketchfab_lookup.candidate_titles's own order: this survey's own recorded
@@ -713,7 +746,12 @@ def update_metadata_for_survey(row: dict, settings: dict, site_names: dict, toke
         title, description = title_and_description(row, readable_id, settings, site_names)
         sketchfab_lookup.patch_model_metadata(token, uid, title, description, settings["tags"])
         apply_viewer_options(token, uid, row, output_root, reference_angle)
-        record.update(status="updated", sketchfab_url=sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid=uid))
+        # Lauren's own ruling, "there must be no gaps": --update-metadata is what makes every
+        # survey already published before this review public too, never downloadable, regardless
+        # of what is_private and is_draft were set to at publish time.
+        download_warning = sketchfab_lookup.publish_publicly(token, uid)
+        record.update(status="updated", sketchfab_url=sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid=uid),
+                      reason=download_warning or "")
     except sketchfab_copy.SketchfabCopyError as exc:
         record.update(status="refused", reason=str(exc))
     return record
@@ -746,7 +784,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "every survey with a pending link")
     parser.add_argument("--force", action="store_true", help="publish again even if the registry already "
                                                               "records a sketchfab_url for this survey, or "
-                                                              "if its season is one sketchfab.skip_seasons "
+                                                              "if its season is one flyover.SKETCHFAB_EXCLUDED_SEASONS "
                                                               "excludes")
     parser.add_argument("--dry-run", action="store_true", help="build and run the colour check only; "
                                                                 "never reads the keyring or uploads anything")

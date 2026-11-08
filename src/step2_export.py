@@ -1001,11 +1001,12 @@ class Exporter:
         Returns:
             sketchfab_copy.run_sketchfab_copy's own result dict (see its docstring), or the
             identical shape from sketchfab_copy.skipped_result when readable_id's season is one
-            of sketchfab.skip_seasons (Lauren's ruling: excluded by year, never by season alone;
-            see flyover.skip_reason), built and published without ever reaching that function.
+            of flyover.SKETCHFAB_EXCLUDED_SEASONS (Lauren's ruling, hardcoded, never a setting:
+            excluded by year, never by season alone; see flyover.skip_reason), built and
+            published without ever reaching that function.
         """
         settings = self.params["sketchfab"]
-        excluded = flyover.skip_reason(readable_id, settings.get("skip_seasons", []))
+        excluded = flyover.skip_reason(readable_id)
         if excluded:
             return sketchfab_copy.skipped_result(
                 settings, f"the Sketchfab copy of {readable_id} was skipped: {excluded}")
@@ -1016,7 +1017,8 @@ class Exporter:
             readable_id, {}, coverage_area_m2=scan.get("scan_area_m2"), coverage_length_m=length_m,
             coverage_width_m=width_m, scale_error_pct=scan.get("scale_error_pct"),
             scale_error_mm=scan.get("scale_error_mm"), target_faces=settings.get("max_faces"),
-            texture_size_px=settings.get("texture_size_px"))
+            texture_size_px=settings.get("texture_size_px"),
+            description_template=settings.get("description_template"))
         plan = {"readable_id": readable_id, "obj_path": model_export.get("path"), "output_folder": self.out,
                 "settings": settings, "publish": self.plan.get("run_kind") == DRIVER_RUN_KIND,
                 "title": title, "description": description, "tags": settings["tags"]}

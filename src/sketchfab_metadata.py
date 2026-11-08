@@ -2,17 +2,19 @@
 Module: src/sketchfab_metadata.py
 Purpose: Build the title and description VICARIUS gives a survey's Sketchfab model: the title
     from the site's full name, transect and TCRMP period in words (flyover.py's own naming
-    rules, reused here rather than duplicated); the description from the 3D registry's own
-    facts and run records, one line per fact, a unit and its full name on every number, never
-    the string "UVI". Pure Python, no Metashape and no network, so it is safe to import from
+    rules, reused here rather than duplicated); the description from a one-paragraph template
+    (sketchfab.description_template, "{variable}" substitution and nestable "[optional text]",
+    the Voyager 2 setup window's own per-batch edit, review T20261107) filled from the 3D
+    registry's own facts and run records, a unit and its full name on every number, never the
+    string "UVI". Pure Python, no Metashape and no network, so it is safe to import from
     Metashape's own embedded Python (src/step2_export.py, by way of src/sketchfab_copy.py) and
     from ordinary Python alike (tools/sketchfab_publish.py); the facts themselves are read by
     whichever caller already has them (the registry, for a finished survey, or the run's own
     in-memory result, mid-run), never by this module.
 Inputs: a readable id, the platform's site name table (flyover.read_site_names's own shape),
     and the individual facts a description names, each optional; a fact the caller could not
-    find is passed as None and is simply left out of the description, never shown as blank or
-    "unknown" (Lauren's own ruling).
+    find is passed as None and drops its own [optional] part of the template, never shown as
+    blank or "unknown" (Lauren's own ruling).
 Outputs: build_title and build_description each return a plain string; neither writes a file
     or calls a network.
 Environment: runs under Metashape's own Python 3.9 and under the default test Python
@@ -130,89 +132,252 @@ def filmed_date_words(original_videos: Optional[str]) -> Optional[str]:
     return f"{day} {_MONTH_NAMES[month - 1]} {year}"
 
 
-def _significant_percent(pct: float) -> str:
-    """pct as a percentage with at least 2 significant figures: 1 decimal already gives that
-    once pct is 1 or more (12.3%), but a smaller one needs more (0.046 as "0.046%", never
-    rounded to the misleading "0.0%" a flat 1 decimal would show; review, the fault BPT_T2_2025_pbl's
-    own 0.046 read as before this fix)."""
-    if pct <= 0:
-        return "0%"
+def _significant_figures(value: float) -> str:
+    """value (assumed zero or positive) formatted to at least 2 significant figures: 1 decimal
+    already gives that once value is 1 or more, but a smaller one needs more (0.046 keeps 3
+    decimals, "0.046", never the misleading "0.0" a flat 1 decimal would give; review, the fault
+    BPT_T2_2025_pbl's own 0.046 read as before this fix).
+
+    The shared core of _significant_percent, factored out (review T20261107) so a description
+    template's own scale_error_pct variable can reuse the identical rounding without the
+    trailing "%" the template's own literal text already supplies.
+    """
+    if value <= 0:
+        return "0"
     decimals = 1
-    if pct < 1:
-        leading_zeros = -math.floor(math.log10(pct)) - 1
+    if value < 1:
+        leading_zeros = -math.floor(math.log10(value)) - 1
         decimals = max(1, leading_zeros + 2)
-    return f"{pct:.{decimals}f}%"
+    return f"{value:.{decimals}f}"
 
 
-def _opening_sentence(readable_id: str, site_names: dict, date_filmed: Optional[str]) -> str:
-    """"The Territorial Coral Reef Monitoring Program (TCRMP), US Virgin Islands, filmed transect
-    2 at Black Point on 26 March 2025 during its 2025 post-bleaching survey." date_filmed's own
-    clause is dropped, the rest kept whole, when it is None.
+def _significant_percent(pct: float) -> str:
+    """pct as a percentage with at least 2 significant figures (see _significant_figures):
+    "0.046%", never rounded to the misleading "0.0%" a flat 1 decimal would show."""
+    return f"{_significant_figures(pct)}%"
 
-    An id that is not a readable id (site, transect, year and season) still returns one complete
-    sentence, naming no survey specifics this function was not given.
+
+# == the description template: {variable} substitution and nestable [optional text] ==============
+#
+# Review T20261107 (Lauren adds: the Voyager 2 setup window shows this template, "the default
+# version populated with variables", so she can edit it per batch): sketchfab.description_template
+# in config/voyager2_defaults.yaml carries the text below as its default, reproducing the wording
+# her five writing skills already approved (nov07-sketchfab-description-fixes) exactly. A run can
+# carry its own template instead (run_phase2.py's own --sketchfab-description-template), parsed
+# and rendered the same way.
+#
+# A "[...]" span is dropped to nothing when a bare "{variable}" directly inside it (not inside a
+# nested "[...]" of its own, which resolves independently first) has no value; nesting lets the
+# area and scale parentheticals each drop on their own without taking the whole dimensions
+# sentence with them, the way the hand-written code this template replaces already did. A bare
+# "{variable}" outside every "[...]" (site, transect, season from the readable id itself, always
+# known once it parses; faces and texture_px, sketchfab.max_faces and sketchfab.texture_size_px,
+# always a real validated number in practice, never actually missing for a real publish) is
+# required: build_description refuses rather than quietly print a broken sentence around a blank.
+
+DEFAULT_DESCRIPTION_TEMPLATE = (
+    "The Territorial Coral Reef Monitoring Program (TCRMP), US Virgin Islands, filmed transect "
+    "{transect} at {site}[ on {date_filmed}] during its {season} survey.[ The model is about "
+    "{length_m} m long and {width_m} m wide[ ({area_m2} m² of reef surface)][, with a scale "
+    "error of {scale_error_mm} mm ({scale_error_pct}% of scale-bar length)].] This web version "
+    "has {faces} faces and one {texture_px} px texture. See https://vitcrmp.org and "
+    "https://vicarlab.org for more.")
+
+KNOWN_DESCRIPTION_VARIABLES = frozenset({
+    "site", "transect", "date_filmed", "season", "length_m", "width_m", "area_m2",
+    "scale_error_mm", "scale_error_pct", "faces", "texture_px"})
+
+
+class TemplateError(ValueError):
+    """A description template that cannot be used: an unknown variable or an unmatched bracket or
+    brace. The message names the problem in plain words; raised by parse_description_template,
+    never silently swallowed, so a broken custom template (the Voyager 2 setup window's own
+    per-batch edit, review T20261107) is refused before anything is built from it."""
+
+
+class _TemplateText:
+    """A literal run of characters, copied into the rendered description unchanged."""
+
+    def __init__(self, text: str) -> None:
+        """Store text exactly as parsed, no further processing."""
+        self.text = text
+
+
+class _TemplateVar:
+    """A "{name}" placeholder, substituted for values[name] at render time."""
+
+    def __init__(self, name: str) -> None:
+        """Store the variable's own name, the text between the "{" and "}" that named it."""
+        self.name = name
+
+
+class _TemplateOptional:
+    """A "[...]" span: rendered as its own children joined, or dropped to nothing when a bare
+    "{variable}" directly inside it (not inside a nested "[...]" of its own) has no value."""
+
+    def __init__(self, children: list) -> None:
+        """Store the parsed nodes between this span's own "[" and "]"."""
+        self.children = children
+
+
+def parse_description_template(text: str) -> list:
+    """text parsed into a list of _TemplateText/_TemplateVar/_TemplateOptional nodes, every
+    _TemplateVar name already checked against KNOWN_DESCRIPTION_VARIABLES.
+
+    Example: "a{site}[ b{transect}]" parses to [_TemplateText("a"), _TemplateVar("site"),
+    _TemplateOptional([_TemplateText(" b"), _TemplateVar("transect")])].
+
+    Raises:
+        TemplateError: an unmatched "[", "]" or "{" (the message names which), or a "{name}"
+            outside KNOWN_DESCRIPTION_VARIABLES (the message names it).
     """
-    parsed = flyover.parse_readable_id(readable_id)
-    if parsed is None:
-        return f"{PROGRAM_NAME_PROSE} built this 3D model."
-    site_name = site_names.get(parsed.site_code) or parsed.site_code
-    season = SEASON_WORDS_PROSE[parsed.season_token]
-    date_clause = f" on {date_filmed}" if date_filmed else ""
-    return (f"{PROGRAM_NAME_PROSE} filmed transect {parsed.transect} at {site_name}{date_clause} "
-           f"during its {parsed.year} {season} survey.")
+    nodes, pos = _parse_template_nodes(text, 0, top_level=True)
+    assert pos == len(text)  # top_level=True only returns early on "]", refused inside instead
+    _check_known_variables(nodes)
+    return nodes
 
 
-def _dimensions_and_scale_sentence(coverage_area_m2: Optional[float], coverage_length_m: Optional[float],
-                                   coverage_width_m: Optional[float], scale_error_pct: Optional[float],
-                                   scale_error_mm: Optional[float]) -> Optional[str]:
-    """"The model is about 10.3 m long and 1.5 m wide (37.7 m2 of reef surface), with a scale
-    error of 0.3 mm (0.02% of scale-bar length)." A missing area drops only its own parenthetical;
-    a missing scale drops only its own clause, ending the sentence at the area (or the dimensions,
-    when area is also missing); missing dimensions with a scale still known reads as its own
-    sentence instead. None when nothing here is known at all.
+def _parse_template_nodes(text: str, pos: int, top_level: bool) -> tuple:
+    """One bracket level's own nodes, from text[pos:]: (nodes, the position just past this
+    level's content). A nested call (top_level=False) stops at, and consumes, the "]" that
+    closes it; the top-level call never expects one, and raises if it meets one anyway."""
+    nodes: list = []
+    buffer: list = []
+
+    def flush() -> None:
+        """Close out the literal text collected in buffer so far as one _TemplateText node."""
+        if buffer:
+            nodes.append(_TemplateText("".join(buffer)))
+            buffer.clear()
+
+    while pos < len(text):
+        char = text[pos]
+        if char == "{":
+            end = text.find("}", pos + 1)
+            if end == -1:
+                raise TemplateError("the description template has an unmatched '{' with no closing '}'")
+            flush()
+            nodes.append(_TemplateVar(text[pos + 1:end]))
+            pos = end + 1
+        elif char == "[":
+            flush()
+            children, pos = _parse_template_nodes(text, pos + 1, top_level=False)
+            nodes.append(_TemplateOptional(children))
+        elif char == "]":
+            if top_level:
+                raise TemplateError("the description template has an unmatched ']' with no opening '['")
+            flush()
+            return nodes, pos + 1
+        else:
+            buffer.append(char)
+            pos += 1
+    if not top_level:
+        raise TemplateError("the description template has an unmatched '[' with no closing ']'")
+    flush()
+    return nodes, pos
+
+
+def _check_known_variables(nodes: list) -> None:
+    """Raises TemplateError naming the first "{variable}" outside KNOWN_DESCRIPTION_VARIABLES, at
+    any nesting depth."""
+    for node in nodes:
+        if isinstance(node, _TemplateVar) and node.name not in KNOWN_DESCRIPTION_VARIABLES:
+            raise TemplateError(f"the description template names an unknown variable {{{node.name}}}; "
+                               f"expected one of {', '.join(sorted(KNOWN_DESCRIPTION_VARIABLES))}")
+        if isinstance(node, _TemplateOptional):
+            _check_known_variables(node.children)
+
+
+class _MissingTemplateValue(Exception):
+    """Raised while rendering a bare "{variable}" with no value; caught by the nearest enclosing
+    _TemplateOptional (which drops itself and contributes nothing), or escapes
+    render_description_template entirely when nothing encloses the variable that raised it."""
+
+    def __init__(self, name: str) -> None:
+        """Store the missing variable's own name, for render_description_template's own message."""
+        self.name = name
+        super().__init__(name)
+
+
+def _render_template_nodes(nodes: list, values: dict, suppressed: set) -> str:
+    """nodes rendered against values (every KNOWN_DESCRIPTION_VARIABLES key present, each a real
+    string or None); a _TemplateOptional whose id() is in `suppressed` drops without even
+    visiting its own children (render_description_template's own character-limit fallback).
+
+    Raises:
+        _MissingTemplateValue: a bare "{variable}" (outside any _TemplateOptional that would
+            otherwise catch this itself) has no value.
     """
-    has_dimensions = coverage_length_m is not None and coverage_width_m is not None
-    has_area = coverage_area_m2 is not None
-    has_scale = scale_error_pct is not None and scale_error_mm is not None
-    scale_words = (f"{scale_error_mm:.1f} mm ({_significant_percent(scale_error_pct)} of scale-bar "
-                  f"length)") if has_scale else None
-    if has_dimensions:
-        sentence = f"The model is about {coverage_length_m:.1f} m long and {coverage_width_m:.1f} m wide"
-        if has_area:
-            sentence += f" ({coverage_area_m2:.1f} m² of reef surface)"
-        if scale_words:
-            sentence += f", with a scale error of {scale_words}"
-        return sentence + "."
-    if scale_words:
-        return f"The scale error is {scale_words}."
-    return None
+    parts = []
+    for node in nodes:
+        if isinstance(node, _TemplateText):
+            parts.append(node.text)
+        elif isinstance(node, _TemplateVar):
+            value = values[node.name]
+            if value is None:
+                raise _MissingTemplateValue(node.name)
+            parts.append(value)
+        elif id(node) not in suppressed:
+            try:
+                parts.append(_render_template_nodes(node.children, values, suppressed))
+            except _MissingTemplateValue:
+                pass  # this optional part drops; its own variable is not "missing" above it
+    return "".join(parts)
 
 
-def _model_size_sentence(target_faces: Optional[int], texture_size_px: Optional[int]) -> Optional[str]:
-    """"This web version has 1,000,000 faces and one 8192 px texture." Either fact alone still
-    reads as a complete sentence; None when neither is known."""
-    if target_faces is not None and texture_size_px is not None:
-        return f"This web version has {target_faces:,} faces and one {texture_size_px} px texture."
-    if target_faces is not None:
-        return f"This web version has {target_faces:,} faces."
-    if texture_size_px is not None:
-        return f"This web version has one {texture_size_px} px texture."
-    return None
+def render_description_template(nodes: list, values: dict, max_chars: int = DESCRIPTION_MAX_CHARS) -> str:
+    """The rendered text, within max_chars: every "[optional part]" kept first; over the limit,
+    the template's own top-level optional parts drop one at a time, last to first (each drop
+    kept for the next attempt too), until it fits.
+
+    Example: nodes from "{site}[ long][ longer]" with every variable known renders whole first;
+    over max_chars it retries with "[ longer]" dropped, then with "[ long]" dropped too.
+
+    Raises:
+        ValueError: a bare "{variable}" outside every "[...]" has no value (the template's own
+            author left it unbracketed, so it is required, never silently blank); or the text is
+            still over max_chars with every top-level optional part dropped.
+    """
+    top_level_optionals = [node for node in nodes if isinstance(node, _TemplateOptional)]
+    suppressed: set = set()
+
+    def render() -> str:
+        """One render attempt against the current `suppressed` set, as a ValueError rather
+        than the internal _MissingTemplateValue a caller of this module should never see."""
+        try:
+            return _render_template_nodes(nodes, values, suppressed)
+        except _MissingTemplateValue as exc:
+            raise ValueError(f"the description template needs {{{exc.name}}}, which has no value "
+                             f"here and is not inside [optional brackets]") from exc
+
+    text = render()
+    if len(text) <= max_chars:
+        return text
+    for node in reversed(top_level_optionals):
+        suppressed.add(id(node))
+        text = render()
+        if len(text) <= max_chars:
+            return text
+    raise ValueError(f"the description is {len(text)} characters, over the {max_chars}-character "
+                     f"limit even with every optional part of the template dropped")
 
 
 def build_description(readable_id: str, site_names: dict, *, date_filmed: Optional[str] = None,
                       coverage_area_m2: Optional[float] = None, coverage_length_m: Optional[float] = None,
                       coverage_width_m: Optional[float] = None, scale_error_pct: Optional[float] = None,
                       scale_error_mm: Optional[float] = None, target_faces: Optional[int] = None,
-                      texture_size_px: Optional[int] = None) -> str:
-    """The Sketchfab description, one short paragraph, within Sketchfab's own
-    DESCRIPTION_MAX_CHARS. A fact the caller could not find drops its own clause, never leaving a
-    fragment; never writes "UVI".
+                      texture_size_px: Optional[int] = None, description_template: Optional[str] = None) -> str:
+    """The Sketchfab description: description_template (DEFAULT_DESCRIPTION_TEMPLATE when None)
+    filled with this survey's own values, within Sketchfab's own DESCRIPTION_MAX_CHARS. A fact
+    the caller could not find drops its own part of the template, never leaving a fragment;
+    never writes "UVI".
 
     Parameters:
         readable_id, site_names: the survey's own site, transect, year and season, and the
-            platform's own site name table (flyover.read_site_names's own shape), for the
-            opening sentence.
+            platform's own site name table (flyover.read_site_names's own shape), for the site,
+            transect and season template variables. An id that does not parse as a readable id
+            returns a short, fixed sentence instead of filling the template at all (every other
+            parameter is then ignored), naming no survey specifics this function was not given.
         date_filmed: "22 November 2024" (filmed_date_words's own shape).
         coverage_area_m2: the chunk's own 3 by 3 mesh surface area (Metashape's Model.area(), not
             a planar footprint; confirmed by introspection, src/step2_export.py's own
@@ -227,36 +392,40 @@ def build_description(readable_id: str, site_names: dict, *, date_filmed: Option
             decimation and texture settings this copy was built to: the actual delivered face
             count can be smaller on a survey a zip-size retry decimated further (review,
             tools/sketchfab_publish.py's own docstring), so this names the target, not a promise
-            about the exact final count.
+            about the exact final count. The default template names both outside any [optional]
+            bracket (review T20261107): always a real number in practice, never actually missing.
+        description_template: sketchfab.description_template's own text (DEFAULT_DESCRIPTION_TEMPLATE
+            when None), parse_description_template's own syntax.
 
     Returns:
-        The description text. Every combination of real facts checked so far fits comfortably
-        under DESCRIPTION_MAX_CHARS; if one somehow does not, the scale clause is dropped first
-        (tested), and only if that is still not enough does this raise ValueError, rather than
-        silently truncate a public-facing page.
-    """
-    def assemble(include_scale: bool) -> str:
-        """Every sentence joined into one description; include_scale=False drops the scale
-        clause, the character-limit fallback's own retry."""
-        sentences = [_opening_sentence(readable_id, site_names, date_filmed)]
-        dims_scale = _dimensions_and_scale_sentence(
-            coverage_area_m2, coverage_length_m, coverage_width_m,
-            scale_error_pct if include_scale else None, scale_error_mm if include_scale else None)
-        if dims_scale:
-            sentences.append(dims_scale)
-        size_sentence = _model_size_sentence(target_faces, texture_size_px)
-        if size_sentence:
-            sentences.append(size_sentence)
-        sentences.append(LINKS_LINE)
-        return " ".join(sentences)
+        The description text.
 
-    description = assemble(include_scale=True)
-    if len(description) > DESCRIPTION_MAX_CHARS:
-        description = assemble(include_scale=False)
-    if len(description) > DESCRIPTION_MAX_CHARS:
-        raise ValueError(f"the Sketchfab description is {len(description)} characters, over the "
-                          f"{DESCRIPTION_MAX_CHARS}-character limit even with the scale clause dropped")
-    return description
+    Raises:
+        TemplateError: description_template (or the default) has an unknown variable or an
+            unmatched bracket or brace.
+        ValueError: a required (unbracketed) variable has no value, or the text is still over
+            DESCRIPTION_MAX_CHARS with every optional part of the template dropped.
+    """
+    parsed = flyover.parse_readable_id(readable_id)
+    if parsed is None:
+        return f"{PROGRAM_NAME_PROSE} built this 3D model. {LINKS_LINE}"
+    site_name = site_names.get(parsed.site_code) or parsed.site_code
+    season_word = SEASON_WORDS_PROSE[parsed.season_token]
+    values = {
+        "site": site_name,
+        "transect": str(parsed.transect),
+        "season": f"{parsed.year} {season_word}",
+        "date_filmed": date_filmed,
+        "length_m": None if coverage_length_m is None else f"{coverage_length_m:.1f}",
+        "width_m": None if coverage_width_m is None else f"{coverage_width_m:.1f}",
+        "area_m2": None if coverage_area_m2 is None else f"{coverage_area_m2:.1f}",
+        "scale_error_mm": None if scale_error_mm is None else f"{scale_error_mm:.1f}",
+        "scale_error_pct": None if scale_error_pct is None else _significant_figures(scale_error_pct),
+        "faces": None if target_faces is None else f"{target_faces:,}",
+        "texture_px": None if texture_size_px is None else str(texture_size_px),
+    }
+    nodes = parse_description_template(description_template or DEFAULT_DESCRIPTION_TEMPLATE)
+    return render_description_template(nodes, values)
 
 
 # == matching every model's angle to MRS_T1_2024ann's, under Sketchfab's own fixed camera =======

@@ -127,16 +127,70 @@ def test_a_description_with_every_fact_present_matches_lauren_s_own_wording():
         "faces and one 8192 px texture. See https://vitcrmp.org and https://vicarlab.org for more.")
 
 
+# Each dict below is read, not guessed, from the live registry (tcrmp_3d_registry.csv and
+# row_facts.csv's own voyager2 section) on 2026-11-07: original_videos for the filmed date,
+# coverage_length_m/width_m/area_m2 where recorded, else scan_extent (through
+# coverage_length_and_width) and scan_area_m2 the same way tools/sketchfab_publish.py's own
+# _coverage_facts falls back (MRS_T1_2024ann predates the coverage_* facts); scale_error_pct and
+# scale_error_mm directly; target_faces and texture_size_px at the module defaults, 1,000,000 and
+# 8192, since no real survey here was built to anything else.
+REAL_DESCRIPTIONS = {
+    "BPT_T2_2025_pbl": (
+        dict(date_filmed="26 March 2025", coverage_area_m2=37.7432, coverage_length_m=10.33,
+            coverage_width_m=1.49, scale_error_pct=0.046, scale_error_mm=0.345,
+            target_faces=1_000_000, texture_size_px=8192),
+        "The Territorial Coral Reef Monitoring Program (TCRMP), US Virgin Islands, filmed "
+        "transect 2 at Black Point on 26 March 2025 during its 2025 post-bleaching survey. "
+        "The model is about 10.3 m long and 1.5 m wide (37.7 m² of reef surface), with a "
+        "scale error of 0.3 mm (0.046% of scale-bar length). This web version has 1,000,000 "
+        "faces and one 8192 px texture. See https://vitcrmp.org and https://vicarlab.org for more."),
+    "MRS_T1_2024ann": (
+        dict(date_filmed="22 November 2024", coverage_area_m2=15.1335, coverage_length_m=11.02,
+            coverage_width_m=1.28, scale_error_pct=0.599, scale_error_mm=4.489,
+            target_faces=1_000_000, texture_size_px=8192),
+        "The Territorial Coral Reef Monitoring Program (TCRMP), US Virgin Islands, filmed "
+        "transect 1 at Meri Shoal on 22 November 2024 during its 2024 annual survey. "
+        "The model is about 11.0 m long and 1.3 m wide (15.1 m² of reef surface), with a "
+        "scale error of 4.5 mm (0.60% of scale-bar length). This web version has 1,000,000 "
+        "faces and one 8192 px texture. See https://vitcrmp.org and https://vicarlab.org for more."),
+    "FLC_T3_2024ann": (
+        dict(date_filmed="22 October 2024", coverage_area_m2=29.8233, coverage_length_m=10.58,
+            coverage_width_m=1.82, scale_error_pct=0.055, scale_error_mm=0.411,
+            target_faces=1_000_000, texture_size_px=8192),
+        "The Territorial Coral Reef Monitoring Program (TCRMP), US Virgin Islands, filmed "
+        "transect 3 at Flat Cay on 22 October 2024 during its 2024 annual survey. "
+        "The model is about 10.6 m long and 1.8 m wide (29.8 m² of reef surface), with a "
+        "scale error of 0.4 mm (0.055% of scale-bar length). This web version has 1,000,000 "
+        "faces and one 8192 px texture. See https://vitcrmp.org and https://vicarlab.org for more."),
+}
+
+
+@pytest.mark.parametrize("readable_id", list(REAL_DESCRIPTIONS))
+def test_the_default_template_reproduces_todays_approved_text_for_a_real_survey(readable_id):
+    """Review T20261107's own requirement: the new sketchfab.description_template default must
+    reproduce today's (pre-template, hand-written) approved wording exactly, for a real survey's
+    own real facts, not only for the synthetic numbers above."""
+    kwargs, expected = REAL_DESCRIPTIONS[readable_id]
+    assert sm.build_description(readable_id, DESCRIPTION_SITE_NAMES, **kwargs) == expected
+
+
 def test_the_annual_season_reads_lowercase_unhyphenated():
     text = sm.build_description("MRS_T1_2024ann", DESCRIPTION_SITE_NAMES, **FULL_KWARGS)
     assert "during its 2024 annual survey" in text
 
 
 def test_a_description_with_no_optional_fact_at_all_is_still_whole():
-    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES)
+    """date_filmed, the dimensions, the area and the scale error are survey facts the registry
+    may or may not carry, each dropped by its own [optional] bracket in the default template
+    when missing. target_faces and texture_size_px are settings (sketchfab.max_faces and
+    sketchfab.texture_size_px), always a real number in practice, so the default template names
+    them outside any bracket (review T20261107) and this still-whole baseline keeps them."""
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES,
+                                target_faces=1_000_000, texture_size_px=8192)
     assert text == (
         "The Territorial Coral Reef Monitoring Program (TCRMP), US Virgin Islands, filmed "
         "transect 2 at Black Point during its 2025 post-bleaching survey. "
+        "This web version has 1,000,000 faces and one 8192 px texture. "
         "See https://vitcrmp.org and https://vicarlab.org for more.")
     assert "unknown" not in text.lower()
     assert "none" not in text.lower()
@@ -180,14 +234,20 @@ def test_a_missing_area_and_scale_ends_the_sentence_after_the_dimensions():
     assert "reef surface" not in text and "scale error" not in text
 
 
-def test_missing_dimensions_with_a_known_scale_is_its_own_sentence():
+def test_missing_dimensions_drops_the_whole_sentence_scale_included():
+    """Review T20261107: the default template nests the scale clause inside the same [optional]
+    span as the dimensions sentence itself ("The model is about ... wide[, with a scale error of
+    ...].]"), one bracketed unit, not two independent ones; a known scale with no known
+    dimensions no longer earns its own standalone sentence (the hand-written code's own former
+    fallback, now retired with it) and drops along with the rest, the same as a missing area or
+    a missing scale alone already does on their own."""
     kwargs = dict(FULL_KWARGS)
     kwargs["coverage_length_m"] = None
     kwargs["coverage_width_m"] = None
     kwargs["coverage_area_m2"] = None
     text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
-    assert "The scale error is 0.3 mm (0.046% of scale-bar length)." in text
     assert "m long" not in text
+    assert "scale error" not in text
 
 
 def test_missing_dimensions_and_scale_leaves_no_trace_of_that_sentence():
@@ -201,18 +261,24 @@ def test_missing_dimensions_and_scale_leaves_no_trace_of_that_sentence():
     assert "m long" not in text and "scale error" not in text
 
 
-def test_face_count_alone_is_shown_without_the_texture_size_it_does_not_have():
+def test_a_missing_texture_size_is_refused():
+    """texture_px sits outside any [optional] bracket in the default template (review
+    T20261107): it is a setting (sketchfab.texture_size_px), always a real number in practice,
+    never actually missing for a real publish, so the template treats it as required rather
+    than quietly dropping the whole last sentence around a blank."""
     kwargs = dict(FULL_KWARGS)
     kwargs["texture_size_px"] = None
-    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
-    assert "This web version has 1,000,000 faces." in text
+    with pytest.raises(ValueError, match="texture_px"):
+        sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
 
 
-def test_texture_size_alone_is_shown_without_the_face_count_it_does_not_have():
+def test_a_missing_face_count_is_refused():
+    """faces is the same way: a setting (sketchfab.max_faces), required by the default template
+    rather than optional."""
     kwargs = dict(FULL_KWARGS)
     kwargs["target_faces"] = None
-    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
-    assert "This web version has one 8192 px texture." in text
+    with pytest.raises(ValueError, match="faces"):
+        sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES, **kwargs)
 
 
 def test_an_id_that_is_not_a_readable_id_still_returns_one_complete_sentence():
@@ -251,24 +317,114 @@ def test_every_description_in_this_file_is_within_sketchfab_s_character_limit():
     assert len(text) <= sm.DESCRIPTION_MAX_CHARS
 
 
-def test_an_over_limit_description_drops_the_scale_clause_first():
+def test_an_over_limit_description_drops_the_dimensions_and_scale_sentence_first():
     """Not reachable from any real combination of these facts (the test above proves the
-    largest realistic one fits), but the fallback itself must work: a site name long enough that
-    the full description (with the scale clause) is over the limit, but the same description
-    without it is not, proves the scale clause is what gives way first, not a silent
-    truncation. 651 characters is verified (not guessed) to sit exactly in that window: 988
-    characters without the scale clause, which the full version (with it) would exceed 1024 to
-    reach."""
-    huge_site = {"ZZZ": "Z" * 651}
+    largest realistic one fits), but the fallback itself must work: render_description_template
+    drops the template's own top-level [optional] parts last to first, and the default template
+    has exactly two, the date clause and the whole dimensions-and-scale sentence (the scale
+    clause nests inside that same span, review T20261107, so it is not a top-level part of its
+    own any more; see test_missing_dimensions_drops_the_whole_sentence_scale_included). The
+    dimensions-and-scale sentence is the later of the two, so it gives way first. 650 characters
+    is verified (not guessed) to sit exactly in that window: 914 characters with only that
+    sentence dropped, which the full version would exceed 1024 to reach, while the date clause
+    survives (the one drop already brings it under the limit)."""
+    huge_site = {"ZZZ": "Z" * 650}
     text = sm.build_description("ZZZ_T1_2024ann", huge_site, **FULL_KWARGS)
-    assert "scale error" not in text
+    assert "m long" not in text and "scale error" not in text
+    assert "on 26 March 2025" in text
     assert len(text) <= sm.DESCRIPTION_MAX_CHARS
 
 
-def test_a_description_over_the_limit_even_without_scale_is_refused():
+def test_an_even_larger_description_drops_the_date_clause_too():
+    """One step further than the test above: a site name long enough that dropping only the
+    dimensions-and-scale sentence (the later top-level part) still leaves the text over the
+    limit, so the date clause (the earlier one) drops as well, cumulatively, not instead. 770
+    characters is verified (not guessed) to sit exactly in that window: 1034 characters with only
+    the dimensions-and-scale sentence dropped, still over 1024, and 1017 with the date clause
+    dropped too."""
+    huge_site = {"ZZZ": "Z" * 770}
+    text = sm.build_description("ZZZ_T1_2024ann", huge_site, **FULL_KWARGS)
+    assert "m long" not in text and "scale error" not in text
+    assert "on 26 March 2025" not in text
+    assert len(text) <= sm.DESCRIPTION_MAX_CHARS
+
+
+def test_a_description_over_the_limit_even_without_any_optional_part_is_refused():
     huge_site = {"ZZZ": "Z" * sm.DESCRIPTION_MAX_CHARS}
     with pytest.raises(ValueError, match="1024"):
         sm.build_description("ZZZ_T1_2024ann", huge_site, **FULL_KWARGS)
+
+
+# -- a custom sketchfab.description_template: {variable}, nestable [optional text] -------------
+#
+# The Voyager 2 setup window shows the default template "populated with variables" so Lauren can
+# edit it per batch (review T20261107); these tests exercise parse_description_template and
+# render_description_template directly, through build_description's own description_template
+# kwarg, with small templates of their own rather than the long default, so each one isolates a
+# single rule of the template syntax.
+
+def test_a_custom_template_replaces_the_default_wording_entirely():
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES,
+                                description_template="{site}, transect {transect}.")
+    assert text == "Black Point, transect 2."
+
+
+def test_a_nested_optional_can_drop_without_its_outer_one():
+    """The outer [ ] here names no bare variable of its own (only literal text and the nested
+    one), so a missing date_filmed drops only the inner [ ], never the outer "(filmed...)" it
+    sits inside."""
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES,
+                                description_template="{site}[ (filmed[ on {date_filmed}]))]",
+                                date_filmed=None)
+    assert text == "Black Point (filmed))"
+
+
+def test_a_nested_optional_fills_in_when_its_own_variable_is_known():
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES,
+                                description_template="{site}[ (filmed[ on {date_filmed}]))]",
+                                date_filmed="26 March 2025")
+    assert text == "Black Point (filmed on 26 March 2025))"
+
+
+def test_an_outer_optional_drops_its_nested_one_with_it():
+    """The outer [ ] here names {date_filmed} directly; when that is missing, the whole outer
+    span drops, taking the nested " and {texture_px}" clause down with it even though texture_px
+    itself is known, because the nested [ ] is never reached at all once the outer one's own
+    render hits the missing date_filmed first."""
+    text = sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES,
+                                description_template="{site}[ {date_filmed}[ and {texture_px}]]",
+                                date_filmed=None, texture_size_px=8192)
+    assert text == "Black Point"
+
+
+def test_an_unknown_variable_is_refused_naming_it():
+    with pytest.raises(sm.TemplateError, match=r"\{nonsense\}"):
+        sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES,
+                             description_template="{site} {nonsense}")
+
+
+def test_an_unmatched_opening_square_bracket_is_refused():
+    with pytest.raises(sm.TemplateError, match=r"unmatched '\['"):
+        sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES,
+                             description_template="{site} [unterminated")
+
+
+def test_an_unmatched_closing_square_bracket_is_refused():
+    with pytest.raises(sm.TemplateError, match=r"unmatched '\]'"):
+        sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES,
+                             description_template="{site} extra]")
+
+
+def test_an_unmatched_opening_brace_is_refused():
+    with pytest.raises(sm.TemplateError, match=r"unmatched '\{'"):
+        sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES,
+                             description_template="{site} {unterminated")
+
+
+def test_a_required_variable_with_no_value_is_refused_naming_it():
+    with pytest.raises(ValueError, match=r"\{date_filmed\}"):
+        sm.build_description("BPT_T2_2025_pbl", DESCRIPTION_SITE_NAMES,
+                             description_template="{site} {date_filmed}", date_filmed=None)
 
 
 # -- read_obj_vertices, vertical_axis_index, long_axis_angle_degrees, orientation_option --------

@@ -148,6 +148,16 @@ parameters:
     default: false
     hidden: true
     description: "Tick this to rebuild every product an earlier run made. VOYAGER 2 otherwise reuses each product whose files still match its record, and a relaunch in the same run folder keeps what that run already rebuilt either way."
+  - name: "sketchfab"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The Voyager 2 setup checkbox (or a direct invocation) passes on or off to override sketchfab.enabled for this run only; left blank, VOYAGER 2 uses the setting from config/voyager2_defaults.yaml or a version file's own voyager2.sketchfab block."
+  - name: "sketchfab_description_template"
+    type: "string"
+    default: ""
+    hidden: true
+    description: "The Voyager 2 setup window (or a direct invocation) passes the path of a UTF-8 text file whose contents override sketchfab.description_template for this run only; left blank, VOYAGER 2 uses the setting. An unknown variable or an unmatched bracket or brace in the file refuses the run before Metashape starts."
 
 runtime:
   python_version: "3.10"
@@ -183,6 +193,8 @@ cli:
     shelf_source_flag: "--shelf-source"
     cpu_only_flag: "--cpu-only"
     force_flag: "--force"
+    sketchfab_flag: "--sketchfab"
+    sketchfab_description_template_flag: "--sketchfab-description-template"
 
 ui:
   style: "voyager2"

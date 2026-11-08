@@ -87,6 +87,38 @@ def test_the_runner_argv_parses(desktop, modules_root, monkeypatch, force, cpu):
     run_phase2.validate_args(args)  # a driver form is accepted as a driver run
 
 
+@pytest.mark.parametrize("choice", ["on", "off", ""])
+def test_the_runner_argv_round_trips_the_sketchfab_choice(desktop, modules_root, monkeypatch, choice):
+    """The Voyager 2 setup checkbox (review T20261107) reaches run_phase2.py through this same
+    flag_map path, not a special case: on or off passes --sketchfab through, and leaving the form
+    key out entirely (its module.yaml default, "") omits the flag, so the setting stands."""
+    extra = {"sketchfab": choice} if choice else {}
+    argv = _argv(desktop, modules_root, monkeypatch, **extra)
+    args = run_phase2.build_parser().parse_args(argv)
+    assert args.sketchfab == choice
+    assert ("--sketchfab" in argv) is bool(choice)
+    run_phase2.validate_args(args)
+
+
+def test_the_runner_argv_round_trips_the_sketchfab_description_template_path(
+        desktop, modules_root, monkeypatch, tmp_path):
+    """The Voyager 2 setup window's own per-batch edit (review T20261107) reaches run_phase2.py
+    the same way: a path in the form passes --sketchfab-description-template through; leaving the
+    form key out (its module.yaml default, "") omits the flag, so the setting stands."""
+    template_file = tmp_path / "template.txt"
+    template_file.write_text("{site}", encoding="utf-8")
+    argv = _argv(desktop, modules_root, monkeypatch, sketchfab_description_template=str(template_file))
+    args = run_phase2.build_parser().parse_args(argv)
+    assert args.sketchfab_description_template == str(template_file)
+    assert "--sketchfab-description-template" in argv
+    run_phase2.validate_args(args)
+
+    argv_without = _argv(desktop, modules_root, monkeypatch)
+    args_without = run_phase2.build_parser().parse_args(argv_without)
+    assert args_without.sketchfab_description_template == ""
+    assert "--sketchfab-description-template" not in argv_without
+
+
 def test_every_output_binds_a_descriptor_and_every_parameter_has_a_tooltip():
     data = yaml.safe_load((CLONE / "module.yaml").read_text())
     assert data["cli"]["interactive"] is True

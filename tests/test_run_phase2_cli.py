@@ -23,6 +23,7 @@ import fake_project  # noqa: E402
 sys.path.insert(0, str(fake_project.SRC))
 import locations  # noqa: E402
 import run_phase2  # noqa: E402
+import sketchfab_metadata  # noqa: E402
 
 
 @pytest.fixture
@@ -250,3 +251,97 @@ def test_the_plan_carries_the_gpu_mask_and_limits(world):
     assert run_phase2.main(world.argv()) == 0
     plan = json.loads((world.run_dir / run_phase2.PLAN_NAME).read_text())
     assert plan["gpu_mask"] == 0 and plan["limits"]["scale_mm"] == 4.94 and plan["run_kind"] == "test"
+
+
+# -- --sketchfab on|off: overrides sketchfab.enabled for this run only (review T20261107) -----------
+
+def test_an_unknown_sketchfab_choice_is_refused_by_argparse():
+    """choices=("", "on", "off") on the flag itself; argparse exits 2 before Run ever resolves."""
+    with pytest.raises(SystemExit):
+        run_phase2.build_parser().parse_args(["--sketchfab", "maybe", "--run-dir", "/x"])
+
+
+def test_sketchfab_on_overrides_a_configured_false_for_this_run_only(world):
+    world.params_file.write_text(fake_project.PARAMS_YAML + "  sketchfab:\n    enabled: false\n")
+    assert run_phase2.main(world.argv("--sketchfab", "on")) == 0
+    plan = json.loads((world.run_dir / run_phase2.PLAN_NAME).read_text())
+    assert plan["params"]["sketchfab"]["enabled"] is True
+
+
+def test_sketchfab_off_overrides_the_configured_default_of_true(world):
+    """fake_project's own params file names no sketchfab block, so the module default (True,
+    Lauren's ruling: "You MUST add the sketchfab upload to V2... Public, but no download") applies
+    unless --sketchfab off overrides it for this run."""
+    assert run_phase2.main(world.argv("--sketchfab", "off")) == 0
+    plan = json.loads((world.run_dir / run_phase2.PLAN_NAME).read_text())
+    assert plan["params"]["sketchfab"]["enabled"] is False
+
+
+def test_no_sketchfab_flag_leaves_the_configured_setting_alone(world):
+    """Left out entirely, the setting stands: here the module default, True."""
+    assert run_phase2.main(world.argv()) == 0
+    plan = json.loads((world.run_dir / run_phase2.PLAN_NAME).read_text())
+    assert plan["params"]["sketchfab"]["enabled"] is True
+
+
+@pytest.mark.parametrize("choice,recorded", [("on", "on"), ("off", "off"), (None, "not set")])
+def test_the_sketchfab_choice_is_recorded_in_project_json_and_the_console_line(world, capsys, choice, recorded):
+    extra = ("--sketchfab", choice) if choice else ()
+    assert run_phase2.main(world.argv(*extra)) == 0
+    project = json.loads((world.run_dir / run_phase2.run_state.PROJECT_JSON).read_text())
+    assert project["sketchfab"] == recorded
+    assert f"--sketchfab {recorded}" in capsys.readouterr().out
+
+
+# -- --sketchfab-description-template: overrides sketchfab.description_template (review T20261107) --
+
+def test_sketchfab_description_template_overrides_the_setting_for_this_run_only(world, tmp_path):
+    template_file = tmp_path / "template.txt"
+    template_file.write_text("{site}, transect {transect}.", encoding="utf-8")
+    assert run_phase2.main(world.argv("--sketchfab-description-template", str(template_file))) == 0
+    plan = json.loads((world.run_dir / run_phase2.PLAN_NAME).read_text())
+    assert plan["params"]["sketchfab"]["description_template"] == "{site}, transect {transect}."
+
+
+def test_no_sketchfab_description_template_flag_leaves_the_configured_setting_alone(world):
+    assert run_phase2.main(world.argv()) == 0
+    plan = json.loads((world.run_dir / run_phase2.PLAN_NAME).read_text())
+    assert plan["params"]["sketchfab"]["description_template"] == sketchfab_metadata.DEFAULT_DESCRIPTION_TEMPLATE
+
+
+def test_a_missing_sketchfab_description_template_file_is_refused(world, tmp_path, capsys):
+    missing = tmp_path / "no_such_template.txt"
+    assert run_phase2.main(world.argv("--sketchfab-description-template", str(missing))) == 3
+    assert "could not be read" in capsys.readouterr().err
+
+
+def test_an_unknown_variable_in_the_description_template_file_is_refused_before_metashape_starts(
+        world, tmp_path, capsys):
+    template_file = tmp_path / "template.txt"
+    template_file.write_text("{site} {nonsense}", encoding="utf-8")
+    assert run_phase2.main(world.argv("--sketchfab-description-template", str(template_file))) == 3
+    assert "nonsense" in capsys.readouterr().err
+    assert not world.output.exists()  # refused before Metashape ever starts
+
+
+def test_an_unmatched_bracket_in_the_description_template_file_is_refused(world, tmp_path, capsys):
+    template_file = tmp_path / "template.txt"
+    template_file.write_text("{site} [unterminated", encoding="utf-8")
+    assert run_phase2.main(world.argv("--sketchfab-description-template", str(template_file))) == 3
+    assert "unmatched '['" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("given,recorded", [(True, True), (False, False)])
+def test_the_sketchfab_description_template_choice_is_recorded_in_project_json_and_the_console_line(
+        world, tmp_path, capsys, given, recorded):
+    extra = ()
+    expected = "not set"
+    if given:
+        template_file = tmp_path / "template.txt"
+        template_file.write_text("{site}", encoding="utf-8")
+        extra = ("--sketchfab-description-template", str(template_file))
+        expected = str(template_file)
+    assert run_phase2.main(world.argv(*extra)) == 0
+    project = json.loads((world.run_dir / run_phase2.run_state.PROJECT_JSON).read_text())
+    assert project["sketchfab_description_template"] == expected
+    assert f"--sketchfab-description-template {expected}" in capsys.readouterr().out

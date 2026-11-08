@@ -29,11 +29,6 @@ MIN_SKETCHFAB_FACES = 1000
 MAX_SKETCHFAB_FACES = 10_000_000
 MIN_SKETCHFAB_TEXTURE_PX = 64
 MAX_SKETCHFAB_TEXTURE_PX = 16384
-# sketchfab.skip_seasons lists tokens in this exact shape: a survey year immediately followed by
-# its season (flyover.parse_readable_id's own "ann" or "_pbl"), for example "2023ann" or
-# "2024_pbl". The year is part of the token because the exclusion is Lauren's own ruling by year,
-# never a season excluded in every year it occurs.
-SKETCHFAB_SEASON_TOKEN = re.compile(r"^\d{4}(?:ann|_pbl)\Z")
 # The DEM source Voyager 2 rebuilds itself; any other source is exported as built.
 DEM_REBUILT = "model"
 # texture_tone.MAX_THREADS, copied rather than imported: this file is also loaded under the UI venv
@@ -149,14 +144,11 @@ def _validate_sketchfab(sketchfab: dict, path: Path) -> None:
                           f"{MIN_SKETCHFAB_TEXTURE_PX} to {MAX_SKETCHFAB_TEXTURE_PX}")
     if not isinstance(sketchfab["keyring_entry"], str) or not sketchfab["keyring_entry"].strip():
         raise ParamsError(f"{path}: sketchfab.keyring_entry must be the keyring entry name")
+    if not isinstance(sketchfab["reencode_interpreter"], str) or not sketchfab["reencode_interpreter"].strip():
+        raise ParamsError(f"{path}: sketchfab.reencode_interpreter must be the path of a python interpreter")
     tags = sketchfab["tags"]
     if not isinstance(tags, list) or not all(isinstance(t, str) and t.strip() for t in tags):
         raise ParamsError(f"{path}: sketchfab.tags must be a list of non-empty strings")
-    skip_seasons = sketchfab["skip_seasons"]
-    if not isinstance(skip_seasons, list) or not all(
-            isinstance(s, str) and SKETCHFAB_SEASON_TOKEN.match(s) for s in skip_seasons):
-        raise ParamsError(f"{path}: sketchfab.skip_seasons must be a list of year-plus-season tokens "
-                          f"like '2023ann' or '2024_pbl' (a survey year immediately followed by ann or _pbl)")
     for flag in ("enabled", "is_private", "is_draft"):
         if not isinstance(sketchfab[flag], bool):
             raise ParamsError(f"{path}: sketchfab.{flag} must be true or false")

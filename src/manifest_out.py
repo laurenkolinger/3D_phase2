@@ -85,23 +85,26 @@ def _mix_sentence(folder_or_file: str, foreign: list, kinds: dict, run_kind: str
             f"carries them into its manifest, so move that folder aside first")
 
 
-def run_kind_refusal(path, run_kind: str):
+def run_kind_refusal(path, run_kind: str, leave_out_fn=None):
     """The sentence when the manifest at `path` holds a timepoint whose run kind is not `run_kind`, else None.
 
     A run asks this before Metashape starts, so a mixed folder is refused
     before hours of work rather than at the tally. An absent manifest is
     None; an unreadable one is a sentence, because its kinds are unknown.
+    `leave_out_fn(existing)` may name labels a merge will drop (set-aside
+    timepoints); they do not count as a mix.
     """
     try:
         existing = read_manifest(path)
     except ManifestError as exc:
         return f"{exc}; move that folder aside first"
-    kinds = entry_run_kinds(existing)
+    dropped = frozenset(leave_out_fn(existing)) if leave_out_fn else frozenset()
+    kinds = {label: kind for label, kind in entry_run_kinds(existing).items() if label not in dropped}
     foreign = _foreign_labels(kinds, run_kind)
     return _mix_sentence(str(path), foreign, kinds, run_kind) if foreign else None
 
 
-def merge_manifest(existing, entries, header: dict, sort_key) -> dict:
+def merge_manifest(existing, entries, header: dict, sort_key, leave_out=()) -> dict:
     """Merge this run's timepoints into the manifest already in the folder.
 
     Parameters:
@@ -114,6 +117,9 @@ def merge_manifest(existing, entries, header: dict, sort_key) -> dict:
             processing_folder, source_folder, psx, rasters).
         sort_key: callable giving the chronological key of a label
             (naming3d.sort_key).
+        leave_out: labels of timepoints an admin set aside; neither a kept
+            nor a new entry of these appears in the result, and a kept one of
+            another run kind does not count as a mix.
 
     Returns:
         The merged manifest dict, timepoints in sort_key order.
@@ -130,7 +136,9 @@ def merge_manifest(existing, entries, header: dict, sort_key) -> dict:
     if run_kind not in RUN_KINDS:
         raise ManifestError(f"run_kind must be one of {RUN_KINDS}, got {run_kind!r}")
     _safe_relative(header.get("psx"), "psx")
-    kinds = entry_run_kinds(existing)
+    left_out = frozenset(leave_out)
+    entries = [entry for entry in entries if entry.get("label") not in left_out]
+    kinds = {label: kind for label, kind in entry_run_kinds(existing).items() if label not in left_out}
     produced = {entry.get("label") for entry in entries}
     foreign = [label for label in _foreign_labels(kinds, run_kind) if label not in produced]
     if foreign:
@@ -138,7 +146,7 @@ def merge_manifest(existing, entries, header: dict, sort_key) -> dict:
     by_label = {}
     if existing and isinstance(existing.get("timepoints"), list):
         for old in existing["timepoints"]:
-            if isinstance(old, dict) and old.get("label"):
+            if isinstance(old, dict) and old.get("label") and old["label"] not in left_out:
                 by_label[old["label"]] = dict(old, **{RUN_KIND_KEY: kinds[old["label"]]})
     for entry in entries:
         absent = [k for k in REQUIRED_ENTRY if not entry.get(k)]

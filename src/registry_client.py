@@ -35,6 +35,10 @@ RUN_NOTES_CLIP_MARKER = "(earlier notes of this run are in its console log) "
 SNAPSHOT_SUBDIR = "step2"
 SNAPSHOT_FILE = "snapshot.yaml"
 DEFAULT_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
+# registry.left_out_ids answers these two states (an admin's set-aside mark, and a lifted mark no Mark
+# done has checked yet); the phrase is how a sentence names the state.
+LEFT_OUT_PHRASES = {"set_aside": "set aside",
+                    "lifted": "awaiting a Mark done after its set-aside mark was lifted"}
 
 _registry = None
 _naming3d = None
@@ -115,6 +119,46 @@ def rows_for(ids=None, site=None, transect=None) -> list:
     return sorted(rows, key=lambda r: _naming3d.sort_key(r["readable_id"]))
 
 
+def left_out_ids(ids) -> dict:
+    """{readable_id: "set_aside" | "lifted"} for the named rows no later step may use.
+
+    Asks the shared registry library's one filter, registry.left_out_ids; an
+    id with no mark or no row is absent from the answer.
+
+    Raises:
+        RegistryUnavailable: when the library is older than the set-aside mark
+            (it has no left_out_ids), so a run never reads "none left out"
+            from a library that cannot say.
+    """
+    reg = _lib()
+    ask = getattr(reg, "left_out_ids", None)
+    if ask is None:
+        raise RegistryUnavailable(f"the TCRMP 3D registry library at {library_dir()} has no left_out_ids, so "
+                                  f"Voyager 2 cannot tell which timepoints an admin set aside; update the "
+                                  f"VICARIUS harness first")
+    return dict(ask(list(ids)))
+
+
+def left_out_phrase(state: str) -> str:
+    """The words for a left_out_ids state: "set aside", or the lifted-mark phrase."""
+    return LEFT_OUT_PHRASES.get(state, state)
+
+
+def drop_left_out(rows: list) -> tuple:
+    """Split registry rows into (the rows to use, {readable_id: state} of the rows left out), order kept."""
+    left = left_out_ids([r["readable_id"] for r in rows])
+    return [r for r in rows if r["readable_id"] not in left], left
+
+
+def left_out_refusal(ids) -> str:
+    """One sentence naming every id of `ids` that is left out, or "" when none is."""
+    left = left_out_ids(ids)
+    if not left:
+        return ""
+    named = "; ".join(f"{rid} is {left_out_phrase(state)}" for rid, state in sorted(left.items()))
+    return f"{named}, and no step of Voyager 2 uses a left-out timepoint"
+
+
 def stage(readable_id: str, name: str) -> None:
     """Write step 2 and the stage name (with its start time) on a row."""
     _real_run_only("the stage cells")
@@ -193,7 +237,8 @@ def fact_value(readable_id: str, key: str):
 
 
 def finished_voyager2_rows() -> list:
-    """Every registry row whose Voyager 2 step finished (step2_status "complete"), site order.
+    """Every registry row whose Voyager 2 step finished (step2_status "complete"), site order,
+    without a timepoint an admin set aside or whose lifted mark no Mark done has checked yet.
 
     Read only: tools/sketchfab_publish.py's no-argument mode lists every
     survey eligible for a Sketchfab copy this way, the same column
@@ -201,6 +246,7 @@ def finished_voyager2_rows() -> list:
     """
     reg = _lib()
     rows = [r for r in reg.load() if (r.get("step2_status") or "") == STEP2_COMPLETE]
+    rows, _left_out = drop_left_out(rows)
     return sorted(rows, key=lambda r: _naming3d.sort_key(r["readable_id"]))
 
 

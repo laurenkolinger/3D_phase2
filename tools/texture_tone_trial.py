@@ -49,6 +49,7 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
 import locations  # noqa: E402
+import registry_client  # noqa: E402
 import texture_tone as tt  # noqa: E402
 
 AST = timezone(timedelta(hours=-4))
@@ -243,6 +244,35 @@ def find_surveys(source: Path, wanted: list, site_names: dict, dates: dict) -> l
     if not surveys:
         raise TrialRefusal(f"{models} holds no survey folder")
     return surveys
+
+
+def skip_left_out(surveys: list, wanted: list) -> list:
+    """The surveys of a default run without the timepoints an admin set aside (or lifted, not yet checked).
+
+    Each skipped survey gets one console line. A survey a person named with
+    --surveys stays: naming it is the decision. Nothing is asked of the
+    registry when surveys were named.
+
+    Raises:
+        TrialRefusal: when the registry library cannot say which are left out
+            (name the surveys with --surveys to skip the question), or when
+            every survey is left out.
+    """
+    if wanted:
+        return surveys
+    try:
+        registry_client.configure(test_run=False)
+        left = registry_client.left_out_ids([survey.readable_id for survey in surveys])
+    except registry_client.RegistryUnavailable as exc:
+        raise TrialRefusal(f"{exc}; name the surveys with --surveys to run without that check") from exc
+    for survey in surveys:
+        if survey.readable_id in left:
+            say(f"{survey.readable_id} is {registry_client.left_out_phrase(left[survey.readable_id])}; "
+                f"the tone trial leaves it out")
+    kept = [survey for survey in surveys if survey.readable_id not in left]
+    if not kept:
+        raise TrialRefusal("every survey in the folder is left out, so the tone trial has nothing to run")
+    return kept
 
 
 # -- choosing the crops --------------------------------------------------------------------------------------
@@ -733,7 +763,7 @@ def build_parser() -> argparse.ArgumentParser:
                                                  "Voyager 2 output folder, read only, writing elsewhere.")
     parser.add_argument("source", help="the Voyager 2 output folder <SITE>_<T#>_3doutput (only read)")
     parser.add_argument("output", help="the folder the trial writes into (outside the source)")
-    parser.add_argument("--surveys", default="", help="readable ids, comma separated (default: every survey)")
+    parser.add_argument("--surveys", default="", help="readable ids, comma separated (default: every survey except those an admin set aside)")
     parser.add_argument("--threads", type=int, default=tt.DEFAULT_THREADS,
                         help=f"decoding and compression threads, 1 to {tt.MAX_THREADS} (default {tt.DEFAULT_THREADS})")
     parser.add_argument("--site-table", default="", help="site code table with site and site_code columns "
@@ -794,7 +824,7 @@ def main(argv: Optional[list] = None) -> int:
         site_table = Path(args.site_table) if args.site_table else locations.vicarius_root().joinpath(*SITE_TABLE_REL)
         site_names = read_site_names(site_table)
         wanted = [name.strip() for name in args.surveys.split(",") if name.strip()]
-        surveys = find_surveys(source, wanted, site_names, read_survey_dates(source))
+        surveys = skip_left_out(find_surveys(source, wanted, site_names, read_survey_dates(source)), wanted)
     except (TrialRefusal, tt.ToneError) as exc:
         say(f"refused: {exc}")
         return EXIT_REFUSED

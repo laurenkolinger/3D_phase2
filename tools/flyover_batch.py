@@ -313,6 +313,10 @@ def main(argv: Optional[list] = None) -> int:
     settings = values["flyover"]
     registry_client.configure(test_run=False)
     try:
+        refusal = registry_client.left_out_refusal(ids)
+        if refusal:
+            print(f"flyover_batch refused: {refusal}", file=sys.stderr)
+            return EXIT_REFUSED
         rows = registry_client.rows_for(ids=ids)
     except (KeyError, registry_client.RegistryUnavailable) as exc:
         print(f"flyover_batch refused: {exc}", file=sys.stderr)

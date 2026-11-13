@@ -1,7 +1,7 @@
 """
 Module: tests/test_set_aside.py
 Purpose: A set-aside timepoint (an admin's mark in the TCRMP 3D registry, or a
-    lifted mark no Mark done has checked yet) is left out of Voyager 2: the
+    lifted mark that Mark done has not checked yet) is left out of Voyager 2: the
     run plans, exports and tallies only the other timepoints, the alignment
     reference and the VIGIL manifest never name it, and the Sketchfab and flyover
     tools refuse it (the texture tone trial is in tests/test_set_aside_tone_trial.py). Every
@@ -111,6 +111,12 @@ def test_manifest_from_an_earlier_pass_loses_the_timepoint(real):
     real.registry().upsert(SECOND, {"step2_status": ""}, actor="test")
     assert fake_project.run_real(real) == 0
     assert [t["label"] for t in _manifest(real)["timepoints"]] == [SECOND]
+
+
+def test_the_lifted_phrase_names_mark_done_as_a_button_not_a_noun():
+    phrase = registry_client.left_out_phrase("lifted")
+    assert "until Mark done has checked it" in phrase
+    assert "a Mark done" not in phrase
 
 
 def test_lifted_row_is_left_out_too(real, capsys):

@@ -35,10 +35,10 @@ RUN_NOTES_CLIP_MARKER = "(earlier notes of this run are in its console log) "
 SNAPSHOT_SUBDIR = "step2"
 SNAPSHOT_FILE = "snapshot.yaml"
 DEFAULT_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
-# registry.left_out_ids answers these two states (an admin's set-aside mark, and a lifted mark no Mark
-# done has checked yet); the phrase is how a sentence names the state.
+# registry.left_out_ids answers these two states (an admin's set-aside mark, and a lifted mark that
+# Mark done has not checked yet); the phrase is how a sentence names the state.
 LEFT_OUT_PHRASES = {"set_aside": "set aside",
-                    "lifted": "awaiting a Mark done after its set-aside mark was lifted"}
+                    "lifted": "left out until Mark done has checked it after its set-aside mark was lifted"}
 
 _registry = None
 _naming3d = None

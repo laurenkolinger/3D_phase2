@@ -66,3 +66,47 @@ def test_a_corrupt_hash_cache_is_rebuilt(tmp_path):
     cache.parent.mkdir(parents=True)
     cache.write_text("[not a mapping")
     assert tally.ortho_sha256(str(ortho), str(out)) == hashlib.sha256(b"x").hexdigest()
+
+
+# -- a left-out timepoint has no manifest entry (set a timepoint aside, P1) ---------------------
+
+import manifest_out  # noqa: E402
+
+LEFT_OUT_HEADER = {"name": "MRS_T1", "site": "MRS", "transect": "T1", "written_at": "2026-11-12 18:00 AST",
+                   "run_id": "R", "run_kind": "driver"}
+LEFT_OUT_ORDER = {"MRS_T1_2023ann": 0, "MRS_T1_2024_pbl": 1, "MRS_T1_2024ann": 2}
+
+
+def test_manifest_drops_an_entry_an_earlier_run_exported():
+    existing = {"schema_version": "2.0.0", "run_kind": "driver",
+               "timepoints": [{"label": "MRS_T1_2023ann", "ortho": "o/old.tif"},
+                              {"label": "MRS_T1_2024ann", "ortho": "o/b.tif"}]}
+    merged = manifest_out.merge_manifest(existing, [{"label": "MRS_T1_2024_pbl", "ortho": "o/new.tif"}],
+                                         LEFT_OUT_HEADER, LEFT_OUT_ORDER.__getitem__,
+                                         leave_out=("MRS_T1_2023ann",))
+    assert [t["label"] for t in merged["timepoints"]] == ["MRS_T1_2024_pbl", "MRS_T1_2024ann"]
+
+
+def test_manifest_keeps_other_kept_entries():
+    existing = {"schema_version": "2.0.0", "run_kind": "driver",
+               "timepoints": [{"label": "MRS_T1_2023ann", "ortho": "o/a.tif"},
+                              {"label": "MRS_T1_2024ann", "ortho": "o/b.tif"}]}
+    merged = manifest_out.merge_manifest(existing, [], LEFT_OUT_HEADER, LEFT_OUT_ORDER.__getitem__)
+    assert [t["label"] for t in merged["timepoints"]] == ["MRS_T1_2023ann", "MRS_T1_2024ann"]
+    merged = manifest_out.merge_manifest(existing, [], LEFT_OUT_HEADER, LEFT_OUT_ORDER.__getitem__, leave_out=())
+    assert len(merged["timepoints"]) == 2
+
+
+def test_manifest_drops_a_new_entry_whose_label_is_left_out():
+    merged = manifest_out.merge_manifest(
+        None, [{"label": "MRS_T1_2023ann", "ortho": "o/a.tif"}, {"label": "MRS_T1_2024ann", "ortho": "o/b.tif"}],
+        LEFT_OUT_HEADER, LEFT_OUT_ORDER.__getitem__, leave_out=["MRS_T1_2023ann"])
+    assert [t["label"] for t in merged["timepoints"]] == ["MRS_T1_2024ann"]
+
+
+def test_a_left_out_entry_of_another_run_kind_does_not_block_the_merge():
+    existing = {"run_kind": "test", "timepoints": [{"label": "MRS_T1_2023ann", "ortho": "o/t.tif"}]}
+    merged = manifest_out.merge_manifest(existing, [{"label": "MRS_T1_2024ann", "ortho": "o/b.tif"}],
+                                         LEFT_OUT_HEADER, LEFT_OUT_ORDER.__getitem__,
+                                         leave_out=("MRS_T1_2023ann",))
+    assert [t["label"] for t in merged["timepoints"]] == ["MRS_T1_2024ann"]

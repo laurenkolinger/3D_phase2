@@ -506,6 +506,7 @@ class Run:
         self.initials = args.initials
         self.rows = []
         self.ids = []
+        self.left_out = {}
         self.failures = {}
         self.done = set()
         self.completed = set()
@@ -524,6 +525,27 @@ class Run:
 
     # -- resolution ---------------------------------------------------------------
 
+    def _leave_out_set_aside_rows(self) -> None:
+        """Drop the rows an admin set aside (or whose lifted mark no Mark done has checked) from this run.
+
+        Each dropped row gets one console line; the run keeps the dropped
+        ids in `self.left_out` ({id: registry state}) so the spread and the
+        manifest leave them out too.
+
+        Raises:
+            Refusal: when no row is left, or the registry library cannot say.
+        """
+        try:
+            self.rows, self.left_out = registry_client.drop_left_out(self.rows)
+        except registry_client.RegistryUnavailable as exc:
+            raise Refusal(str(exc)) from exc
+        for rid, state in self.left_out.items():
+            what = "is set aside" if state == "set_aside" else f"is {registry_client.left_out_phrase(state)}"
+            print(f"{rid} {what}; Voyager 2 leaves it out", flush=True)
+        if not self.rows:
+            raise Refusal(f"every timepoint named is left out ({', '.join(self.left_out)}), so Voyager 2 has "
+                          f"nothing to run")
+
     def resolve(self) -> None:
         """Rows, the processing folder, the psx, the output folder, parameters and the run folder."""
         args = self.args
@@ -536,6 +558,7 @@ class Run:
             raise Refusal(str(exc.args[0])) from exc
         if not self.rows:
             raise Refusal(f"the registry has no rows for {args.site} {args.transect}")
+        self._leave_out_set_aside_rows()
         self.ids = [r["readable_id"] for r in self.rows]
         if len({(r["site"], r["transect"]) for r in self.rows}) != 1:
             raise Refusal("the timepoints named belong to more than one transect")
@@ -877,7 +900,15 @@ class Run:
 
     def run_kind_refusal(self):
         """The sentence when the output folder already holds timepoints of another run kind, else None."""
-        return manifest_out.run_kind_refusal(str(self.output / MANIFEST_NAME), self.run_kind())
+        return manifest_out.run_kind_refusal(str(self.output / MANIFEST_NAME), self.run_kind(),
+                                             leave_out_fn=self.manifest_leave_out)
+
+    def manifest_leave_out(self, existing) -> tuple:
+        """Labels the manifest must not carry: this run's left-out ids and any left-out timepoint an earlier run exported."""
+        earlier = [t.get("label") for t in (existing or {}).get("timepoints") or [] if isinstance(t, dict)]
+        earlier = [label for label in earlier if isinstance(label, str)]
+        found = registry_client.left_out_ids(earlier) if earlier else {}
+        return tuple(sorted(set(self.left_out) | set(found)))
 
     def write_manifest(self, results: dict, reference: str, spread: dict) -> Path:
         """vigil_manifest.json: this run's complete timepoints merged into what the folder already holds.
@@ -904,7 +935,9 @@ class Run:
                               "fixed_resolution_m": fixed_mm / MM_PER_M if fixed_mm else None,
                               "coordinate_frame": COORDINATE_FRAME, "projection": PROJECTION}}
         path = self.output / MANIFEST_NAME
-        merged = manifest_out.merge_manifest(manifest_out.read_manifest(str(path)), entries, header, naming.sort_key)
+        existing = manifest_out.read_manifest(str(path))
+        merged = manifest_out.merge_manifest(existing, entries, header, naming.sort_key,
+                                             leave_out=self.manifest_leave_out(existing))
         manifest_out.write_manifest(str(path), merged)
         manifest_out.processing_folder_txt(str(self.output / "PROCESSING_FOLDER.txt"),
                                            header["processing_folder"], [e["label"] for e in entries])
@@ -929,17 +962,24 @@ class Run:
                 self.failures[rid] = f"the Voyager 2 psx was not saved: {self.stop_reason}"
 
     def chunk_labels(self) -> list:
-        """Every readable-id chunk label of the psx (from the scanned event) plus this run's ids, for the spread."""
+        """Every readable-id chunk label of the psx (from the scanned event) plus this run's ids, for the spread.
+
+        A timepoint that is set aside or lifted and not yet checked takes no
+        part, whether this run named it or only the psx holds it: it is never
+        the alignment reference and never in the spread.
+        """
         sort_key = registry_client.naming().sort_key
         labels = list(self.ids)
+        scanned = []
         for label in self.scan_event.get("labels") or []:
             try:
                 sort_key(label)
             except (ValueError, KeyError, TypeError):
                 continue  # a chunk not named by a readable id takes no part in the alignment
-            if label not in labels:
-                labels.append(label)
-        return labels
+            if label not in labels and label not in scanned:
+                scanned.append(label)
+        left_out = registry_client.left_out_ids(scanned) if scanned else {}
+        return labels + [label for label in scanned if label not in left_out]
 
     def psx_over_cap(self):
         """The sentence when a real turn's saved psx is over REAL_TURN_PSX_CAP_GB, else None.

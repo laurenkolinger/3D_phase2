@@ -39,6 +39,16 @@ sys.path.insert(0, str(CLONE / "tools"))
 import texture_tone as tt  # noqa: E402
 import texture_tone_trial as trial  # noqa: E402
 
+
+
+@pytest.fixture(autouse=True)
+def _scratch_registry(tmp_path_factory, monkeypatch):
+    """A default trial run asks the registry which surveys are set aside; point it at an empty scratch root
+    outside the test's own folder (the registry writes its lock file there)."""
+    root = tmp_path_factory.mktemp("scratch_registry")
+    monkeypatch.setenv("VICARIUS_3D_REGISTRY_ROOT", str(root))
+
+
 FULL16 = 65535
 SURVEYS = {"MRS_T1_2024ann": "2024-11-22", "MRS_T1_2025_pbl": "2025-03-21"}
 PAGE = 1536                      # three crop squares a side

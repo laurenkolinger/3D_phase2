@@ -830,6 +830,13 @@ def main(argv: Optional[list] = None) -> int:
     settings = dict(values["sketchfab"], enabled=True)
     registry_client.configure(test_run=False)
     ids = requested_ids(args.readable_ids)
+    try:
+        refusal = registry_client.left_out_refusal(ids) if ids else ""
+    except registry_client.RegistryUnavailable as exc:
+        refusal = str(exc)
+    if refusal:
+        print(f"sketchfab_publish refused: {refusal}", file=sys.stderr)
+        return EXIT_REFUSED
     output_root = sketchfab_output_root()
     if args.resolve_links:
         try:

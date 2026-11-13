@@ -247,10 +247,31 @@ def refuse_if_real_turn(ids: list) -> None:
         raise ToolRefusal(f"{holding}; a test run waits until that real turn has finished or been released")
 
 
-def transect_ids(site: str, transect: str) -> list:
-    """Readable ids of every row of a transect that is switched on for processing."""
-    return [r["readable_id"] for r in registry_client.rows_for(site=site, transect=transect)
-            if r.get("process") == "true"]
+def transect_ids(site: str, transect: str, include_left_out: bool = False) -> list:
+    """Readable ids of every row of a transect that is switched on for processing.
+
+    A timepoint an admin set aside (or whose lifted mark no Mark done has
+    checked) is left out unless `include_left_out` is true; the real-turn
+    check wants every row, because a reservation does not care about a mark.
+    """
+    ids = [r["readable_id"] for r in registry_client.rows_for(site=site, transect=transect)
+           if r.get("process") == "true"]
+    return ids if include_left_out else usable_ids(ids)
+
+
+def usable_ids(ids: list) -> list:
+    """`ids` without the left-out timepoints, order kept; the left-out ones are named on the console.
+
+    Raises:
+        ToolRefusal: when ids were given and every one of them is left out.
+    """
+    left = registry_client.left_out_ids(ids) if ids else {}
+    for rid, state in left.items():
+        print(f"{rid} is {registry_client.left_out_phrase(state)}; the test run leaves it out", flush=True)
+    kept = [rid for rid in ids if rid not in left]
+    if ids and not kept:
+        raise ToolRefusal(f"every timepoint named is left out ({', '.join(left)}), so there is nothing to test")
+    return kept
 
 
 def run_id(ids: list, initials: str) -> str:
@@ -295,13 +316,13 @@ def prepare(args) -> tuple:
     if args.copy_from:
         test_source = Path(args.copy_from).resolve()
         rows_site_transect = locations.site_transect(test_source)
-        ids = [i for i in args.ids.split(",") if i] or transect_ids(*rows_site_transect)
-        refuse_if_real_turn(transect_ids(*rows_site_transect) + ids)
+        ids = usable_ids([i for i in args.ids.split(",") if i]) or transect_ids(*rows_site_transect)
+        refuse_if_real_turn(transect_ids(*rows_site_transect, include_left_out=True) + ids)
         copy = make_copy(test_source, stage, floor, params_mod.run_estimate_bytes(values, len(ids)))
     else:
         site, transect = locations.site_transect(Path(args.adopt or args.source_folder))
-        ids = [i for i in args.ids.split(",") if i] or transect_ids(site, transect)
-        refuse_if_real_turn(transect_ids(site, transect) + ids)
+        ids = usable_ids([i for i in args.ids.split(",") if i]) or transect_ids(site, transect)
+        refuse_if_real_turn(transect_ids(site, transect, include_left_out=True) + ids)
         copy = adopt(Path(args.adopt), stage) if args.adopt else locations.validate_test_source(args.source_folder, stage)
         record = copy.parent / COPY_RECORD
         test_source = Path(json.loads(record.read_text())["source"]) if record.exists() else copy

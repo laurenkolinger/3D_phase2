@@ -223,7 +223,7 @@ def test_a_driver_run_refuses_a_shelf_location(real_world, capsys):
     world = real_world
     registry = world.registry()
     for rid in fake_project.IDS:
-        registry.upsert(rid, {"processing_location": "146.226.147.140:/volume6/x/MRS_T1_3D"}, actor="test")
+        registry.upsert(rid, {"processing_location": "192.0.2.10:/volume6/x/MRS_T1_3D"}, actor="test")
     assert run_phase2.main(world.real_argv()) == 3
     assert "Shelf" in capsys.readouterr().err
 

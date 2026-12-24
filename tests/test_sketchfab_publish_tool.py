@@ -127,11 +127,11 @@ def test_resolve_model_folder_fetches_from_the_shelf_when_output_location_is_rem
         (dest / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    row = {"output_location": f"146.226.147.140:/volume6/driver_deposits/MRS_T1_3doutput"}
+    row = {"output_location": f"192.0.2.10:/volume6/driver_deposits/MRS_T1_3doutput"}
     found = sp.resolve_model_folder(row, READABLE_ID, tmp_path / "fetch_root", ssh_run=fake_run)
 
     assert (found / f"{READABLE_ID}.obj").is_file()
-    assert "146.226.147.140" in " ".join(captured["command"])
+    assert "192.0.2.10" in " ".join(captured["command"])
     assert "models/" + READABLE_ID in " ".join(captured["command"])
 
 
@@ -192,7 +192,7 @@ def test_resolve_model_folder_prefers_a_verified_stage_copy_over_a_shelf_output_
     model_dir.mkdir(parents=True)
     (model_dir / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
     _write_step2_result(model_dir, READABLE_ID, complete=True)
-    row = {"site": "MRS", "transect": "T1", "output_location": "146.226.147.140:/volume6/driver_deposits/x"}
+    row = {"site": "MRS", "transect": "T1", "output_location": "192.0.2.10:/volume6/driver_deposits/x"}
 
     def must_not_fetch(*_a, **_k):
         raise AssertionError("the Shelf must not be reached when a verified local copy is on the stage")
@@ -214,7 +214,7 @@ def test_resolve_model_folder_never_trusts_an_unverified_stage_copy(tmp_path):
     model_dir.mkdir(parents=True)
     (model_dir / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
     # No logs/step2_results/<id>.json at all: a turn still in progress has not written one yet.
-    row = {"site": "MRS", "transect": "T1", "output_location": "146.226.147.140:/volume6/driver_deposits/x"}
+    row = {"site": "MRS", "transect": "T1", "output_location": "192.0.2.10:/volume6/driver_deposits/x"}
     fetched = {}
 
     def fake_fetch(command, **kwargs):
@@ -240,7 +240,7 @@ def test_resolve_model_folder_never_trusts_a_stage_copy_marked_incomplete(tmp_pa
     model_dir.mkdir(parents=True)
     (model_dir / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
     _write_step2_result(model_dir, READABLE_ID, complete=False)
-    row = {"site": "MRS", "transect": "T1", "output_location": "146.226.147.140:/volume6/driver_deposits/x"}
+    row = {"site": "MRS", "transect": "T1", "output_location": "192.0.2.10:/volume6/driver_deposits/x"}
 
     def fake_fetch(command, **kwargs):
         dest = Path(command[-1])
@@ -670,7 +670,7 @@ def test_a_verified_publish_removes_the_shelf_fetched_copy(tmp_path, monkeypatch
         (dest / f"{READABLE_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    row = _row("146.226.147.140:/volume6/driver_deposits/MRS_T1_3doutput")
+    row = _row("192.0.2.10:/volume6/driver_deposits/MRS_T1_3doutput")
     outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/shelf",
               "sketchfab_uid": "shelf", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
               "faces": 500, "texture_px": 64, "colour_check": {"passed": True}}
@@ -702,7 +702,7 @@ def test_a_publish_whose_link_is_still_pending_keeps_the_fetched_copy(tmp_path, 
         raise sketchfab_copy.SketchfabCopyError("no Sketchfab model named 'x' was found")
     monkeypatch.setattr(sketchfab_lookup, "find_uploaded_model", refuse)
 
-    row = _row("146.226.147.140:/volume6/driver_deposits/MRS_T1_3doutput")
+    row = _row("192.0.2.10:/volume6/driver_deposits/MRS_T1_3doutput")
     record = sp.process_survey(row, SETTINGS, out_root, force=True, dry_run=False, timeout_s=60,
                                run=_stub_metashape_run(_realistic_publish_outcome()), ssh_run=fake_ssh_run)
 
@@ -724,7 +724,7 @@ def test_a_verified_publish_from_a_stage_copy_never_removes_the_stage(tmp_path, 
     outcome = {"published": True, "sketchfab_url": "https://sketchfab.com/3d-models/stage",
               "sketchfab_uid": "stage", "sketchfab_uploaded_at": "2026-11-06T12:00:00-04:00",
               "faces": 500, "texture_px": 64, "colour_check": {"passed": True}}
-    row = dict(_row("146.226.147.140:/volume6/driver_deposits/MRS_T1_3doutput"), site="MRS", transect="T1")
+    row = dict(_row("192.0.2.10:/volume6/driver_deposits/MRS_T1_3doutput"), site="MRS", transect="T1")
 
     record = sp.process_survey(row, SETTINGS, tmp_path / "out", force=True, dry_run=False, timeout_s=60,
                                run=_stub_metashape_run(outcome), stage_root=stage_root,

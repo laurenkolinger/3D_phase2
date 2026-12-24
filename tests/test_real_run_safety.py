@@ -253,7 +253,7 @@ def test_a_real_run_blanks_legacy_test_values_and_never_touches_the_test_section
         assert _facts(real, rid, "voyager2_test")["test_source"] == "/bench/MRS_T1_3D"
         assert _facts(real, rid) == {}
         # A line a test run wrote into voyager2 before that record, as MRS T1 carries.
-        registry.set_facts(rid, "voyager2", {"output_shelf": "146.226.147.140:/volume6/x/MRS_T1_3doutput",
+        registry.set_facts(rid, "voyager2", {"output_shelf": "192.0.2.10:/volume6/x/MRS_T1_3doutput",
                                              "test_source": "/bench/MRS_T1_3D"}, actor="carousel")
     test_facts = {rid: _facts(real, rid, "voyager2_test") for rid in fake_project.IDS}
     assert fake_project.run_real(real) == 0
@@ -300,7 +300,7 @@ def test_a_real_run_records_the_shelf_path_as_its_processing_folder(real):
 
 @pytest.mark.parametrize("value,needle", [(None, "--shelf-source"), ("", "--shelf-source"),
                                           ("/local/MRS_T1_3D", "--shelf-source"),
-                                          ("146.226.147.140:/volume6/x/MRS_T2_3D", "MRS_T2_3D")])
+                                          ("192.0.2.10:/volume6/x/MRS_T2_3D", "MRS_T2_3D")])
 def test_a_real_run_refuses_a_missing_or_wrong_shelf_source(real, capsys, value, needle):
     argv = real.real_argv()
     index = argv.index("--shelf-source")

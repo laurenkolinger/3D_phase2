@@ -30,7 +30,7 @@ FORM = {"ids": "MRS_T1_2023ann,MRS_T1_2024_pbl", "run_id": "TCRMP_V2_27sep26_LO_
         "run_dir": "/x/modules/3D_phase2/inprocess/run_1", "params_version": "v0.2.0",
         "params_file": "/x/voyager2/versions/v0.2.0.yaml", "limit_scale_mm": 4.94, "limit_scale_pct": 0.66,
         "limit_spread_mm": 8.65, "settings_saved_at": "2026-09-26T21:54:25-04:00", "settings_saved_by": "LO",
-        "shelf_source": "146.226.147.140:/volume6/Archive8_12TB/driver_deposits/T/MRS_T1_3D",
+        "shelf_source": "192.0.2.10:/volume6/Archive8_12TB/driver_deposits/T/MRS_T1_3D",
         "__purpose": "Driver batch_v2_20260927-020000 turn001"}
 
 

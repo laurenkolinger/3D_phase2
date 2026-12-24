@@ -33,7 +33,7 @@ IDS = ("MRS_T1_2023ann", "MRS_T1_2024_pbl")
 PSX_NAME = "MRS_T1_2023_2025.psx"
 STAMP_FOLDER = "test_20260927-010000"
 TURN_FOLDER = ("batch_v2_20260927-010000", "turn001")
-SHELF_SOURCE = "146.226.147.140:/volume6/Archive8_12TB/driver_deposits/TCRMP_TEST/MRS_T1_3D"
+SHELF_SOURCE = "192.0.2.10:/volume6/Archive8_12TB/driver_deposits/TCRMP_TEST/MRS_T1_3D"
 STEP1_FINISHED = "2026-09-08 15:03:05"
 
 # Two surveys with different extents and pixel sizes; neither footprint sits on a

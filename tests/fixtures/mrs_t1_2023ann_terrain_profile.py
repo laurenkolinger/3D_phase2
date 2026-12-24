@@ -2,8 +2,8 @@
 Module: tests/fixtures/mrs_t1_2023ann_terrain_profile.py
 Purpose: MRS_T1_2023ann's own real occupancy_extent, z_top, terrain_profile and diver_altitude_m,
     captured verbatim from the RESULT record a real Blender render of commit 442ae2f printed for
-    this survey (round 12's colour-management verification render; the last RESULT line in
-    /mnt/rip/chain_build/nov05/scratch/r12_logs/0.log, read 2026-11-06). Round 11's own
+    this survey (round 12's colour-management verification render; the last RESULT line of that
+    render's log r12_logs/0.log, read 2026-11-06; this file is the copy of record). Round 11's own
     TERRAIN_BLEND_S_WIDTH mechanism in flyover3d_path._traverse_look_at_z blended on the long
     axis fraction `s` alone, assuming the traverse's own first instant sits at a negative `s`
     (behind the occupancy extent's own near end); every synthetic test fixture elsewhere in this

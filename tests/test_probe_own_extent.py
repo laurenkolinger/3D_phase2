@@ -2,7 +2,7 @@
 Module: tests/test_probe_own_extent.py
 Purpose: Unit and adversarial tests of tools/probe_own_extent.py: the dry
     plan prints and touches nothing, every refusal (missing flags, a path
-    outside CHAIN_BUILD_ROOT, a psx that is not a file), and --run against
+    outside SCRATCH_ROOT, a psx that is not a file), and --run against
     the fake Metashape, which proves the tool's own launch, report and
     independent-measurement logic without a real Metashape (that behaviour
     is for a person to run by hand, never from this suite).
@@ -37,7 +37,7 @@ def _out(tmp_path: Path) -> Path:
 
 
 def test_dry_run_prints_the_plan_and_writes_nothing(world, monkeypatch, capsys, tmp_path):
-    monkeypatch.setattr(probe_own_extent, "CHAIN_BUILD_ROOT", tmp_path)
+    monkeypatch.setattr(probe_own_extent, "SCRATCH_ROOT", tmp_path)
     out = _out(tmp_path)
     code = probe_own_extent.main(["--psx", str(world.psx), "--chunk-label", fake_project.IDS[0], "--out", str(out)])
     text = capsys.readouterr().out.lower()
@@ -47,22 +47,22 @@ def test_dry_run_prints_the_plan_and_writes_nothing(world, monkeypatch, capsys, 
 
 
 def test_missing_required_flags_is_refused(capsys):
-    assert probe_own_extent.main(["--psx", "/mnt/rip/chain_build/x.psx"]) == 3
+    assert probe_own_extent.main(["--psx", str(probe_own_extent.SCRATCH_ROOT / "x.psx")]) == 3
     assert "required" in capsys.readouterr().err
 
 
-def test_a_psx_outside_chain_build_is_refused(tmp_path, capsys):
+def test_a_psx_outside_the_scratch_folder_is_refused(tmp_path, capsys):
     outside = tmp_path / "x.psx"
     outside.write_bytes(b"")
     code = probe_own_extent.main(
         ["--psx", str(outside), "--chunk-label", "x", "--out", str(tmp_path / "out")])
     err = capsys.readouterr().err
     assert code == 3
-    assert "chain_build" in err.lower()
+    assert f"is not under {probe_own_extent.SCRATCH_ROOT}" in err
 
 
-def test_an_out_folder_outside_chain_build_is_refused(world, tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(probe_own_extent, "CHAIN_BUILD_ROOT", tmp_path / "scratch")
+def test_an_out_folder_outside_the_scratch_folder_is_refused(world, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(probe_own_extent, "SCRATCH_ROOT", tmp_path / "scratch")
     code = probe_own_extent.main(
         ["--psx", str(world.psx), "--chunk-label", fake_project.IDS[0], "--out", str(tmp_path / "elsewhere")])
     assert code == 3
@@ -70,7 +70,7 @@ def test_an_out_folder_outside_chain_build_is_refused(world, tmp_path, monkeypat
 
 
 def test_a_missing_psx_is_refused(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(probe_own_extent, "CHAIN_BUILD_ROOT", tmp_path)
+    monkeypatch.setattr(probe_own_extent, "SCRATCH_ROOT", tmp_path)
     code = probe_own_extent.main(
         ["--psx", str(tmp_path / "nope.psx"), "--chunk-label", "x", "--out", str(tmp_path / "out")])
     assert code == 3
@@ -80,11 +80,15 @@ def test_a_missing_psx_is_refused(tmp_path, monkeypatch, capsys):
 # -- against the fake Metashape (never the real one) ------------------------------------------------
 
 def test_run_against_the_fake_metashape_probes_both_items(world, monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(probe_own_extent, "CHAIN_BUILD_ROOT", tmp_path)
+    monkeypatch.setattr(probe_own_extent, "SCRATCH_ROOT", tmp_path)
     out = _out(tmp_path)
     label = fake_project.IDS[0]
+    # The world's own parameter file (min_free_disk_gb 0), as every end-to-end test uses: the
+    # module default keeps 200 GB free, so without it the result follows the free space of
+    # whatever disk pytest's temporary folder happens to sit on.
     code = probe_own_extent.main(
-        ["--psx", str(world.psx), "--chunk-label", label, "--out", str(out), "--run"])
+        ["--psx", str(world.psx), "--chunk-label", label, "--out", str(out), "--run",
+         "--params-file", str(world.params_file)])
     assert code == 0, capsys.readouterr()
 
     report = json.loads((out / probe_own_extent.REPORT_JSON).read_text())
@@ -105,7 +109,7 @@ def test_run_against_the_fake_metashape_probes_both_items(world, monkeypatch, tm
 
 def test_a_chunk_with_no_model_fails_the_scan_check_only(world, monkeypatch, tmp_path):
     """A chunk scan() refuses (no model) stops there; the removal check never runs on a half-scanned chunk."""
-    monkeypatch.setattr(probe_own_extent, "CHAIN_BUILD_ROOT", tmp_path)
+    monkeypatch.setattr(probe_own_extent, "SCRATCH_ROOT", tmp_path)
     data = json.loads(world.psx.read_text())
     data["chunks"][0]["textures"] = 0
     world.psx.write_text(json.dumps(data))

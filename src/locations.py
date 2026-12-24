@@ -26,6 +26,11 @@ PROJECT_JSON = "project.json"
 NAS_YAML_REL = ("modules", "driver", "github_repo", "config", "nas.yaml")
 LADDER_REL = ("_METADATA", "gpu_ladder.yaml")
 STAGE_ENV = "VOYAGER2_STAGE_ROOT"
+# The module's scratch folder (platform rule "One version of record, three places"): experiments
+# and throwaway copies only, each in its own <YYYYMMDD>-<slug>/ folder with a CARD.md. The default
+# equals module.yaml locations.scratch.default (tests/test_locations_resolve.py).
+SCRATCH_ENV = "VICARIUS_3D_PHASE2_SCRATCH"
+DEFAULT_SCRATCH_ROOT = "/mnt/rip/vicarius_scratch/3D_phase2"
 STAGE_KEY = "voyager2_stage_root"
 WORKBENCH_KEY = "workbench_root"
 STAGE_SUBFOLDER = "voyager2_stage"      # the default stage folder under the Workbench (spec A1.1)
@@ -65,6 +70,11 @@ class LocationError(ValueError):
 def vicarius_root() -> Path:
     """VICARIUS_ROOT from the environment, or the drive default."""
     return Path(os.environ.get("VICARIUS_ROOT") or DEFAULT_VICARIUS_ROOT)
+
+
+def scratch_root() -> Path:
+    """The module's scratch folder: VICARIUS_3D_PHASE2_SCRATCH from the environment, or the default."""
+    return Path(os.environ.get(SCRATCH_ENV) or DEFAULT_SCRATCH_ROOT)
 
 
 def _read_yaml(path: Path, what: str) -> dict:

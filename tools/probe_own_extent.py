@@ -15,11 +15,11 @@ Purpose: Prove, against a real Metashape (never the fake the test suite
     independent reading of chunk.elevation / chunk.orthomosaic and the
     before and after bundle sizes, never a second implementation of the
     export calls themselves.
-Inputs: --psx (a small copy under CHAIN_BUILD_ROOT; this tool mutates its
+Inputs: --psx (a small copy under SCRATCH_ROOT; this tool mutates its
     working copy in place exactly as a Voyager 2 run does, so it must never
     be pointed at a processing folder on the Shelf, the Edit bench, or
     anything that is not a disposable copy), --chunk-label (the chunk to
-    probe), --out (a scratch folder under CHAIN_BUILD_ROOT), --params-file
+    probe), --out (a scratch folder under SCRATCH_ROOT), --params-file
     (a voyagerparams version file; the module defaults when absent).
 Outputs: under --out: probe_plan.json (what --run launches Metashape
     with), probe_report.json and probe_report.txt (one line per check,
@@ -52,11 +52,13 @@ SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import locations  # noqa: E402
 import params as params_mod  # noqa: E402
 import run_phase2  # noqa: E402
 import step2_export  # noqa: E402
 
-CHAIN_BUILD_ROOT = Path("/mnt/rip/chain_build")
+# The only place this tool works: the module's scratch folder (locations.scratch_root()).
+SCRATCH_ROOT = locations.scratch_root()
 SCALE_UTILS_REL = ("modules", "3D_phase_1", "github_repo", "src")
 PROBE_RUN_ID_PREFIX = "probe_own_extent"
 STAMP = "%Y%m%d-%H%M%S"
@@ -81,17 +83,17 @@ def now_ast_stamp() -> str:
     return datetime.now(AST).strftime(STAMP)
 
 
-def _under_chain_build(path: Path, flag: str) -> Path:
-    """`path` resolved, refused unless it sits under CHAIN_BUILD_ROOT.
+def _under_scratch(path: Path, flag: str) -> Path:
+    """`path` resolved, refused unless it sits under SCRATCH_ROOT.
 
     Raises:
-        ProbeRefusal: for a path outside CHAIN_BUILD_ROOT.
+        ProbeRefusal: for a path outside SCRATCH_ROOT.
     """
     resolved = path.resolve()
     try:
-        resolved.relative_to(CHAIN_BUILD_ROOT)
+        resolved.relative_to(SCRATCH_ROOT)
     except ValueError:
-        raise ProbeRefusal(f"{flag} {resolved} is not under {CHAIN_BUILD_ROOT}; this tool only ever "
+        raise ProbeRefusal(f"{flag} {resolved} is not under {SCRATCH_ROOT}; this tool only ever "
                            f"runs on a small disposable copy there, never on a processing folder, the "
                            f"Shelf or the Edit bench") from None
     return resolved
@@ -101,9 +103,9 @@ def build_parser() -> argparse.ArgumentParser:
     """The command line: the outer launcher's flags, plus --metashape-plan for the inner, Metashape-side call."""
     p = argparse.ArgumentParser(
         description="Probe real Metashape for Voyager 2's own-extent export and raster-removal claims.")
-    p.add_argument("--psx", help="a small psx copy under " + str(CHAIN_BUILD_ROOT))
+    p.add_argument("--psx", help="a small psx copy under " + str(SCRATCH_ROOT))
     p.add_argument("--chunk-label", help="the chunk (readable id) to probe")
-    p.add_argument("--out", help="a scratch folder under " + str(CHAIN_BUILD_ROOT) + " for the report and exports")
+    p.add_argument("--out", help="a scratch folder under " + str(SCRATCH_ROOT) + " for the report and exports")
     p.add_argument("--params-file", default="", help="a voyagerparams version file; the module defaults when absent")
     p.add_argument("--run", action="store_true",
                    help="actually launch Metashape, after the GPU right-of-way check; without it, only the "
@@ -282,12 +284,12 @@ def cli_entry(args) -> int:
     """Validate, print the dry plan, or (with --run) launch Metashape; return the exit code.
 
     Raises:
-        ProbeRefusal: for a missing flag or a path outside CHAIN_BUILD_ROOT.
+        ProbeRefusal: for a missing flag or a path outside SCRATCH_ROOT.
     """
     if not (args.psx and args.chunk_label and args.out):
         raise ProbeRefusal("--psx, --chunk-label and --out are all required")
-    psx = _under_chain_build(Path(args.psx), "--psx")
-    out = _under_chain_build(Path(args.out), "--out")
+    psx = _under_scratch(Path(args.psx), "--psx")
+    out = _under_scratch(Path(args.out), "--out")
     if not psx.is_file():
         raise ProbeRefusal(f"--psx {psx} is not a file")
     plan = plan_for(psx, args.chunk_label, out, args.params_file)
@@ -295,7 +297,7 @@ def cli_entry(args) -> int:
         print(f"PROBE (dry run): would open {psx}, probe chunk {args.chunk_label}, write the report under {out}.")
         print("Pass --run to launch Metashape for real, after the GPU right-of-way check.")
         print(f"{psx} is mutated in place (its working copy is checkpointed exactly as a Voyager 2 run "
-             f"would); never point --psx at anything but a disposable copy under {CHAIN_BUILD_ROOT}.")
+             f"would); never point --psx at anything but a disposable copy under {SCRATCH_ROOT}.")
         return 0
     return launch_under_metashape(plan, out)
 

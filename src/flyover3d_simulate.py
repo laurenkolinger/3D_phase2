@@ -526,6 +526,9 @@ def render_simulation(out_path, occupancy_extent: Optional[tuple] = None,
 
 if __name__ == "__main__":
     import sys
-    DEFAULT_OUT = "/mnt/rip/chain_build/nov05/trials/flyover3d/flyover3d_simulation_10x1.5m.mp4"
-    render_simulation(sys.argv[1] if len(sys.argv) > 1 else DEFAULT_OUT)
-    print(f"wrote {sys.argv[1] if len(sys.argv) > 1 else DEFAULT_OUT}")
+    if len(sys.argv) != 2:
+        # No default: a trial video belongs in a dated folder of the module's scratch folder, with its card.
+        print("usage: flyover3d_simulate.py <output.mp4>", file=sys.stderr)
+        sys.exit(2)
+    render_simulation(sys.argv[1])
+    print(f"wrote {sys.argv[1]}")

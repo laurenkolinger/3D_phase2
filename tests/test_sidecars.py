@@ -46,10 +46,13 @@ def _expose_sidecar_generator(world) -> None:
     platform code outside the module's own sandboxable tree, so the test
     world needs an explicit link to reach it.
     """
-    link = world.root / "_METADATA" / "sidecar"
-    if not link.exists():
-        link.parent.mkdir(parents=True, exist_ok=True)
-        link.symlink_to(fake_project.REAL_ROOT / "_METADATA" / "sidecar")
+    # The generator looks descriptors up under VICARIUS_ROOT (the desktop's dictionary_store
+    # takes the platform tree from the resolver), so the data dictionary is linked in beside it.
+    for name in ("sidecar", "dictionary"):
+        link = world.root / "_METADATA" / name
+        if not link.exists():
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(fake_project.REAL_ROOT / "_METADATA" / name)
 
 
 @pytest.fixture

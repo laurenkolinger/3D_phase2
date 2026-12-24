@@ -93,6 +93,8 @@ def test_run_against_the_fake_metashape_probes_both_items(world, monkeypatch, tm
 
     report = json.loads((out / probe_own_extent.REPORT_JSON).read_text())
     assert report["chunk_label"] == label
+    plan = json.loads((out / probe_own_extent.PLAN_NAME).read_text())
+    assert {"repository", "branch", "commit", "dirty", "module_version"} <= set(plan["code"])
     checks = {c["name"]: c for c in report["checks"]}
     for name in ("item1_dem_no_resample", "item1_ortho_no_resample", "item3_assets_removed"):
         assert checks[name]["ok"], (name, checks[name]["detail"])

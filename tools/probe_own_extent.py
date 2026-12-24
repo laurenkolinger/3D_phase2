@@ -52,6 +52,7 @@ SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import code_record  # noqa: E402
 import locations  # noqa: E402
 import params as params_mod  # noqa: E402
 import run_phase2  # noqa: E402
@@ -293,6 +294,7 @@ def cli_entry(args) -> int:
     if not psx.is_file():
         raise ProbeRefusal(f"--psx {psx} is not a file")
     plan = plan_for(psx, args.chunk_label, out, args.params_file)
+    plan["code"] = code_record.block(drive_root=locations.vicarius_root().parent)   # which code probed
     if not args.run:
         print(f"PROBE (dry run): would open {psx}, probe chunk {args.chunk_label}, write the report under {out}.")
         print("Pass --run to launch Metashape for real, after the GPU right-of-way check.")

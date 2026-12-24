@@ -519,7 +519,7 @@ def test_a_malformed_keyring_never_puts_the_offending_line_in_the_refusal(tmp_pa
     message = str(excinfo.value)
     assert "SECRET" not in message
     assert "0002" not in message
-    assert "sketchfab_api_key" in message
+    assert message == sp.run_phase2.sketchfab_key.MISSING_SENTENCE
 
 
 # -- process_survey: orchestration of one survey, Metashape stubbed -----------------------------------
@@ -1110,11 +1110,11 @@ def test_main_exit_code_ok_when_every_survey_is_published_or_skipped(tmp_path, m
     assert code == sp.EXIT_OK
 
 
-def test_the_module_default_enables_sketchfab_and_makes_it_public():
-    """Lauren's own ruling: "don't make it private. Public, but no download." Both defaults
-    changed in the same turn; is_draft was already false and stays that way."""
+def test_the_module_default_leaves_sketchfab_off_and_an_upload_public():
+    """Off unless a run is told on; an upload this tool makes is public with no download, and
+    is_draft stays false."""
     defaults = params_mod.load()[0]["sketchfab"]
-    assert defaults["enabled"] is True
+    assert defaults["enabled"] is False
     assert defaults["is_private"] is False
     assert defaults["is_draft"] is False
 

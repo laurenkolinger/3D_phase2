@@ -85,7 +85,48 @@ def running_step(run_dir: str) -> str | None:
     return None
 
 
-def update_project_json(run_dir: str, steps=None, access=None, **changes) -> dict:
+# Keys of the `code` block that the launcher writes as blocks of their own (the module's and the
+# desktop repository's full code state) and the list of earlier starts; flat_code leaves them out.
+CODE_NESTED_KEYS = ("module", "platform", "earlier")
+CODE_DESKTOP_KEY = "desktop_commit"
+
+
+def flat_code(block) -> dict:
+    """The flat keys of a project.json `code` block (repository, branch, commit, dirty, ...), without the nested ones."""
+    if not isinstance(block, dict):
+        return {}
+    return {key: value for key, value in block.items() if key not in CODE_NESTED_KEYS}
+
+
+def merge_code(existing, code: dict) -> dict:
+    """The `code` block of project.json after a start: this start's reading over what was there.
+
+    Parameters:
+        existing: the block already in project.json (the launcher may have
+            written `module` and `platform` blocks into it), or anything else.
+        code: this start's flat reading (code_record.block).
+
+    Returns:
+        The merged block. The launcher's nested blocks are kept. An earlier
+        start's flat reading with another commit is appended to `earlier`,
+        so a run relaunched on newer code names both. `desktop_commit` is
+        taken from the launcher's `platform.commit` when this start carries
+        none.
+    """
+    block = dict(existing) if isinstance(existing, dict) else {}
+    before = flat_code(block)
+    if before.get("commit") and before.get("commit") != code.get("commit"):
+        block["earlier"] = list(block.get("earlier") or []) + [before]
+    for key in before:
+        del block[key]
+    block.update(code)
+    platform = block.get("platform")
+    if CODE_DESKTOP_KEY not in block and isinstance(platform, dict) and platform.get("commit"):
+        block[CODE_DESKTOP_KEY] = platform["commit"]
+    return block
+
+
+def update_project_json(run_dir: str, steps=None, access=None, code=None, **changes) -> dict:
     """Apply changes to project.json under its lock and stamp updated_at.
 
     Parameters:
@@ -93,6 +134,8 @@ def update_project_json(run_dir: str, steps=None, access=None, **changes) -> dic
         steps: {step number (str or int): status} to set, or None.
         access: {"initials", "action", "purpose"} to append to access_log,
             or None.
+        code: this start's code reading (code_record.block) to merge into
+            the `code` block, or None.
         changes: top-level keys to set (for example current_step=2).
 
     Returns:
@@ -108,6 +151,8 @@ def update_project_json(run_dir: str, steps=None, access=None, **changes) -> dic
         try:
             data = _read(path, run_dir)
             data.update(changes)
+            if code is not None:
+                data["code"] = merge_code(data.get("code"), code)
             all_steps = data.setdefault("steps", {})
             for number, status in (steps or {}).items():
                 key = str(number)

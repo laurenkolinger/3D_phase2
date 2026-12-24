@@ -64,14 +64,16 @@ voyager2:
   # Lauren's ruling: a Sketchfab-ready copy of the delivered, colour-corrected model, built inside
   # Metashape's own Python API, never Blender (src/sketchfab_copy.py): a decimated, re-textured copy
   # of the delivered OBJ, its texture baked from the delivered pages (never the photos, which would
-  # undo the correction), checked against those pages before anything is zipped or published. On by
-  # default (review T20261107: "You MUST add the sketchfab upload to V2 and implement it... Public,
-  # but no download"), public, no licence (so Sketchfab never offers a download); flip explicitly
-  # when a turn should not publish automatically (the retroactive tool, tools/sketchfab_publish.py,
-  # is also used survey by survey). A failure of any kind is a note on the survey, never a failed
-  # timepoint.
+  # undo the correction), checked against those pages before anything is zipped or published.
+  # Off unless the run itself is told on (owner's order, 2026-12-24): only run_phase2.py's own
+  # --sketchfab on publishes, and neither this file nor a version file can switch it on. An upload
+  # is public with no licence (so Sketchfab never offers a download). A run told on while the
+  # keyring holds no usable entry sketchfab_token stops before it starts, exit 6
+  # (src/sketchfab_key.py). The retroactive tool, tools/sketchfab_publish.py, publishes survey
+  # by survey under the same key check. A failure while building or uploading is a note on the
+  # survey, never a failed timepoint.
   sketchfab:
-    enabled: true                      # true (default, Lauren's ruling) builds and publishes a Sketchfab copy after colour correction, on every turn whose own params file names no sketchfab block; false skips it with a note, never failing the chunk
+    enabled: false                     # stays false: run_phase2.py sets it for one run from --sketchfab on and ignores true written here or in a version file, so a run that was sent nothing publishes nothing
     # 2023ann and 2024_pbl never reach Sketchfab, even with the step on; every other season does.
     # This is hardcoded (flyover.SKETCHFAB_EXCLUDED_SEASONS), not a setting, so it carries no
     # entry here; tools/sketchfab_publish.py's own --force still overrides it for a one-off.

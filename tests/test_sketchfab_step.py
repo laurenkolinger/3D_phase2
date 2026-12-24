@@ -391,11 +391,10 @@ def test_with_sketchfab_disabled_run_chunk_emits_no_sketchfab_event_at_all(tmp_p
     assert not any(kind == "note" for kind, _kw in seen)
 
 
-def test_sketchfab_enabled_by_default_in_the_module_defaults():
-    """Lauren's own ruling: "You MUST add the sketchfab upload to V2 and implement it... don't
-    make it private. Public, but no download." Every other test above builds its own params
-    dict and sets sketchfab.enabled explicitly, so this is the one place the real module
+def test_sketchfab_off_by_default_in_the_module_defaults():
+    """Publishing is off unless a run itself is told on. Every other test above builds its own
+    params dict and sets sketchfab.enabled explicitly, so this is the one place the real module
     default itself is checked (test_sketchfab_default.py's own concern in full)."""
     values = params_module.load()[0]
-    assert values["sketchfab"]["enabled"] is True
+    assert values["sketchfab"]["enabled"] is False
     assert values["sketchfab"]["is_private"] is False

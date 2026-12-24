@@ -253,7 +253,7 @@ def test_the_plan_carries_the_gpu_mask_and_limits(world):
     assert plan["gpu_mask"] == 0 and plan["limits"]["scale_mm"] == 4.94 and plan["run_kind"] == "test"
 
 
-# -- --sketchfab on|off: overrides sketchfab.enabled for this run only (review T20261107) -----------
+# -- --sketchfab on is the one switch that publishes; left out or off, a run publishes nothing --------
 
 def test_an_unknown_sketchfab_choice_is_refused_by_argparse():
     """choices=("", "on", "off") on the flag itself; argparse exits 2 before Run ever resolves."""
@@ -268,20 +268,27 @@ def test_sketchfab_on_overrides_a_configured_false_for_this_run_only(world):
     assert plan["params"]["sketchfab"]["enabled"] is True
 
 
-def test_sketchfab_off_overrides_the_configured_default_of_true(world):
-    """fake_project's own params file names no sketchfab block, so the module default (True,
-    Lauren's ruling: "You MUST add the sketchfab upload to V2... Public, but no download") applies
-    unless --sketchfab off overrides it for this run."""
+def test_sketchfab_off_overrides_a_parameter_file_that_says_true(world):
+    world.params_file.write_text(fake_project.PARAMS_YAML + "  sketchfab:\n    enabled: true\n")
     assert run_phase2.main(world.argv("--sketchfab", "off")) == 0
     plan = json.loads((world.run_dir / run_phase2.PLAN_NAME).read_text())
     assert plan["params"]["sketchfab"]["enabled"] is False
 
 
-def test_no_sketchfab_flag_leaves_the_configured_setting_alone(world):
-    """Left out entirely, the setting stands: here the module default, True."""
+def test_no_sketchfab_flag_publishes_nothing_on_the_module_defaults(world):
+    """A run that was sent nothing publishes nothing."""
     assert run_phase2.main(world.argv()) == 0
     plan = json.loads((world.run_dir / run_phase2.PLAN_NAME).read_text())
-    assert plan["params"]["sketchfab"]["enabled"] is True
+    assert plan["params"]["sketchfab"]["enabled"] is False
+
+
+def test_no_sketchfab_flag_publishes_nothing_even_when_a_parameter_file_says_true(world, capsys):
+    """A version file cannot switch publishing on; the console names the setting it ignored."""
+    world.params_file.write_text(fake_project.PARAMS_YAML + "  sketchfab:\n    enabled: true\n")
+    assert run_phase2.main(world.argv()) == 0
+    plan = json.loads((world.run_dir / run_phase2.PLAN_NAME).read_text())
+    assert plan["params"]["sketchfab"]["enabled"] is False
+    assert "was not told --sketchfab on, so it publishes nothing" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("choice,recorded", [("on", "on"), ("off", "off"), (None, "not set")])

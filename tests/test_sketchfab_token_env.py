@@ -21,11 +21,21 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 CLONE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CLONE / "src"))
 
 import run_phase2  # noqa: E402
 import sketchfab_copy  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_history_comparison(monkeypatch):
+    """These tests replace subprocess.Popen wholesale, which the key check's own git call would
+    also reach; the comparison with the repository's history is tests/test_sketchfab_key.py's
+    concern, so here it reads as a folder with no history."""
+    monkeypatch.setattr(run_phase2.sketchfab_key, "history_values", lambda repo=None, timeout=0: None)
 
 
 class StandInRun:
@@ -96,7 +106,7 @@ def test_enabled_with_no_keyring_entry_says_so_and_returns_empty(tmp_path, monke
     env = run._sketchfab_env()
     assert env == {}
     assert len(run.said) == 1
-    assert "Sketchfab token" in run.said[0]
+    assert "No Sketchfab key is saved." in run.said[0]
     assert "build and check but not publish" in run.said[0]
 
 

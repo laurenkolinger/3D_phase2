@@ -137,20 +137,21 @@ def sketchfab_output_root() -> Path:
 def read_sketchfab_token(keyring_entry: str) -> str:
     """The Sketchfab API token from the VICARIUS keyring; read only when actually publishing.
 
-    Reuses run_phase2.read_sketchfab_token (the live Voyager 2 step needs
-    the identical read before it ever touches a Metashape child's
-    environment), translating its Refusal into this tool's own
-    ToolRefusal so a caller here only ever has one exception type to
+    Reuses run_phase2.usable_sketchfab_token (the live Voyager 2 step makes
+    the identical read and the identical check before it ever touches a
+    Metashape child's environment), translating its stop into this tool's
+    own ToolRefusal so a caller here only ever has one exception type to
     catch.
 
     Raises:
-        ToolRefusal: naming the keyring's own message when the entry is missing, blank, or the
-            keyring file itself cannot be read.
+        ToolRefusal: carrying the sentence a person reads, when no key is saved (the entry is
+            missing or blank, or the keyring file cannot be read) or the saved key is readable
+            in this repository's git history.
     """
     try:
-        return run_phase2.read_sketchfab_token(keyring_entry)
-    except run_phase2.Refusal as exc:
-        raise ToolRefusal(str(exc)) from exc
+        return run_phase2.usable_sketchfab_token(keyring_entry)
+    except run_phase2.sketchfab_key.KeyStop as stop:
+        raise ToolRefusal(str(stop)) from None
 
 
 def fetch_model_folder_from_shelf(host: str, remote_output: str, readable_id: str, dest: Path,

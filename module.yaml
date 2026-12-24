@@ -64,10 +64,10 @@ outputs:
   # the live dictionary. Until then flyover.enabled stays false and the step writes nothing to bind.
   # 3D_phase2_sketchfab (sketchfab/{readable_id}/{readable_id}_sketchfab.zip) is drafted at
   # deploy/descriptors/3D_phase2_sketchfab.yaml, status draft, for the same reason: this entry is
-  # added once sketchfab.enabled turns on for every turn and the deploy turn copies that descriptor
-  # into the live dictionary. Until then the step writes nothing to bind; tools/sketchfab_publish.py
-  # (the retroactive tool) publishes survey by survey for now, with the Sketchfab API token already
-  # in the keyring (entry sketchfab_token).
+  # added when the deploy turn copies that descriptor into the live dictionary. A run publishes
+  # only when it is told --sketchfab on; tools/sketchfab_publish.py (the retroactive tool)
+  # publishes survey by survey. Both read the key from the keyring entry sketchfab_token and stop
+  # when no usable key is saved.
 
 # Hidden parameters: the driver (or the test-run tool) fills every one; the
 # form never shows them to a person. Each still carries a tooltip for the
@@ -152,12 +152,12 @@ parameters:
     type: "string"
     default: ""
     hidden: true
-    description: "The Voyager 2 setup checkbox (or a direct invocation) passes on or off to override sketchfab.enabled for this run only; left blank, VOYAGER 2 uses the setting from config/voyager2_defaults.yaml or a version file's own voyager2.sketchfab block."
+    description: "Set this to on to publish a public Sketchfab copy of each timepoint of this run; VOYAGER 2 publishes nothing when it is blank or off, whatever a parameter file says. With on, VOYAGER 2 stops before it starts unless the keyring entry sketchfab_token holds a key that is not readable in the repository's public history."
   - name: "sketchfab_description_template"
     type: "string"
     default: ""
     hidden: true
-    description: "The Voyager 2 setup window (or a direct invocation) passes the path of a UTF-8 text file whose contents override sketchfab.description_template for this run only; left blank, VOYAGER 2 uses the setting. An unknown variable or an unmatched bracket or brace in the file refuses the run before Metashape starts."
+    description: "Set this to the path of a UTF-8 text file whose contents replace the Sketchfab description of this run's uploads; left blank, VOYAGER 2 uses sketchfab.description_template from its parameters, and the text is used only when sketchfab is on. VOYAGER 2 refuses the run before Metashape starts when the file names an unknown variable or has an unmatched bracket or brace."
 
 runtime:
   python_version: "3.10"

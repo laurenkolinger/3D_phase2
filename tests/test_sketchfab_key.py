@@ -1,0 +1,219 @@
+"""
+Module: tests/test_sketchfab_key.py
+Purpose: A run publishes to Sketchfab only when it is told on, and a run told
+    on stops before anything starts when no usable key is saved: no key in the
+    keyring, or a key equal to a value readable in the repository's own git
+    history. Covers src/sketchfab_key.py and its call sites in run_phase2.py.
+Inputs: a throwaway git repository with a made-up value in its history, a
+    stand-in keyring reader holding made-up values, and tests/fake_project.py's
+    driver-run world. No real key, keyring or Sketchfab request is involved.
+Outputs: none outside pytest's tmp_path.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fake_project  # noqa: E402
+
+sys.path.insert(0, str(fake_project.SRC))
+import run_phase2  # noqa: E402
+import sketchfab_key  # noqa: E402
+
+# Made-up values that say so themselves; neither is or ever was a real key.
+OLD_VALUE = "made-up-old-key-not-real-000111"
+FRESH_VALUE = "made-up-fresh-key-not-real-222333"
+ENTRY = "sketchfab_token"
+
+
+def git(repo: Path, *args: str) -> str:
+    """Run git in the throwaway repository with a test identity; returns stdout."""
+    done = subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                           "-c", "commit.gpgsign=false", *args], check=True, capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL)
+    return done.stdout
+
+
+@pytest.fixture
+def history_repo(tmp_path) -> Path:
+    """A repository whose parameter file held OLD_VALUE in one commit and lost the file in the next."""
+    repo = tmp_path / "throwaway_repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    params = repo / "analysis_params.yaml"
+    params.write_text(f'processing:\n  sketchfab:\n    token: "{OLD_VALUE}"  # Sketchfab API token\n', encoding="utf-8")
+    git(repo, "add", "analysis_params.yaml")
+    git(repo, "commit", "-q", "-m", "add the parameter file")
+    git(repo, "rm", "-q", "analysis_params.yaml")
+    git(repo, "commit", "-q", "-m", "remove the parameter file")
+    return repo
+
+
+def stand_in_keyring(monkeypatch, entries: dict, forbid: bool = False):
+    """Put a stand-in keyring reader where run_phase2 imports the platform's; returns it (asked lists the names read)."""
+    module = types.ModuleType("vicarius_keyring")
+
+    class KeyringError(Exception):
+        """The stand-in's own error, as the platform reader names its error."""
+
+    def secret(name, path=None):
+        if forbid:
+            raise AssertionError("the keyring must not be read by a run that was not told to publish")
+        module.asked.append(name)
+        if not entries.get(name):
+            raise KeyringError(f"no entry {name}")
+        return entries[name]
+
+    module.KeyringError, module.secret, module.asked = KeyringError, secret, []
+    monkeypatch.setitem(sys.modules, "vicarius_keyring", module)
+    return module
+
+
+@pytest.fixture
+def real(tmp_path, monkeypatch):
+    """A driver-run world; any terminal prompt fails the test."""
+    def no_prompt(*_args, **_kwargs):
+        raise AssertionError("Voyager 2 must never prompt on the terminal")
+    monkeypatch.setattr("builtins.input", no_prompt)
+    return fake_project.make_world(tmp_path, monkeypatch, real=True)
+
+
+# -- the sentences and the patch reader -------------------------------------------------------------
+
+def test_the_two_sentences_are_the_ones_a_person_is_shown():
+    assert sketchfab_key.MISSING_SENTENCE == ("No Sketchfab key is saved. Open the Keyring window, import the "
+                                              "key, then start again.")
+    assert sketchfab_key.EXPOSED_SENTENCE == ("The saved Sketchfab key is readable in this repository's public "
+                                              "history. Make a new key on Sketchfab, import it in the Keyring "
+                                              "window, then start again.")
+    assert sketchfab_key.KEYRING_ENTRY == ENTRY
+    assert run_phase2.EXIT_SKETCHFAB_KEY not in (run_phase2.EXIT_OK, run_phase2.EXIT_FAILED, 2,
+                                                 run_phase2.EXIT_REFUSED, run_phase2.PAUSE_EXIT_CODE)
+
+
+def test_values_in_patch_reads_quoted_bare_and_commented_values():
+    patch = "\n".join(["--- a/analysis_params.yaml", "+++ b/analysis_params.yaml",
+                       '+      token: "quoted-value"  # Sketchfab API token',
+                       "-      api_key: bare-value # old", "+    sketchfab_secret: 'single'",
+                       "+    max_faces: 1000000", " token: context-line-unchanged", "+    sketchfab:"])
+    assert sketchfab_key.values_in_patch(patch) == {"quoted-value", "bare-value", "single"}
+
+
+@pytest.mark.parametrize("text", ["", "\x00\x01 not a patch", "+token:", "+: : :", "+token: \"unclosed", "é" * 5000])
+def test_values_in_patch_survives_hostile_text(text):
+    assert isinstance(sketchfab_key.values_in_patch(text), set)
+
+
+# -- the history comparison --------------------------------------------------------------------------
+
+def test_history_values_finds_a_value_a_later_commit_removed(history_repo):
+    assert OLD_VALUE in sketchfab_key.history_values(history_repo)
+
+
+def test_a_key_readable_in_the_history_is_not_usable(history_repo):
+    with pytest.raises(sketchfab_key.KeyStop) as stop:
+        sketchfab_key.usable(OLD_VALUE, history_repo)
+    assert str(stop.value) == sketchfab_key.EXPOSED_SENTENCE
+
+
+def test_a_key_the_history_never_held_is_usable(history_repo):
+    assert sketchfab_key.usable(FRESH_VALUE, history_repo) == FRESH_VALUE
+
+
+@pytest.mark.parametrize("blank", ["", "   ", None, 7])
+def test_a_blank_key_is_a_missing_key(history_repo, blank):
+    with pytest.raises(sketchfab_key.KeyStop) as stop:
+        sketchfab_key.usable(blank, history_repo)
+    assert str(stop.value) == sketchfab_key.MISSING_SENTENCE
+
+
+def test_a_folder_with_no_git_history_skips_the_comparison_silently(tmp_path, capfd):
+    plain = tmp_path / "frozen_copy"
+    plain.mkdir()
+    assert sketchfab_key.history_values(plain) is None
+    assert sketchfab_key.history_values(tmp_path / "missing") is None
+    assert sketchfab_key.usable(OLD_VALUE, plain) == OLD_VALUE
+    out, err = capfd.readouterr()
+    assert out == "" and err == ""
+
+
+def test_a_missing_git_program_skips_the_comparison(history_repo, monkeypatch):
+    monkeypatch.setattr(sketchfab_key.shutil, "which", lambda _name: None)
+    assert sketchfab_key.usable(OLD_VALUE, history_repo) == OLD_VALUE
+
+
+def test_the_comparison_stores_nothing(history_repo):
+    before = sorted(p.name for p in history_repo.iterdir())
+    with pytest.raises(sketchfab_key.KeyStop):
+        sketchfab_key.usable(OLD_VALUE, history_repo)
+    assert sorted(p.name for p in history_repo.iterdir()) == before
+    assert git(history_repo, "status", "--porcelain") == ""
+
+
+# -- run_phase2: told on, no usable key --------------------------------------------------------------
+
+def test_a_driver_run_told_on_with_no_key_stops_with_its_own_code_before_anything_starts(real, monkeypatch, capsys):
+    keyring = stand_in_keyring(monkeypatch, {})
+    assert fake_project.run_real(real, "--sketchfab", "on") == run_phase2.EXIT_SKETCHFAB_KEY == 6
+    out, err = capsys.readouterr()
+    assert err == sketchfab_key.MISSING_SENTENCE + "\n"
+    assert out == sketchfab_key.MISSING_SENTENCE + "\n"
+    assert keyring.asked == [ENTRY]
+    assert not (real.run_dir / run_phase2.PLAN_NAME).exists()      # Metashape was never given a plan
+    assert not (real.source / run_phase2.CONSOLE_DIR).exists()     # the run never started
+    assert not real.output.exists()                                # nothing was built, so nothing to upload
+    project = json.loads((real.run_dir / "project.json").read_text())
+    assert project["stopped_reason"] == sketchfab_key.MISSING_SENTENCE
+    assert project["access_log"][-1]["action"] == "stopped (Sketchfab key)"
+
+
+def test_a_driver_run_told_on_with_a_key_readable_in_history_stops(real, monkeypatch, capsys, history_repo):
+    stand_in_keyring(monkeypatch, {ENTRY: OLD_VALUE})
+    monkeypatch.setattr(sketchfab_key, "MODULE_ROOT", history_repo)
+    assert fake_project.run_real(real, "--sketchfab", "on") == 6
+    out, err = capsys.readouterr()
+    assert err == sketchfab_key.EXPOSED_SENTENCE + "\n"
+    assert OLD_VALUE not in out + err
+    assert not (real.run_dir / run_phase2.PLAN_NAME).exists()
+    assert OLD_VALUE not in (real.run_dir / "project.json").read_text()
+
+
+def test_a_fresh_key_passes_the_check_a_told_on_run_makes(monkeypatch, history_repo):
+    keyring = stand_in_keyring(monkeypatch, {ENTRY: FRESH_VALUE})
+    monkeypatch.setattr(sketchfab_key, "MODULE_ROOT", history_repo)
+    assert run_phase2.usable_sketchfab_token(ENTRY) == FRESH_VALUE
+    assert keyring.asked == [ENTRY]
+
+
+def test_a_keyring_reader_that_cannot_be_loaded_reads_as_no_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("VICARIUS_ROOT", str(tmp_path / "no_platform_here"))
+    monkeypatch.delitem(sys.modules, "vicarius_keyring", raising=False)
+    with pytest.raises(sketchfab_key.KeyStop) as stop:
+        run_phase2.usable_sketchfab_token(ENTRY)
+    assert str(stop.value) == sketchfab_key.MISSING_SENTENCE
+
+
+# -- run_phase2: sent nothing, publishes nothing ------------------------------------------------------
+
+@pytest.mark.parametrize("extra", [(), ("--sketchfab", "off")])
+def test_a_driver_run_not_told_on_never_reads_the_key_and_publishes_nothing(real, monkeypatch, extra):
+    """Even when the parameter file says sketchfab.enabled true, as a version file could."""
+    stand_in_keyring(monkeypatch, {ENTRY: FRESH_VALUE}, forbid=True)
+    real.params_file.write_text(fake_project.PARAMS_YAML + "  sketchfab:\n    enabled: true\n")
+    assert fake_project.run_real(real, *extra) == 0
+    plan = json.loads((real.run_dir / run_phase2.PLAN_NAME).read_text())
+    assert plan["params"]["sketchfab"]["enabled"] is False
+    assert not (real.output / "sketchfab").exists()
+
+
+def test_a_test_run_told_on_needs_no_key_because_it_never_uploads(tmp_path, monkeypatch):
+    world = fake_project.make_world(tmp_path, monkeypatch)
+    stand_in_keyring(monkeypatch, {})
+    assert run_phase2.main(world.argv("--sketchfab", "on")) == 0

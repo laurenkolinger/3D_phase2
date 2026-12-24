@@ -22,7 +22,8 @@ Outputs: <SITE>_<T#>_3doutput beside the processing folder (see README.md),
     manifest.csv, and a <product>.meta.json sidecar beside each declared
     output that exists (every run; a real run's per-timepoint products need a
     completed row, the manifest and the psx need only the file). Exit codes:
-    0 done, 42 paused, 3 refused, 1 failed.
+    0 done, 42 paused, 3 refused, 1 failed, 6 told to publish to Sketchfab
+    while no usable Sketchfab key is saved (nothing was started or uploaded).
 
 Usage:
     python3 src/run_phase2.py --test-run --source-folder <stage>/test_<stamp>/MRS_T1_3D \\
@@ -49,6 +50,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import artifact_manifest  # noqa: E402
+import code_record  # noqa: E402
 import events  # noqa: E402
 import gpu_claim  # noqa: E402
 import locations  # noqa: E402
@@ -59,6 +61,7 @@ import progress_state  # noqa: E402
 import registry_client  # noqa: E402
 import run_state  # noqa: E402
 import sketchfab_copy  # noqa: E402
+import sketchfab_key  # noqa: E402
 import sketchfab_lookup  # noqa: E402
 import sketchfab_metadata  # noqa: E402
 import space_check  # noqa: E402
@@ -71,6 +74,10 @@ PAUSE_EXIT_CODE = 42
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_REFUSED = 3
+# A run told to publish to Sketchfab while no usable key is saved: a code of its
+# own, so a launcher can show "import a key" apart from every other stop.
+EXIT_SKETCHFAB_KEY = sketchfab_key.EXIT_CODE
+SKETCHFAB_ON = "on"
 METASHAPE_SEARCH_PATHS = ("/home/bizon/applications/metashape-pro_2_2_2_amd64/metashape-pro/metashape",)
 METASHAPE_ENV = "METASHAPE_PATH"
 SCALE_UTILS_REL = ("modules", "3D_phase_1", "github_repo", "src")
@@ -160,8 +167,9 @@ def build_parser() -> argparse.ArgumentParser:
                                                       "the processing folder was pulled from")
     p.add_argument("--cpu-only", action="store_true", help="never touch a card, whatever the parameters say")
     p.add_argument("--sketchfab", choices=("", "on", "off"), default="",
-                   help="override sketchfab.enabled for this run only, on or off; left out, the setting "
-                        "(config/voyager2_defaults.yaml or a version file's own voyager2.sketchfab block) stands")
+                   help="on publishes a Sketchfab copy of each timepoint of this run; left out or off, "
+                        "this run publishes nothing, whatever a parameter file says. With on and no "
+                        "usable key saved in the keyring the run stops before it starts, exit 6")
     p.add_argument("--sketchfab-description-template", default="",
                    help="a UTF-8 text file whose contents override sketchfab.description_template for "
                         "this run only; left out, the setting stands")
@@ -469,6 +477,25 @@ def read_sketchfab_token(keyring_entry: str) -> str:
                       f"(Admin, Open the keyring) and check it") from None
 
 
+def usable_sketchfab_token(keyring_entry: str) -> str:
+    """The saved Sketchfab key, when a run may publish with it.
+
+    The key is learned only through the platform's keyring reader, by entry
+    name; it is then compared in memory with the values this repository's
+    own git history shows (sketchfab_key.usable).
+
+    Raises:
+        sketchfab_key.KeyStop: carrying the one sentence a person reads,
+            when no key is saved or the saved key is readable in the
+            repository's history.
+    """
+    try:
+        token = read_sketchfab_token(keyring_entry)
+    except Refusal:
+        raise sketchfab_key.KeyStop(sketchfab_key.MISSING_SENTENCE) from None
+    return sketchfab_key.usable(token)
+
+
 def acquire_project_lock(folder: Path, what: str):
     """Take the exclusive flock on <folder>/.processing.lock that step 1 takes; keep the file open.
 
@@ -519,6 +546,8 @@ class Run:
         self.psx_event = {}
         self.refused_reason = ""
         self.tallied = False
+        self.code = None
+        self.sketchfab_setting_ignored = False
         self.started = time.monotonic()
         self.started_at = now_ast()
         self.log = None
@@ -578,11 +607,13 @@ class Run:
         except params_mod.ParamsError as exc:
             raise Refusal(str(exc)) from exc
         self.params_version = args.params_version or version
-        # --sketchfab on|off overrides the setting for this run only (review, T20261107: the
-        # Voyager 2 setup checkbox, "upload to Sketchfab", drives this); left out (""), the
-        # setting from params_mod.load above stands, whatever it says.
-        if args.sketchfab:
-            self.params["sketchfab"]["enabled"] = args.sketchfab == "on"
+        # Publishing happens only when this run itself was told on (owner's order, 2026-12-24):
+        # --sketchfab on is the one switch. Left out or off, nothing is published, whatever
+        # config/voyager2_defaults.yaml or a version file's own voyager2.sketchfab block says;
+        # a setting that said true is named on the console once the run starts.
+        self.sketchfab_setting_ignored = (bool(self.params["sketchfab"]["enabled"])
+                                          and args.sketchfab != SKETCHFAB_ON)
+        self.params["sketchfab"]["enabled"] = args.sketchfab == SKETCHFAB_ON
         # --sketchfab-description-template overrides the setting for this run only, the same way
         # (review, T20261107: the Voyager 2 setup window shows the setting's own text so Lauren can
         # edit it per batch); parsed here, eagerly, so a broken template is refused before Metashape
@@ -635,6 +666,34 @@ class Run:
         return locations.validate_turn_folder(value, locations.stage_root(root), locations.edit_bench(root))
 
     # -- preflight -------------------------------------------------------------------
+
+    def require_sketchfab_key(self) -> None:
+        """Stop a run that would publish to Sketchfab while no usable key is saved.
+
+        Called before the processing lock, Metashape and any upload. Only a
+        driver run told --sketchfab on publishes (a test run builds and
+        checks the copy and never uploads), so only that run needs the key.
+
+        Raises:
+            sketchfab_key.KeyStop: carrying the sentence a person reads.
+        """
+        settings = self.params["sketchfab"]
+        if not settings["enabled"] or self.test:
+            return
+        try:
+            usable_sketchfab_token(settings["keyring_entry"])
+        except sketchfab_key.KeyStop as stop:
+            self._record_key_stop(str(stop))
+            raise
+
+    def _record_key_stop(self, sentence: str) -> None:
+        """Write the stop into the run folder's project.json, so a window can show it; never raises."""
+        try:
+            run_state.update_project_json(str(self.run_dir), stopped_reason=sentence,
+                                          access={"initials": self.initials, "action": "stopped (Sketchfab key)",
+                                                  "purpose": self.args.purpose or f"Voyager 2 {self.run_id}"})
+        except (OSError, ValueError) as exc:
+            print(f"VOYAGER 2: the stop could not be recorded in {self.run_dir}: {exc}", file=sys.stderr)
 
     def clear_stale_lock(self) -> None:
         """Refuse while a running Metashape may hold the psx; remove a lock an ended session left behind.
@@ -707,11 +766,21 @@ class Run:
         self.say(f"VOYAGER 2 {self.run_id}: {', '.join(self.ids)} in {self.processing}; output {self.output}; "
                  f"{'test run' if self.test else 'driver run'}; compute {'gpu' if self.gpu_mask else 'cpu'}; "
                  f"--sketchfab {sketchfab_choice}; --sketchfab-description-template {template_choice}")
-        run_state.update_project_json(str(self.run_dir), steps={1: "running"}, current_step=1,
-                                      project_dir=str(self.processing), sketchfab=sketchfab_choice,
-                                      sketchfab_description_template=template_choice,
-                                      access={"initials": self.initials, "action": "start",
-                                              "purpose": self.args.purpose or f"Voyager 2 {self.run_id}"})
+        if self.sketchfab_setting_ignored:
+            self.say("VOYAGER 2: a parameter file sets sketchfab.enabled, but this run was not told "
+                     "--sketchfab on, so it publishes nothing to Sketchfab")
+        written = run_state.update_project_json(
+            str(self.run_dir), steps={1: "running"}, current_step=1,
+            project_dir=str(self.processing), sketchfab=sketchfab_choice,
+            sketchfab_description_template=template_choice,
+            code=code_record.block(drive_root=locations.vicarius_root().parent),
+            access={"initials": self.initials, "action": "start",
+                    "purpose": self.args.purpose or f"Voyager 2 {self.run_id}"})
+        self.code = run_state.flat_code(written.get("code"))
+        self.say(f"VOYAGER 2 code: {self.code.get('repository')} {self.code.get('branch')} "
+                 f"{self.code.get('commit')}, unsaved changes {self.code.get('dirty')}, "
+                 f"module version {self.code.get('module_version')}"
+                 + (f"; not fully read: {self.code['error']}" if self.code.get("error") else ""))
         self.output.mkdir(exist_ok=True)
         for note in self.run_notes:
             self.say(f"VOYAGER 2: {note}")
@@ -748,7 +817,7 @@ class Run:
                 "run_kind": self.run_kind(),
                 "scale_utils_dir": str(self.scale_utils_dir), "force": self.args.force,
                 "pause_sentinel": str(self.processing / PAUSE_SENTINEL), "gpu_mask": self.gpu_mask,
-                "psx_out": psx_out}
+                "psx_out": psx_out, "code": self.code}
         path = self.run_dir / PLAN_NAME
         path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
         return path
@@ -758,7 +827,7 @@ class Run:
         return {"run_id": self.run_id, "run_kind": self.run_kind(), "params_version": self.params_version,
                 "params_file": self.args.params_file or str(params_mod.DEFAULTS_PATH),
                 "limits": self.limits(), "compute": "gpu" if self.gpu_mask else "cpu",
-                "written_at": run_state.ast_stamp()}
+                "written_at": run_state.ast_stamp(), "code": self.code}
 
     def limits(self) -> dict:
         """The thresholds in force, as recorded with every product."""
@@ -809,19 +878,20 @@ class Run:
     def _sketchfab_env(self) -> dict:
         """{SKETCHFAB_TOKEN_ENV: token} when sketchfab.enabled, else {}.
 
-        A token that cannot be read is never a reason to refuse the whole
-        Voyager 2 run (Lauren's ruling: a Sketchfab failure is a note, not
-        a failed survey): it is said once on the console and in the log,
-        and step_sketchfab's own "no token" note covers the rest.
+        A driver run told to publish was already stopped by
+        require_sketchfab_key when no usable key is saved, so this second
+        read fails only for a test run (which never uploads) or a keyring
+        changed since the run started: the sentence is said once on the
+        console and in the log, nothing is handed to the child, and
+        step_sketchfab's own "no token" note covers the rest.
         """
         settings = self.params["sketchfab"]
         if not settings["enabled"]:
             return {}
         try:
-            return {sketchfab_copy.SKETCHFAB_TOKEN_ENV: read_sketchfab_token(settings["keyring_entry"])}
-        except Refusal as exc:
-            self.say(f"VOYAGER 2: the Sketchfab token could not be read ({exc}); the Sketchfab copy will "
-                     f"build and check but not publish")
+            return {sketchfab_copy.SKETCHFAB_TOKEN_ENV: usable_sketchfab_token(settings["keyring_entry"])}
+        except sketchfab_key.KeyStop as stop:
+            self.say(f"VOYAGER 2: {stop} The Sketchfab copy will build and check but not publish.")
             return {}
 
     def run_child(self, metashape: str, plan: Path) -> int:
@@ -830,8 +900,10 @@ class Run:
         token = env.get(sketchfab_copy.SKETCHFAB_TOKEN_ENV)
         cmd = [metashape, "-r", str(EXPORT_SCRIPT), "-platform", "offscreen", str(plan)]
         self.say("Running: " + " ".join(cmd))
-        child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
-                                 cwd=str(SRC_DIR), text=True, bufsize=1)
+        # Standard input is closed to the child: a turn the driver starts has no terminal, and
+        # nothing Metashape or the export script loads may ever wait on one.
+        child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 env=env, cwd=str(SRC_DIR), text=True, bufsize=1)
         for raw in child.stdout:
             # Review D6: Metashape prints one line per call naming its own arguments, and
             # publishData's own arguments include the token; redact it before the line is said
@@ -1167,6 +1239,7 @@ def execute(args) -> int:
     """Resolve, lock, preflight, run the child, tally and finish; map every stop to its exit code."""
     run = Run(args)
     run.resolve()
+    run.require_sketchfab_key()
     lock = acquire_project_lock(run.processing, f"Voyager 2 {run.run_id}")
     try:
         run.preflight()
@@ -1195,11 +1268,16 @@ def execute(args) -> int:
 
 
 def main(argv=None) -> int:
-    """Parse, validate and execute; a refusal prints its sentence and exits 3."""
+    """Parse, validate and execute; a refusal prints its sentence and exits 3, a Sketchfab key stop exits 6."""
     args = build_parser().parse_args(argv)
     try:
         validate_args(args)
         return execute(args)
+    except sketchfab_key.KeyStop as stop:
+        # The sentence alone, on both streams: the driver and the setup window show it as it is.
+        print(str(stop), flush=True)
+        print(str(stop), file=sys.stderr, flush=True)
+        return EXIT_SKETCHFAB_KEY
     except (Refusal, locations.LocationError, registry_client.RegistryUnavailable) as exc:
         print(f"VOYAGER 2 refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED

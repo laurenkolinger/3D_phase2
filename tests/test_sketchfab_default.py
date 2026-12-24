@@ -24,11 +24,11 @@ def write_version(tmp_path: Path, body: str) -> Path:
     return version
 
 
-def test_module_defaults_enable_the_sketchfab_copy_and_make_it_public():
-    """Lauren's own ruling: "You MUST add the sketchfab upload to V2 and implement it... don't
-    make it private. Public, but no download.\""""
+def test_module_defaults_leave_the_sketchfab_copy_off_and_an_upload_public():
+    """Publishing is off unless a run itself is told on (run_phase2.py --sketchfab on); an
+    upload, when one is made, is public with no download."""
     values = params.load()[0]
-    assert values["sketchfab"]["enabled"] is True
+    assert values["sketchfab"]["enabled"] is False
     assert values["sketchfab"]["is_private"] is False
 
 
@@ -58,7 +58,7 @@ def test_module_defaults_carry_no_skip_seasons_key_at_all():
 
 
 def test_a_version_file_can_switch_the_sketchfab_copy_off(tmp_path):
-    """The module default is on; a specific turn's own version file can still turn it off."""
+    """A version file that says off stays off."""
     version = write_version(tmp_path, "voyager2:\n  sketchfab:\n    enabled: false\n")
     values, _version = params.load(version)
     assert values["sketchfab"]["enabled"] is False

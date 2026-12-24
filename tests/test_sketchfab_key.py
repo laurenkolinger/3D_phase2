@@ -271,8 +271,34 @@ def test_a_fresh_key_passes_the_check_a_told_on_run_makes(monkeypatch, history_r
 
 
 def test_a_keyring_reader_that_cannot_be_loaded_reads_as_no_key(tmp_path, monkeypatch):
+    """No reader, no key: the missing-key sentence, and the history is never consulted.
+
+    The reader is made unloadable for real. VICARIUS_ROOT names a platform folder that does not
+    exist, and every folder on the import path that holds a vicarius_keyring.py comes off it for
+    this test: an earlier test that reads a keyring leaves the real platform folder there, and
+    the real reader found through it once read this machine's keyring and compared the saved key
+    with this repository's real history. The keyring variable and the history folder point into
+    tmp_path too, so a reader that loaded anyway could reach neither.
+    """
     monkeypatch.setenv("VICARIUS_ROOT", str(tmp_path / "no_platform_here"))
+    monkeypatch.setenv("VICARIUS_KEYRING", str(tmp_path / "no_keyring_here.yaml"))
+    monkeypatch.setattr(sketchfab_key, "MODULE_ROOT", tmp_path / "no_history_here")
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path
+                                      if not (Path(entry or ".") / "vicarius_keyring.py").exists()])
     monkeypatch.delitem(sys.modules, "vicarius_keyring", raising=False)
+    with pytest.raises(sketchfab_key.KeyStop) as stop:
+        run_phase2.usable_sketchfab_token(ENTRY)
+    assert str(stop.value) == sketchfab_key.MISSING_SENTENCE
+    assert "vicarius_keyring" not in sys.modules     # the sentence came from the failed load
+
+
+def test_no_saved_key_is_said_before_the_history_is_read(monkeypatch):
+    """The history guard judges a key that was read; with no key it never runs."""
+    stand_in_keyring(monkeypatch, {})
+
+    def must_not_read(*_args, **_kwargs):
+        raise AssertionError("the history was read for a run with no saved key")
+    monkeypatch.setattr(sketchfab_key, "history_values", must_not_read)
     with pytest.raises(sketchfab_key.KeyStop) as stop:
         run_phase2.usable_sketchfab_token(ENTRY)
     assert str(stop.value) == sketchfab_key.MISSING_SENTENCE

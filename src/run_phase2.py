@@ -477,6 +477,10 @@ def read_sketchfab_token(keyring_entry: str) -> str:
                       f"(Admin, Open the keyring) and check it") from None
 
 
+class SketchfabOff(RuntimeError):
+    """A run that was not sent --sketchfab on asked for the Sketchfab key; it gets none."""
+
+
 def usable_sketchfab_token(keyring_entry: str) -> str:
     """The saved Sketchfab key, when a run may publish with it.
 
@@ -486,8 +490,8 @@ def usable_sketchfab_token(keyring_entry: str) -> str:
 
     Raises:
         sketchfab_key.KeyStop: carrying the one sentence a person reads,
-            when no key is saved or the saved key is readable in the
-            repository's history.
+            when no key is saved, the saved key is readable in the
+            repository's history, or that history cannot be read.
     """
     try:
         token = read_sketchfab_token(keyring_entry)
@@ -667,6 +671,28 @@ class Run:
 
     # -- preflight -------------------------------------------------------------------
 
+    def sketchfab_token(self) -> str:
+        """The one gate between this run and Sketchfab: the checked key, only for a run sent --sketchfab on.
+
+        Every request a run can make to Sketchfab needs the key (the upload
+        inside the Metashape child, the link lookup, setting a model public,
+        a second upload), and this is the only place a run reads it. What an
+        earlier run saved in the output folder never opens it:
+        tests/test_sketchfab_gate.py fails for any call of the Sketchfab
+        client that does not come through here.
+
+        Returns:
+            The saved key, checked by usable_sketchfab_token.
+
+        Raises:
+            SketchfabOff: this run was not sent --sketchfab on.
+            sketchfab_key.KeyStop: the run was told on and no usable key is saved.
+        """
+        settings = self.params["sketchfab"]
+        if not settings["enabled"]:
+            raise SketchfabOff("this run was not sent --sketchfab on, so it makes no request to Sketchfab")
+        return usable_sketchfab_token(settings["keyring_entry"])
+
     def require_sketchfab_key(self) -> None:
         """Stop a run that would publish to Sketchfab while no usable key is saved.
 
@@ -677,11 +703,10 @@ class Run:
         Raises:
             sketchfab_key.KeyStop: carrying the sentence a person reads.
         """
-        settings = self.params["sketchfab"]
-        if not settings["enabled"] or self.test:
+        if not self.params["sketchfab"]["enabled"] or self.test:
             return
         try:
-            usable_sketchfab_token(settings["keyring_entry"])
+            self.sketchfab_token()
         except sketchfab_key.KeyStop as stop:
             self._record_key_stop(str(stop))
             raise
@@ -882,11 +907,10 @@ class Run:
         console and in the log, nothing is handed to the child, and
         step_sketchfab's own "no token" note covers the rest.
         """
-        settings = self.params["sketchfab"]
-        if not settings["enabled"]:
+        if not self.params["sketchfab"]["enabled"]:
             return {}
         try:
-            return {sketchfab_copy.SKETCHFAB_TOKEN_ENV: usable_sketchfab_token(settings["keyring_entry"])}
+            return {sketchfab_copy.SKETCHFAB_TOKEN_ENV: self.sketchfab_token()}
         except sketchfab_key.KeyStop as stop:
             self.say(f"VOYAGER 2: {stop} The Sketchfab copy will build and check but not publish.")
             return {}
@@ -1123,12 +1147,18 @@ class Run:
         ssl module for an https:// call ("unknown url type: https", found running this feature
         for real), which is why this runs here, in the ordinary Python that launched step 2's
         Metashape child, only once that child has already exited, never holding a card for it.
+
+        Only a run that was itself sent --sketchfab on does any of this. A result record an
+        earlier run left in the output folder ("published, no link yet") changes nothing for a
+        run that was not told on: no key is read and no request is made.
         """
+        settings = self.params["sketchfab"]
+        if not settings["enabled"]:
+            return
         if not step.get("published") or step.get("sketchfab_url"):
             return
-        settings = self.params["sketchfab"]
         try:
-            token = read_sketchfab_token(settings["keyring_entry"])
+            token = self.sketchfab_token()
             created_after = sketchfab_lookup.created_after_from_uploaded_at(step["sketchfab_uploaded_at"])
             # step["sketchfab_title"] is the exact title step_sketchfab just published under
             # (sketchfab_copy.py's own result), so there is nothing to guess here; self.plan
@@ -1138,7 +1168,7 @@ class Run:
             found, matched_title = sketchfab_lookup.find_uploaded_model_trying_titles(
                 token, titles, created_after=created_after)
             step["sketchfab_title"] = matched_title
-        except (Refusal, sketchfab_copy.SketchfabCopyError) as exc:
+        except (sketchfab_key.KeyStop, sketchfab_copy.SketchfabCopyError) as exc:
             step["note"] = f"published, link pending: {exc}"
             self.say(f"VOYAGER 2: the Sketchfab link for {readable_id} could not be confirmed ({exc})")
             return

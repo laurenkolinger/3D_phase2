@@ -56,6 +56,7 @@ class StandInRun:
         self.params = params
         self.said: list = []
         self._resolve_sketchfab_link = types.MethodType(run_phase2.Run._resolve_sketchfab_link, self)
+        self.sketchfab_token = types.MethodType(run_phase2.Run.sketchfab_token, self)
 
     def say(self, text: str) -> None:
         self.said.append(text)
@@ -63,7 +64,8 @@ class StandInRun:
 
 
 def params_with(keyring_entry: str = "sketchfab_token", reencode_interpreter: str = "/fake/python") -> dict:
-    return {"sketchfab": {"keyring_entry": keyring_entry, "reencode_interpreter": reencode_interpreter}}
+    return {"sketchfab": {"enabled": True, "keyring_entry": keyring_entry,
+                          "reencode_interpreter": reencode_interpreter}}
 
 
 def write_keyring(tmp_path: Path, entries: dict) -> Path:

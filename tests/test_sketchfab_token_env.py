@@ -35,7 +35,7 @@ def _no_history_comparison(monkeypatch):
     """These tests replace subprocess.Popen wholesale, which the key check's own git call would
     also reach; the comparison with the repository's history is tests/test_sketchfab_key.py's
     concern, so here it reads as a folder with no history."""
-    monkeypatch.setattr(run_phase2.sketchfab_key, "history_values", lambda repo=None, timeout=0: None)
+    monkeypatch.setattr(run_phase2.sketchfab_key, "history_values", lambda repo=None, timeout=0: set())
 
 
 class StandInRun:
@@ -45,6 +45,7 @@ class StandInRun:
         self.params = params
         self.said: list = []
         self._sketchfab_env = types.MethodType(run_phase2.Run._sketchfab_env, self)
+        self.sketchfab_token = types.MethodType(run_phase2.Run.sketchfab_token, self)
 
     def say(self, text: str) -> None:
         """Mirrors run_phase2.Run.say's own print, so a test can check nothing reaches stdout."""

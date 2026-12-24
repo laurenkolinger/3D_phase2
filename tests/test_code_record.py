@@ -123,26 +123,103 @@ def test_sentence_names_the_code_and_any_reading_error():
 
 # -- joining the launcher's block ------------------------------------------------------------------------
 
-def test_merge_keeps_the_launchers_blocks_and_takes_the_desktop_commit_from_them():
-    launcher = {"module": {"commit": FULL_ID}, "platform": {"commit": OTHER_ID}}
-    merged = run_state.merge_code(launcher, {"commit": FULL_ID, "dirty": False})
-    assert merged["module"] == {"commit": FULL_ID} and merged["platform"] == {"commit": OTHER_ID}
-    assert merged["desktop_commit"] == OTHER_ID and merged["commit"] == FULL_ID
-    assert run_state.flat_code(merged) == {"commit": FULL_ID, "dirty": False, "desktop_commit": OTHER_ID}
+def own_reading(commit: str = FULL_ID, branch: str = "main", dirty: bool = False) -> dict:
+    """A reading as code_record.block returns it."""
+    return {"repository": "r", "branch": branch, "commit": commit, "dirty": dirty, "module_version": "1.1.0",
+            "read_at": "2026-12-24T16:20:05-04:00"}
 
 
-def test_merge_keeps_an_earlier_start_on_other_code():
-    first = run_state.merge_code(None, {"commit": FULL_ID, "branch": "main"})
-    again = run_state.merge_code(first, {"commit": FULL_ID, "branch": "main"})
-    assert "earlier" not in again
-    second = run_state.merge_code(again, {"commit": OTHER_ID, "branch": "main"})
-    assert second["commit"] == OTHER_ID and second["earlier"] == [{"commit": FULL_ID, "branch": "main"}]
+def launcher_block(commit: str = FULL_ID, branch: str = "main", dirty: bool = False) -> dict:
+    """The flat block the desktop's launcher writes: six keys and its own siblings."""
+    return {"repository": "r", "branch": branch, "commit": commit, "dirty": dirty, "module_version": "1.1.0",
+            "desktop_commit": OTHER_ID, "desktop_dirty": False, "desktop_read_at": "2026-12-24T16:20:00-04:00",
+            "error": None, "on_main_line": True, "read_at": "2026-12-24T16:20:01-04:00",
+            "commit_short": commit[:7], "describe": "v1.1.0", "dirty_counts": {"modified": 0}, "folder": "/x"}
 
 
-@pytest.mark.parametrize("existing", ["a string", 7, ["list"], None])
-def test_merge_replaces_a_code_value_that_is_not_a_block(existing):
-    assert run_state.merge_code(existing, {"commit": FULL_ID}) == {"commit": FULL_ID}
-    assert run_state.flat_code(existing) == {}
+def test_merge_into_an_absent_block_writes_the_modules_own_reading():
+    assert run_state.merge_code(None, own_reading()) == own_reading()
+
+
+def test_merge_never_removes_or_overwrites_a_key_the_launcher_wrote():
+    before = launcher_block()
+    merged = run_state.merge_code(dict(before), own_reading())
+    assert {key: merged[key] for key in before} == before       # every key and value the launcher wrote
+    assert merged["desktop_commit"] == OTHER_ID and merged["read_at"] == before["read_at"]
+    assert set(merged) == set(before)                            # the same code: nothing to add
+
+
+def test_merge_adds_only_the_keys_that_are_missing():
+    before = {"commit": FULL_ID, "desktop_commit": OTHER_ID}
+    merged = run_state.merge_code(dict(before), own_reading())
+    assert merged["commit"] == FULL_ID and merged["desktop_commit"] == OTHER_ID
+    assert merged["repository"] == "r" and merged["module_version"] == "1.1.0" and merged["dirty"] is False
+
+
+@pytest.mark.parametrize("changed", [{"commit": OTHER_ID}, {"branch": "work/x"}, {"dirty": True},
+                                     {"commit": OTHER_ID, "branch": "work/x", "dirty": True}])
+def test_a_differing_reading_keeps_the_launchers_values_and_is_recorded_beside_them_with_both_times(changed):
+    """The folder moved between the launcher's reading and the module's own."""
+    before = launcher_block()
+    merged = run_state.merge_code(dict(before), own_reading(**changed))
+    assert {key: merged[key] for key in before} == before
+    (reading,) = merged[run_state.CODE_MODULE_READINGS_KEY]
+    assert reading["differs_in"] == sorted(changed)
+    assert {key: reading[key] for key in changed} == changed
+    assert reading["launcher_read_at"] == before["read_at"]
+    assert reading["module_read_at"] == "2026-12-24T16:20:05-04:00"
+
+
+def test_a_second_differing_start_is_added_and_the_first_is_kept():
+    once = run_state.merge_code(launcher_block(), own_reading(commit=OTHER_ID))
+    twice = run_state.merge_code(once, own_reading(branch="work/y"))
+    readings = twice[run_state.CODE_MODULE_READINGS_KEY]
+    assert [reading["differs_in"] for reading in readings] == [["commit"], ["branch"]]
+    assert twice["commit"] == FULL_ID and twice["branch"] == "main"
+
+
+def test_merge_keeps_the_old_nested_blocks_and_compares_with_them():
+    old = {"module": {"commit": OTHER_ID, "branch": "main", "dirty": False, "read_at": "2026-12-19T09:00:00-04:00"},
+           "platform": {"commit": FULL_ID}}
+    merged = run_state.merge_code(json.loads(json.dumps(old)), own_reading())
+    assert merged["module"] == old["module"] and merged["platform"] == old["platform"]
+    assert merged["desktop_commit"] == FULL_ID                   # taken from the old platform block
+    assert merged["commit"] == FULL_ID                           # the flat keys were missing, so they are added
+    (reading,) = merged[run_state.CODE_MODULE_READINGS_KEY]
+    assert reading["differs_in"] == ["commit"] and reading["launcher_read_at"] == "2026-12-19T09:00:00-04:00"
+
+
+@pytest.mark.parametrize("existing", ["a string", 7, ["a", "list"], True, 0.5])
+def test_a_code_value_that_is_not_a_block_is_kept_and_never_crashes_a_start(existing):
+    merged = run_state.merge_code(existing, own_reading())
+    assert merged[run_state.CODE_FOREIGN_VALUE_KEY] == existing
+    assert merged["commit"] == FULL_ID
+
+
+@pytest.mark.parametrize("reading", [None, "not a reading", {}, {"error": "git is broken"}])
+def test_a_reading_that_is_empty_or_broken_changes_nothing_the_launcher_wrote(reading):
+    before = launcher_block()
+    merged = run_state.merge_code(dict(before), reading)
+    assert {key: merged[key] for key in before} == before
+
+
+def test_a_run_start_keeps_every_key_the_launcher_wrote_into_project_json(tmp_path, monkeypatch):
+    """The whole path: the launcher's flat block is in the run folder's record before the module starts."""
+    world = fake_project.make_world(tmp_path, monkeypatch)
+    record = world.run_dir / "project.json"
+    stub = json.loads(record.read_text(encoding="utf-8")) if record.is_file() else {}
+    stub["code"] = launcher_block(commit=OTHER_ID, branch="some/other-branch")
+    record.write_text(json.dumps(stub), encoding="utf-8")
+
+    assert fake_project.run_cli(world) == run_phase2.EXIT_OK
+
+    code = json.loads(record.read_text(encoding="utf-8"))["code"]
+    assert {key: code[key] for key in stub["code"]} == stub["code"]
+    (reading,) = code[run_state.CODE_MODULE_READINGS_KEY]
+    assert "commit" in reading["differs_in"] and len(reading["commit"]) == 40
+    plan = json.loads((world.run_dir / run_phase2.PLAN_NAME).read_text(encoding="utf-8"))
+    assert plan["code"]["commit"] == reading["commit"]           # the plan names the code that is running
+    assert plan["code"]["desktop_commit"] == OTHER_ID
 
 
 # -- the records a run start writes ---------------------------------------------------------------------

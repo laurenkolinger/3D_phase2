@@ -85,45 +85,84 @@ def running_step(run_dir: str) -> str | None:
     return None
 
 
-# Keys of the `code` block that the launcher writes as blocks of their own (the module's and the
-# desktop repository's full code state) and the list of earlier starts; flat_code leaves them out.
-CODE_NESTED_KEYS = ("module", "platform", "earlier")
+# The `code` block of project.json is shared with the desktop's launcher, which writes it first:
+# repository, branch, commit, dirty, module_version, desktop_commit and siblings of its own. The
+# module adds what is missing and never removes or overwrites a key it did not write.
+CODE_COMPARED_KEYS = ("branch", "commit", "dirty")
 CODE_DESKTOP_KEY = "desktop_commit"
+# The module's own readings at a run start that differed from the values the block already held
+# (the folder moved between the launcher's reading and the module's): a list, one entry per start.
+CODE_MODULE_READINGS_KEY = "module_readings_that_differ"
+# A `code` value that was not a block when the module found it, kept as it was.
+CODE_FOREIGN_VALUE_KEY = "value_found_that_is_not_a_block"
+CODE_READ_AT_KEY = "read_at"
 
 
-def flat_code(block) -> dict:
-    """The flat keys of a project.json `code` block (repository, branch, commit, dirty, ...), without the nested ones."""
-    if not isinstance(block, dict):
-        return {}
-    return {key: value for key, value in block.items() if key not in CODE_NESTED_KEYS}
+def _values_to_compare(block: dict) -> dict:
+    """The values a start's reading is compared with: the block's flat keys, else its old nested `module` block."""
+    if any(key in block for key in CODE_COMPARED_KEYS):
+        return block
+    nested = block.get("module")
+    return nested if isinstance(nested, dict) else {}
 
 
-def merge_code(existing, code: dict) -> dict:
-    """The `code` block of project.json after a start: this start's reading over what was there.
+def merge_code(existing, code) -> dict:
+    """The `code` block of project.json after a start: what was there, plus what this start adds.
 
     Parameters:
-        existing: the block already in project.json (the launcher may have
-            written `module` and `platform` blocks into it), or anything else.
-        code: this start's flat reading (code_record.block).
+        existing: the block already in project.json (the launcher's flat
+            block, the older shape with nested `module` and `platform`
+            blocks, nothing, or anything else).
+        code: this start's own reading (code_record.block).
 
     Returns:
-        The merged block. The launcher's nested blocks are kept. An earlier
-        start's flat reading with another commit is appended to `earlier`,
-        so a run relaunched on newer code names both. `desktop_commit` is
-        taken from the launcher's `platform.commit` when this start carries
-        none.
+        The block to write. Every key already there keeps its value. Keys
+        of this start's reading that were missing are added, and
+        `desktop_commit` is taken from an old nested `platform.commit` when
+        nothing else gives it. When this start read another branch, commit
+        or unsaved state than the block holds, the block's values stay and
+        the reading is appended to CODE_MODULE_READINGS_KEY with
+        `differs_in`, `launcher_read_at` (when the block's values were
+        read) and `module_read_at` (when this start read). A value that is
+        not a block is kept under CODE_FOREIGN_VALUE_KEY. Never raises.
     """
-    block = dict(existing) if isinstance(existing, dict) else {}
-    before = flat_code(block)
-    if before.get("commit") and before.get("commit") != code.get("commit"):
-        block["earlier"] = list(block.get("earlier") or []) + [before]
-    for key in before:
-        del block[key]
-    block.update(code)
+    code = dict(code) if isinstance(code, dict) else {}
+    if isinstance(existing, dict):
+        block = dict(existing)
+    else:
+        block = {} if existing is None else {CODE_FOREIGN_VALUE_KEY: existing}
+    held = _values_to_compare(block)
+    differs_in = [key for key in CODE_COMPARED_KEYS if key in held and key in code and held[key] != code[key]]
+    for key, value in code.items():
+        block.setdefault(key, value)
     platform = block.get("platform")
     if CODE_DESKTOP_KEY not in block and isinstance(platform, dict) and platform.get("commit"):
         block[CODE_DESKTOP_KEY] = platform["commit"]
+    if differs_in:
+        reading = {key: value for key, value in code.items() if key != CODE_READ_AT_KEY}
+        reading.update(differs_in=differs_in, launcher_read_at=held.get(CODE_READ_AT_KEY),
+                       module_read_at=code.get(CODE_READ_AT_KEY))
+        earlier = block.get(CODE_MODULE_READINGS_KEY)
+        block[CODE_MODULE_READINGS_KEY] = (list(earlier) if isinstance(earlier, list) else []) + [reading]
     return block
+
+
+def running_code(reading, merged) -> dict:
+    """This start's own reading, for the records only the module writes (the plan, the settings file).
+
+    Parameters:
+        reading: this start's own reading (code_record.block).
+        merged: the `code` block of project.json after merge_code.
+
+    Returns:
+        The reading, with `desktop_commit` taken from the merged block when
+        the reading carries none. These records name the code that is
+        running, whatever an earlier reading in project.json says.
+    """
+    own = dict(reading) if isinstance(reading, dict) else {}
+    if CODE_DESKTOP_KEY not in own and isinstance(merged, dict) and merged.get(CODE_DESKTOP_KEY):
+        own[CODE_DESKTOP_KEY] = merged[CODE_DESKTOP_KEY]
+    return own
 
 
 def update_project_json(run_dir: str, steps=None, access=None, code=None, **changes) -> dict:

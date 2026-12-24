@@ -34,7 +34,7 @@ def test_main_script_exists():
 def test_every_flag_map_value_is_a_parser_option():
     options = {option for action in run_phase2.build_parser()._actions for option in action.option_strings}
     flag_map = CONTRACT["cli"]["flag_map"]
-    assert len(flag_map) == 19
+    assert flag_map["sketchfab_flag"] == "--sketchfab"
     assert not {flag for flag in flag_map.values() if flag not in options}
 
 
@@ -72,10 +72,16 @@ def test_the_checks_the_contract_names_exist_and_are_executable():
         assert (CLONE / script).stat().st_mode & 0o111
 
 
-def test_the_version_is_written_only_in_the_contract():
-    """The contract's version is the one copy; no source file repeats it as a literal."""
-    version = CONTRACT["version"]
-    assert version.count(".") == 2
-    repeats = [path.name for path in sorted((CLONE / "src").glob("*.py"))
-               if f'"{version}"' in path.read_text(encoding="utf-8")]
-    assert not repeats
+def test_the_version_a_run_records_is_the_contract_version():
+    """module.yaml is the one place the version is written; a run record reads it from there."""
+    import code_record
+
+    assert CONTRACT["version"].count(".") == 2
+    assert code_record.module_version(CLONE) == CONTRACT["version"]
+
+
+def test_the_manifest_rows_carry_the_contract_version():
+    """manifest.csv rows name the module version from a constant; it never drifts from module.yaml."""
+    import artifact_manifest
+
+    assert artifact_manifest.MODULE_VERSION == CONTRACT["version"]

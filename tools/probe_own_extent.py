@@ -274,7 +274,7 @@ def launch_under_metashape(plan: dict, out: Path) -> int:
     cmd = [metashape, "-r", str(Path(__file__).resolve()), "-platform", "offscreen",
           "--metashape-plan", str(plan_path)]
     print("Running: " + " ".join(cmd))
-    completed = subprocess.run(cmd, env=env, cwd=str(SRC_DIR))
+    completed = subprocess.run(cmd, env=env, cwd=str(SRC_DIR), stdin=subprocess.DEVNULL)
     return completed.returncode
 
 

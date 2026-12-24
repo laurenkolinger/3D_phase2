@@ -124,7 +124,7 @@ def diver_altitude_from_step2_report(readable_id: str, snapshots_root: Path = SN
     if not pdf_path.is_file():
         return flyover3d_path.DEFAULT_DIVER_ALTITUDE_M, f"no step2 report at {pdf_path}; {default_note_suffix}"
     try:
-        done = run([pdftotext, "-layout", str(pdf_path), "-"], capture_output=True, text=True,
+        done = run([pdftotext, "-layout", str(pdf_path), "-"], capture_output=True, text=True, stdin=subprocess.DEVNULL,
                   timeout=PDFTOTEXT_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as exc:
         return (flyover3d_path.DEFAULT_DIVER_ALTITUDE_M,
@@ -235,7 +235,8 @@ def process_survey(row: dict, output_root_path: Path, blender: str, interpreter:
         env = dict(os.environ)
         outer_timeout = timeout_s + OUTER_TIMEOUT_MARGIN_S
         try:
-            done = run(command, capture_output=True, text=True, env=env, timeout=outer_timeout)
+            done = run(command, capture_output=True, text=True, env=env, timeout=outer_timeout,
+                       stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired as exc:
             raise ToolRefusal(f"{readable_id}: flyover.py did not finish within {outer_timeout:.0f} "
                               f"seconds") from exc

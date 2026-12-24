@@ -218,9 +218,11 @@ def make_copy(source: Path, stage: Path, floor: int, estimate: int) -> Path:
     target = stage / f"test_{datetime.now(AST).strftime(STAMP)}" / source.name
     target.mkdir(parents=True)
     for entry in _copy_entries(source, psx):
-        subprocess.run(["cp", "-a", "--", str(entry), str(target / entry.name)], check=True)
+        subprocess.run(["cp", "-a", "--", str(entry), str(target / entry.name)], check=True,
+                       stdin=subprocess.DEVNULL)
     if (source / FRAMES).is_dir():
-        subprocess.run(["cp", "-al", "--", str(source / FRAMES), str(target / FRAMES)], check=True)
+        subprocess.run(["cp", "-al", "--", str(source / FRAMES), str(target / FRAMES)], check=True,
+                       stdin=subprocess.DEVNULL)
     lock = locations.metashape_lock(target / psx.name)
     if os.path.lexists(lock):
         lock.unlink()
@@ -355,7 +357,7 @@ def main(argv=None) -> int:
     cmd += ["--force"] if args.force else []
     cmd += [] if args.gpu else ["--cpu-only"]
     print("Running: " + " ".join(cmd), flush=True)
-    code = subprocess.run(cmd, check=False).returncode
+    code = subprocess.run(cmd, check=False, stdin=subprocess.DEVNULL).returncode
     after = inode_record(frames) if frames.is_dir() else []
     changed, relinked = frame_changes(before, after)
     line, over = psx_report(locations.output_folder(copy), cap_gb)

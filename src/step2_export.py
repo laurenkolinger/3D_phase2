@@ -356,7 +356,8 @@ def assigned_card_buses(visible: str, run=None) -> list:
     entries = [entry.strip() for entry in visible.split(",") if entry.strip()]
     run = run if run is not None else subprocess.run
     try:
-        done = run(list(CARD_BUS_QUERY), capture_output=True, text=True, timeout=CARD_BUS_TIMEOUT_S, check=False)
+        done = run(list(CARD_BUS_QUERY), capture_output=True, text=True, timeout=CARD_BUS_TIMEOUT_S, check=False,
+                   stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
         raise Refused(f"nvidia-smi could not be asked for the cards' PCI bus ({exc})") from exc
     if done.returncode != 0:
@@ -947,7 +948,8 @@ class Exporter:
             command += ["--ortho", ortho["path"]]
         started = now_s()
         try:
-            done = subprocess.run(command, capture_output=True, text=True, timeout=settings["timeout_s"])
+            done = subprocess.run(command, capture_output=True, text=True, timeout=settings["timeout_s"],
+                                  stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired as exc:
             raise ChunkFailed(f"colour correction of {readable_id} did not finish within "
                               f"{settings['timeout_s']} seconds ({interpreter})") from exc
@@ -1286,8 +1288,8 @@ class Exporter:
             command += ["--ortho", ortho["path"]]
         started = now_s()
         try:
-            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                    start_new_session=True)
+            proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, start_new_session=True)
         except OSError as exc:
             return {"path": None, "files": {},
                     "note": f"the flyover video of {readable_id} could not be started ({interpreter}): {exc}"}

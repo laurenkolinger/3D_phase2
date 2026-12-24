@@ -603,7 +603,8 @@ def tool_commit() -> str:
     """The short commit of this clone, so tone.json says which code made it ("unknown" when git cannot say)."""
     try:
         done = subprocess.run(["git", "-C", str(SRC.parent), "rev-parse", "--short", "HEAD"],
-                              capture_output=True, text=True, timeout=30, check=False)
+                              capture_output=True, text=True, timeout=30, check=False,
+                              stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return "unknown"
     return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else "unknown"

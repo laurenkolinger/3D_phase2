@@ -191,7 +191,8 @@ def fetch_model_folder_from_shelf(host: str, remote_output: str, readable_id: st
     command = ["rsync", "-a", "--partial", "-e", ssh_command, f"{ssh_user}@{host}:{remote_path}",
               str(temp_dest) + os.sep]
     try:
-        done = run(command, capture_output=True, text=True, timeout=SHELF_FETCH_TIMEOUT_S)
+        done = run(command, capture_output=True, text=True, timeout=SHELF_FETCH_TIMEOUT_S,
+                   stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
         raise ToolRefusal(f"{readable_id}: fetching {remote_path} from {host} could not be started: {exc}") from exc
     if done.returncode != 0:
@@ -498,7 +499,8 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
                   "--result-json", str(result_path)]
         log(f"running Metashape (gpu_mask 0, set by sketchfab_copy.py itself) on {readable_id}")
         try:
-            done = run(command, capture_output=True, text=True, env=env, timeout=timeout_s)
+            done = run(command, capture_output=True, text=True, env=env, timeout=timeout_s,
+                       stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired as exc:
             raise ToolRefusal(f"{readable_id}: Metashape did not finish within {timeout_s:.0f} seconds") from exc
         # Review D6: redact the token from Metashape's own console output before any of it is

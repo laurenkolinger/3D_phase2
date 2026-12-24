@@ -843,8 +843,8 @@ def _run_blender_render(blender: str, obj_path: str, frames_dir: str, width: int
         command = [nice_bin, "-n", str(nice)] + command
     env = dict(os.environ, **BLENDER_SUBPROCESS_ENV_OVERRIDES)
     try:
-        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                start_new_session=True, env=env)
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, start_new_session=True, env=env)
     except OSError as exc:
         raise FlyoverError(f"blender ({blender}) could not be started: {exc}") from exc
     try:

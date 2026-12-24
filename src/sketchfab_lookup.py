@@ -538,7 +538,7 @@ def rebuild_zip_with_reencoded_texture(zip_path: str, output_zip_path: str, *, i
                 with open(src_jpg, "wb") as handle:
                     handle.write(archive.read(jpeg_name))
                 command = [interpreter, script_path, src_jpg, dst_jpg]
-                done = run(command, capture_output=True, text=True)
+                done = run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL)
                 if done.returncode != 0:
                     raise SketchfabCopyError(f"re-encoding {jpeg_name} failed: "
                                              f"{(done.stderr or '').strip() or f'exit {done.returncode}'}")

@@ -87,6 +87,13 @@ def real(tmp_path, monkeypatch):
 
 # -- the sentences and the patch reader -------------------------------------------------------------
 
+def test_the_sentence_for_an_unread_history_says_what_happened_and_what_to_do():
+    assert sketchfab_key.UNREAD_SENTENCE == (
+        "VOYAGER 2 could not read this repository's history to make sure the saved Sketchfab key is not "
+        "public, so nothing was published. Run VOYAGER 2 from its folder in VICARIUS Drive, which holds the "
+        "full history, then start again.")
+
+
 def test_the_two_sentences_are_the_ones_a_person_is_shown():
     assert sketchfab_key.MISSING_SENTENCE == ("No Sketchfab key is saved. Open the Keyring window, import the "
                                               "key, then start again.")
@@ -134,19 +141,90 @@ def test_a_blank_key_is_a_missing_key(history_repo, blank):
     assert str(stop.value) == sketchfab_key.MISSING_SENTENCE
 
 
-def test_a_folder_with_no_git_history_skips_the_comparison_silently(tmp_path, capfd):
+def refused_unread(key, repo) -> None:
+    """The key is refused with the sentence for a history that could not be read."""
+    with pytest.raises(sketchfab_key.KeyStop) as stop:
+        sketchfab_key.usable(key, repo)
+    assert str(stop.value) == sketchfab_key.UNREAD_SENTENCE
+
+
+def test_a_folder_with_no_git_history_refuses_the_key(tmp_path, capfd):
+    """A frozen copy of the code, a missing folder: nothing proves the key is not public."""
     plain = tmp_path / "frozen_copy"
     plain.mkdir()
-    assert sketchfab_key.history_values(plain) is None
-    assert sketchfab_key.history_values(tmp_path / "missing") is None
-    assert sketchfab_key.usable(OLD_VALUE, plain) == OLD_VALUE
+    for folder in (plain, tmp_path / "missing"):
+        with pytest.raises(sketchfab_key.HistoryUnread):
+            sketchfab_key.history_values(folder)
+        refused_unread(OLD_VALUE, folder)
+        refused_unread(FRESH_VALUE, folder)
     out, err = capfd.readouterr()
     assert out == "" and err == ""
 
 
-def test_a_missing_git_program_skips_the_comparison(history_repo, monkeypatch):
+def test_a_missing_git_program_refuses_the_key(history_repo, monkeypatch):
     monkeypatch.setattr(sketchfab_key.shutil, "which", lambda _name: None)
-    assert sketchfab_key.usable(OLD_VALUE, history_repo) == OLD_VALUE
+    refused_unread(OLD_VALUE, history_repo)
+    refused_unread(FRESH_VALUE, history_repo)
+
+
+def test_a_repository_with_no_commit_refuses_the_key(tmp_path):
+    empty = tmp_path / "empty_repo"
+    empty.mkdir()
+    git(empty, "init", "-q")
+    refused_unread(FRESH_VALUE, empty)
+
+
+def test_a_shallow_copy_refuses_the_key(history_repo, tmp_path):
+    """A clone cut to its newest commit no longer holds the commit that showed the key."""
+    shallow = tmp_path / "shallow"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", history_repo.as_uri(), str(shallow)], check=True,
+                   stdin=subprocess.DEVNULL, capture_output=True)
+    assert git(shallow, "rev-parse", "--is-shallow-repository").strip() == "true"
+    refused_unread(OLD_VALUE, shallow)
+    refused_unread(FRESH_VALUE, shallow)
+
+
+@pytest.mark.parametrize("failure", [subprocess.TimeoutExpired("git", 20), OSError("git cannot start")])
+def test_git_running_past_its_limit_or_failing_to_start_refuses_the_key(history_repo, monkeypatch, failure):
+    def fail(*_args, **_kwargs):
+        raise failure
+    monkeypatch.setattr(sketchfab_key.subprocess, "run", fail)
+    refused_unread(FRESH_VALUE, history_repo)
+
+
+def test_git_exiting_with_an_error_refuses_the_key(history_repo, monkeypatch):
+    monkeypatch.setattr(sketchfab_key.subprocess, "run",
+                        lambda command, **_kwargs: subprocess.CompletedProcess(command, 128, b"", b"fatal"))
+    refused_unread(FRESH_VALUE, history_repo)
+
+
+def test_a_readable_history_with_no_key_line_lets_a_key_through(tmp_path):
+    """Refusing is for a history that cannot be read, never for one that was read and holds no key."""
+    clean = tmp_path / "clean_repo"
+    clean.mkdir()
+    git(clean, "init", "-q")
+    (clean / "settings.yaml").write_text("max_faces: 1000000\n", encoding="utf-8")
+    git(clean, "add", "settings.yaml")
+    git(clean, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "settings")
+    assert sketchfab_key.history_values(clean) == set()
+    assert sketchfab_key.usable(FRESH_VALUE, clean) == FRESH_VALUE
+
+
+def test_a_run_told_on_stops_before_the_lock_when_the_history_cannot_be_read(real, monkeypatch, tmp_path, capsys):
+    """Exit 6 and the one sentence, with a fresh key saved: nothing proves it is not public."""
+    frozen = tmp_path / "frozen_copy"
+    frozen.mkdir()
+    monkeypatch.setattr(sketchfab_key, "MODULE_ROOT", frozen)
+    stand_in_keyring(monkeypatch, {ENTRY: FRESH_VALUE})
+
+    code = fake_project.run_real(real, "--sketchfab", "on")
+
+    out, err = capsys.readouterr()
+    assert code == run_phase2.EXIT_SKETCHFAB_KEY == 6
+    assert out.strip().splitlines()[-1] == sketchfab_key.UNREAD_SENTENCE == err.strip().splitlines()[-1]
+    assert not list(real.source.parent.rglob(".processing.lock")) and not real.output.exists()
+    assert not (real.run_dir / run_phase2.PLAN_NAME).exists()
+    assert FRESH_VALUE not in out + err
 
 
 def test_the_comparison_stores_nothing(history_repo):

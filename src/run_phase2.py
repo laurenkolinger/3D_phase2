@@ -777,10 +777,7 @@ class Run:
             access={"initials": self.initials, "action": "start",
                     "purpose": self.args.purpose or f"Voyager 2 {self.run_id}"})
         self.code = run_state.flat_code(written.get("code"))
-        self.say(f"VOYAGER 2 code: {self.code.get('repository')} {self.code.get('branch')} "
-                 f"{self.code.get('commit')}, unsaved changes {self.code.get('dirty')}, "
-                 f"module version {self.code.get('module_version')}"
-                 + (f"; not fully read: {self.code['error']}" if self.code.get("error") else ""))
+        self.say(f"VOYAGER 2 {code_record.sentence(self.code)}")
         self.output.mkdir(exist_ok=True)
         for note in self.run_notes:
             self.say(f"VOYAGER 2: {note}")

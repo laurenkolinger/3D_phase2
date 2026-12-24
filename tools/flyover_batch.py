@@ -54,8 +54,10 @@ TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 sys.path.insert(0, str(TOOLS))
 
+import code_record  # noqa: E402
 import flyover  # noqa: E402
 import flyover3d_path  # noqa: E402
+import locations  # noqa: E402
 import params as params_mod  # noqa: E402
 import registry_client  # noqa: E402
 import sketchfab_publish  # noqa: E402 (resolve_model_folder, reused, never reimplemented)
@@ -198,6 +200,7 @@ def process_survey(row: dict, output_root_path: Path, blender: str, interpreter:
         with open(log_path, "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
 
+    log(code_record.sentence(code_record.block(drive_root=locations.vicarius_root().parent)))
     try:
         if mp4_path.is_file() and mp4_path.stat().st_size > 0 and not force:
             record.update(status="skipped", path=str(mp4_path),

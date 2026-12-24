@@ -100,6 +100,13 @@ def desktop_reader(drive_root):
     return module.code_state
 
 
+def sentence(record: dict) -> str:
+    """One log line naming the code of a run record's `code` block."""
+    text = (f"code: {record.get('repository')} {record.get('branch')} {record.get('commit')}, "
+            f"unsaved changes {record.get('dirty')}, module version {record.get('module_version')}")
+    return text + (f"; not fully read: {record['error']}" if record.get("error") else "")
+
+
 def block(folder: Path = MODULE_ROOT, drive_root=None, environ=None) -> dict:
     """The `code` block of a run record, read when the run starts.
 

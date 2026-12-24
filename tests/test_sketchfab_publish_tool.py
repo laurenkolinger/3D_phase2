@@ -991,6 +991,10 @@ def test_dry_run_never_reads_the_keyring_and_never_writes_a_registry_fact(tmp_pa
 
     assert record["status"] == "dry_run"
     assert registry_client.fact_value(READABLE_ID, "sketchfab_url") is None
+    # The tool's own run record names the code that made it, and its log says so in one line.
+    plan = json.loads((tmp_path / "out" / READABLE_ID / sp.PLAN_NAME).read_text(encoding="utf-8"))
+    assert {"repository", "branch", "commit", "dirty", "module_version"} <= set(plan["code"])
+    assert "LO: code: " in (tmp_path / "out" / READABLE_ID / sp.LOG_NAME).read_text(encoding="utf-8")
 
 
 def test_metashape_exiting_without_a_result_file_is_a_failure(tmp_path, monkeypatch):

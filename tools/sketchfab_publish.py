@@ -69,6 +69,7 @@ from typing import Optional
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
+import code_record  # noqa: E402
 import flyover  # noqa: E402
 import locations  # noqa: E402
 import params as params_mod  # noqa: E402
@@ -478,7 +479,9 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
         title, description = title_and_description(row, readable_id, settings, site_names)
         plan = {"readable_id": readable_id, "obj_path": str(obj_path), "output_folder": str(out),
                "settings": settings, "publish": publish, "title": title, "description": description,
-               "tags": settings["tags"]}
+               "tags": settings["tags"],
+               "code": code_record.block(drive_root=locations.vicarius_root().parent)}
+        log(code_record.sentence(plan["code"]))
         plan_path, result_path = out / PLAN_NAME, out / RESULT_NAME
         plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
         # Review D3: an earlier run's result file must never be mistaken for this one's; without

@@ -114,6 +114,13 @@ def test_a_broken_desktop_reader_falls_back_to_reading_git_directly(repo, tmp_pa
     assert block["commit"] == git(repo, "rev-parse", "HEAD") and "error" not in block
 
 
+def test_sentence_names_the_code_and_any_reading_error():
+    line = code_record.sentence({"repository": "r", "branch": "main", "commit": FULL_ID, "dirty": False,
+                                 "module_version": "1.1.0"})
+    assert line == f"code: r main {FULL_ID}, unsaved changes False, module version 1.1.0"
+    assert code_record.sentence({"error": "git is broken"}).endswith("; not fully read: git is broken")
+
+
 # -- joining the launcher's block ------------------------------------------------------------------------
 
 def test_merge_keeps_the_launchers_blocks_and_takes_the_desktop_commit_from_them():

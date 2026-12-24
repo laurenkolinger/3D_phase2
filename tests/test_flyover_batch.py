@@ -402,6 +402,7 @@ def test_a_log_file_is_written_signed_lo(tmp_path):
     log_text = (tmp_path / "out" / READABLE_ID / fbatch.LOG_NAME).read_text(encoding="utf-8")
     assert "LO:" in log_text
     assert "rendered" in log_text
+    assert "LO: code: " in log_text and "module version" in log_text   # which code rendered it
 
 
 # -- build_parser / main --------------------------------------------------------------------------

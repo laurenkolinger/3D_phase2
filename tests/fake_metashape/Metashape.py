@@ -502,6 +502,37 @@ class _Model:
         return _Image.fromstring(raw, width, height, channel_layout, "U16" if full_scale > 255 else "U8")
 
 
+class _MetaData:
+    """Metashape.MetaData over a chunk's spec: keys(), item read and write; not a dict (no .get).
+
+    A key never written reads None. A write stores text, as Metashape does, under
+    the spec's "meta" mapping, so a saved document keeps it; a chunk never
+    written to carries no "meta" in its spec.
+    """
+
+    def __init__(self, spec: dict):
+        self._spec = spec
+
+    def keys(self):
+        return list((self._spec.get("meta") or {}).keys())
+
+    def __getitem__(self, key):
+        return (self._spec.get("meta") or {}).get(key)
+
+    def __setitem__(self, key, value):
+        self._spec.setdefault("meta", {})[key] = str(value)
+
+
+class _Photo:
+    """A camera's photo: its path, and copy(), the only way a changed path is saved (as in Metashape)."""
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def copy(self):
+        return _Photo(self.path)
+
+
 class Chunk:
     """One timepoint."""
 
@@ -515,7 +546,8 @@ class Chunk:
         if spec.get("faces"):
             self.model = _Model(spec, label=self.label, chunk=self)
             self.models.append(self.model)
-        self.cameras = [_Obj(photo=_Obj(path=p)) for p in spec.get("cameras", [])]
+        self.cameras = [_Obj(photo=_Photo(p)) for p in spec.get("cameras", [])]
+        self.meta = _MetaData(spec)
         self.markers = [_Obj(label=m["label"], position=Vector(m["position"]) if m.get("position") else None)
                         for m in spec.get("markers", [])]
         by_label = {m.label: m for m in self.markers}
@@ -794,10 +826,17 @@ class Document:
             _take_lock(path)
         self.chunks = [Chunk(spec, self) for spec in self.data["chunks"]]
 
-    def save(self, path=None):
+    def append(self, document, chunks=None):
+        """Append copies of another document's chunks (all, or those given) to this one."""
+        for chunk in (chunks if chunks is not None else document.chunks):
+            spec = json.loads(json.dumps(chunk.spec))
+            self.chunks.append(Chunk(spec, self))
+
+    def save(self, path=None, chunks=None):
+        """Save the document (or, with `chunks`, only those chunks) to its path or to `path`."""
         _record("save", os.path.basename(path or self.path))
         target = path or self.path
-        self.data["chunks"] = [c.spec for c in self.chunks]
+        self.data["chunks"] = [c.spec for c in (chunks if chunks is not None else self.chunks)]
         with open(target, "w", encoding="utf-8") as handle:
             json.dump(self.data, handle)
         files = os.path.splitext(target)[0] + ".files"

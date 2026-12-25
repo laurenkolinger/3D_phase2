@@ -480,6 +480,19 @@ def test_layout2_low_model_built_without_publishing(monkeypatch):
     assert seen["publish"] is False and seen["settings"]["enabled"] is True
 
 
+def test_layout2_excluded_season_still_gets_no_low_model(monkeypatch):
+    """The two seasons kept off Sketchfab by ruling get no low model on the new places either."""
+    import step2_export
+    monkeypatch.setattr(step2_export.sketchfab_copy, "run_sketchfab_copy",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("built an excluded season")))
+    settings = {"enabled": False, "tags": [], "max_faces": 1, "texture_size_px": 1, "description_template": None}
+    exporter = step2_export.Exporter(object(), {"output_folder": "/x", "ids": [SID], "run_kind": "driver",
+                                                "low_model_only": True,
+                                                "params": {"min_free_disk_gb": 0, "sketchfab": settings}})
+    record = exporter.step_sketchfab(SID, {"path": "/x/m.obj"}, {})
+    assert record["published"] is False and "skipped" in record["note"]
+
+
 def test_layout1_run_unchanged(tmp_path, monkeypatch):
     """A run on the old places names nothing of the new: no layout keys in its plan, sketchfab as sent."""
     world = fake_project.make_world(tmp_path, monkeypatch, real=True)

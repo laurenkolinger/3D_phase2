@@ -1,29 +1,40 @@
 #!/usr/bin/env python3
 """
 Module: tools/project_open_check.py
-Purpose: Answer one question about a Metashape project: would it open with
-    every photo found? The project's own files are read, never Metashape:
-    the .psx names its bundle (<name>.files/project.zip), project.zip lists
-    the chunks, each chunk.zip carries the chunk's label, metadata, cameras
-    and frames, and each frame.zip carries every camera's stored photo path
-    (relative to the folder holding that frame.zip) and the chunk's model.
-    Every camera of every chunk is checked, not a sample. A photo counts as
-    found only when its path stays inside the project folder (the folder
-    holding the .psx) and names a file there, so the answer is the same
-    whether the folder is read on this disk or from a listing of a copy on
-    the storage server (--listing). A chunk's role comes from the shared
-    season helper psx_seasons.chunk_role: a reference chunk (an earlier
-    season appended for alignment, whose photos stay on the finished store)
-    is read and counted but does not decide the answer, as in Voyager 2's
-    save check. Nothing is written: every file is opened for reading only.
+Purpose: Answer, from a Metashape project's own files and never from
+    Metashape, whether every stored photo path names a photo inside the
+    project folder (the folder holding the .psx, beside which the project's
+    frames sit) and every season chunk has its model. The .psx names its
+    bundle (<name>.files/project.zip), project.zip lists the chunks, each
+    chunk.zip carries the chunk's label, metadata, cameras and frames, and
+    each frame.zip carries every camera's stored photo path (relative to the
+    folder holding that frame.zip) and the chunk's model. Every camera of
+    every chunk is checked, not a sample. One rule decides "found" in both
+    modes: the photo's path stays inside the project folder and names a
+    regular file of more than 0 bytes reached through no link, with names
+    compared after Unicode normalisation (NFC); on the disk the folder is
+    walked without following links, and a listing (--listing) is the output
+    of find -type f -printf '%s\t%P\n' run on the folder, so both modes give
+    the same answer for the same folder. A camera without a photo path, or
+    missing from its frame file, is not found. A chunk's role comes only from
+    the shared season helper psx_seasons.chunk_role: a reference chunk (an
+    earlier season appended for alignment, whose photos stay on the finished
+    store) is counted but does not decide the answer, as in Voyager 2's save
+    check, unless the caller names it as an own season (--own). Whether
+    Metashape accepts the pixels is not checked here. Nothing is written:
+    every file is opened for reading only.
 Inputs: --psx <file> (the project), --json (print the report as JSON),
-    --listing <file> (optional: one path per line, relative to the project
-    folder, checked instead of the disk for the photos; the project's own
-    files and its models are read from the disk in both modes).
+    --listing <file> (optional: the folder's files in the shape above,
+    checked instead of the disk for the photos; the project's own files and
+    its models are read from the disk in both modes), --own <label>
+    (optional, repeatable: the project's own seasons, as the caller expects
+    them; any other own chunk, a named chunk marked as a reference, or a
+    named chunk not in the project fails the check).
 Outputs: the report on standard output. Exit 0 when every photo of every
-    chunk whose role is not "reference" is found and each such chunk has its
-    model; 1 when one is not; 2 when the question cannot be answered (a bad
-    argument, a project file or listing that cannot be read).
+    judged chunk is found and each judged chunk has its model; 1 when one is
+    not, when no season chunk decides the answer, or when the roles differ
+    from --own; 2 when the question cannot be answered (a bad argument, a
+    project file or listing that cannot be read).
 """
 from __future__ import annotations
 
@@ -31,12 +42,15 @@ import argparse
 import json
 import os
 import posixpath
+import re
+import stat
 import sys
+import unicodedata
 import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from xml.etree import ElementTree
 
 DEFAULT_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
@@ -51,7 +65,11 @@ MAX_LISTING_BYTES = 1024 * 1024 * 1024  # a listing of a few million frames stil
 MAX_LISTED_PROBLEMS = 20                # problems named per chunk; the counts are always complete
 EXIT_OPENS, EXIT_NOT_FOUND, EXIT_REFUSED = 0, 1, 2
 FOUND, MISSING, OUTSIDE = "found", "missing", "outside"
+NO_PHOTO, NOT_IN_FRAME = "no photo", "not in frame file"
 PARENT_PART = ".."
+UNICODE_FORM = "NFC"                    # names on both sides are compared in this normal form
+LISTING_LINE = re.compile(r"(?P<size>[0-9]+)\t(?P<path>.+)")   # find -type f -printf '%s\t%P\n'
+MIN_MODEL_BYTES = 23                    # an empty zip is 22 bytes; a model archive holds at least one member
 
 
 class OpenCheckError(ValueError):
@@ -111,6 +129,7 @@ class Camera:
     camera_id: str
     stored: Optional[str]
     photo: Optional[Photo] = None
+    in_frame: bool = True
 
 
 @dataclass
@@ -288,7 +307,7 @@ def _read_chunk(key: str, chunk_zip: Path) -> Chunk:
         chunk.frames.append(frame)
         chunk.cameras.extend(_frame_cameras(frame, labels))
     seen = {camera.camera_id for camera in chunk.cameras}
-    chunk.cameras.extend(Camera(label=label, frame=None, camera_id=cid, stored=None)
+    chunk.cameras.extend(Camera(label=label, frame=None, camera_id=cid, stored=None, in_frame=False)
                          for cid, label in labels.items() if cid not in seen)
     return chunk
 
@@ -324,114 +343,231 @@ def chunk_role(chunk: Chunk) -> str:
         raise OpenCheckError(str(exc)) from exc
 
 
-def _has_model(chunk: Chunk) -> bool:
-    """True when a frame document of the chunk names a model file that is on the disk inside its frame folder."""
+def no_link_below(path: str, folder: str) -> bool:
+    """True when no part of `path` below `folder` is a link (both normalised, `path` inside `folder`)."""
+    parts = os.path.relpath(path, folder).split(os.sep)
+    here = folder
+    for part in parts:
+        here = os.path.join(here, part)
+        if os.path.islink(here):
+            return False
+    return True
+
+
+def is_model_file(path: str, project_folder: Path) -> bool:
+    """True when `path` is a model archive: a regular file reached through no link, of plausible size, a readable zip.
+
+    Only the zip's end records are read: at least one member, members whose
+    sizes are not 0 in total and whose stored bytes fit in the file.
+    """
+    if not no_link_below(path, str(project_folder)):
+        return False
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size < MIN_MODEL_BYTES:
+            return False
+        with zipfile.ZipFile(path) as archive:
+            members = archive.infolist()
+    except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, ValueError):
+        return False
+    stored = sum(member.compress_size for member in members)
+    return bool(members) and sum(member.file_size for member in members) > 0 and stored <= info.st_size
+
+
+def _has_model(chunk: Chunk, project_folder: Path) -> bool:
+    """True when a frame document of the chunk names a model archive inside its frame folder."""
     for frame in chunk.frames:
         for stored in frame.models:
             resolved = resolve_stored(stored, frame.folder)
-            if is_within(resolved, str(frame.folder)) and os.path.isfile(resolved):
+            if is_within(resolved, str(frame.folder)) and is_model_file(resolved, project_folder):
                 return True
     return False
 
 
-def _chunk_report(project: Project, chunk: Chunk, exists: Callable[[str], bool]) -> dict:
-    """Every camera of one chunk counted as found, missing, outside the folder or without a photo."""
-    role = chunk_role(chunk)
-    counts = {FOUND: 0, MISSING: 0, OUTSIDE: 0}
-    no_photo, problems = 0, []
+def photo_found(name: str, files: Mapping[str, int]) -> bool:
+    """The one rule of both modes: `name` is a listed regular file of more than 0 bytes, compared in NFC."""
+    return files.get(unicodedata.normalize(UNICODE_FORM, name), 0) > 0
+
+
+def _camera_state(camera: Camera, project: Project, files: Mapping[str, int]) -> str:
+    """found, missing, outside, no photo or not in frame file, for one camera."""
+    if not camera.in_frame:
+        return NOT_IN_FRAME
+    if camera.photo is None:
+        return NO_PHOTO
+    name = tree_name(camera, project.folder)
+    if name is None:
+        return OUTSIDE
+    return FOUND if photo_found(name, files) else MISSING
+
+
+def _chunk_report(project: Project, chunk: Chunk, files: Mapping[str, int], judged: bool) -> dict:
+    """Every camera of one chunk counted by its state; the first problems named."""
+    counts = {FOUND: 0, MISSING: 0, OUTSIDE: 0, NO_PHOTO: 0, NOT_IN_FRAME: 0}
+    problems = []
     for camera in chunk.cameras:
-        if camera.photo is None:
-            no_photo += 1
-            continue
-        name = tree_name(camera, project.folder)
-        state = OUTSIDE if name is None else (FOUND if exists(name) else MISSING)
+        state = _camera_state(camera, project, files)
         counts[state] += 1
         if state != FOUND and len(problems) < MAX_LISTED_PROBLEMS:
             problems.append({"camera": camera.label, "stored": camera.stored, "state": state})
-    return {"key": chunk.key, "label": chunk.label, "role": role, "judged": role != psx_seasons.REFERENCE_ROLE,
-            "cameras": len(chunk.cameras), "photos": sum(counts.values()), "found": counts[FOUND],
-            "missing": counts[MISSING], "outside": counts[OUTSIDE], "no_photo": no_photo,
-            "has_model": _has_model(chunk), "problems": problems}
+    return {"key": chunk.key, "label": chunk.label, "role": chunk_role(chunk), "judged": judged,
+            "cameras": len(chunk.cameras), "photos": counts[FOUND] + counts[MISSING] + counts[OUTSIDE],
+            "found": counts[FOUND], "missing": counts[MISSING], "outside": counts[OUTSIDE],
+            "no_photo": counts[NO_PHOTO], "not_in_frame": counts[NOT_IN_FRAME],
+            "has_model": _has_model(chunk, project.folder), "problems": problems}
+
+
+def _not_found(chunk: dict) -> int:
+    """How many cameras of a chunk report do not find their photo, whatever the reason."""
+    return chunk["missing"] + chunk["outside"] + chunk["no_photo"] + chunk["not_in_frame"]
 
 
 def _totals(chunks: Sequence[dict]) -> dict:
     """The counts over every chunk, plus what the chunks that decide the answer lack."""
     totals = {key: sum(c[key] for c in chunks) for key in ("cameras", "photos", "found", "missing", "outside",
-                                                           "no_photo")}
+                                                           "no_photo", "not_in_frame")}
     judged = [c for c in chunks if c["judged"]]
-    totals.update(chunks=len(chunks), judged_chunks=len(judged),
-                  judged_missing=sum(c["missing"] + c["outside"] for c in judged),
+    totals.update(chunks=len(chunks), judged_chunks=len(judged), judged_missing=sum(_not_found(c) for c in judged),
                   chunks_without_model=sum(1 for c in judged if not c["has_model"]))
     return totals
 
 
-def _verdict(chunks: Sequence[dict]) -> Optional[str]:
-    """None when the project opens with every photo found; otherwise the sentences that say why not."""
-    if not chunks:
-        return "The project holds no chunk."
+def _chunk_reasons(chunk: dict) -> List[str]:
+    """Why one judged chunk does not pass, as sentences (empty when it passes)."""
     reasons = []
+    lost = chunk["missing"] + chunk["outside"]
+    absent = chunk["no_photo"] + chunk["not_in_frame"]
+    if chunk["photos"] == 0:
+        reasons.append(f"Chunk {chunk['label']} has no camera with a photo.")
+    elif lost:
+        first = next(p for p in chunk["problems"] if p["state"] in (MISSING, OUTSIDE))
+        reasons.append(f"Chunk {chunk['label']}: {lost} of {chunk['photos']} photos are not found "
+                       f"({chunk['missing']} missing, {chunk['outside']} outside the project folder; first "
+                       f"{first['camera']} at {first['stored']}).")
+    if absent:
+        first = next(p for p in chunk["problems"] if p["state"] in (NO_PHOTO, NOT_IN_FRAME))
+        reasons.append(f"Chunk {chunk['label']}: {absent} cameras without a photo ({chunk['no_photo']} with no "
+                       f"photo path, {chunk['not_in_frame']} missing from the frame file; first {first['camera']}).")
+    if not chunk["has_model"]:
+        reasons.append(f"Chunk {chunk['label']} has no model.")
+    return reasons
+
+
+def _role_reasons(chunks: Sequence[dict], own: Optional[Sequence[str]]) -> List[str]:
+    """Where the roles in the project differ from the own seasons the caller expects (none without --own)."""
+    if own is None:
+        return []
+    reasons, labels = [], {c["label"] for c in chunks}
+    for chunk in chunks:
+        reference = chunk["role"] == psx_seasons.REFERENCE_ROLE
+        if chunk["label"] in own and reference:
+            reasons.append(f"{chunk['label']}, named as an own season, is marked as a reference in the project.")
+        elif chunk["label"] not in own and not reference:
+            reasons.append(f"{chunk['label']} is an own season the caller did not name.")
+    reasons.extend(f"{label}, named as an own season, is not in the project." for label in own if label not in labels)
+    return reasons
+
+
+def _verdict(chunks: Sequence[dict], own: Optional[Sequence[str]]) -> Optional[str]:
+    """None when every judged chunk passes and the roles match; otherwise the sentences that say why not."""
+    reasons = _role_reasons(chunks, own)
+    if not any(c["judged"] for c in chunks):
+        reasons.append("The project holds no own season chunk: no season chunk decides the answer.")
     for chunk in (c for c in chunks if c["judged"]):
-        lost = chunk["missing"] + chunk["outside"]
-        if chunk["photos"] == 0:
-            reasons.append(f"Chunk {chunk['label']} has no camera with a photo.")
-        elif lost:
-            first = chunk["problems"][0]
-            reasons.append(f"Chunk {chunk['label']}: {lost} of {chunk['photos']} photos are not found "
-                           f"({chunk['missing']} missing, {chunk['outside']} outside the project folder; first "
-                           f"{first['camera']} at {first['stored']}).")
-        if not chunk["has_model"]:
-            reasons.append(f"Chunk {chunk['label']} has no model.")
+        reasons.extend(_chunk_reasons(chunk))
     return " ".join(reasons) or None
 
 
-def on_disk(folder: Path) -> Callable[[str], bool]:
-    """The disk's answer to "is this path, relative to `folder`, a file?" (a link to a file counts)."""
-    def exists(name: str) -> bool:
-        """True when <folder>/<name> is a file."""
-        return (folder / name).is_file()
-    return exists
+def disk_files(folder: Path) -> Dict[str, int]:
+    """{name in NFC: size} of every regular file below `folder`, walked without following links.
+
+    This is what find -type f -printf '%s\t%P\n' prints for the folder, so
+    the disk and a listing are read by one rule (photo_found).
+
+    Raises:
+        OpenCheckError: when a folder below cannot be read.
+    """
+    def refuse(exc: OSError) -> None:
+        """Turn a folder that cannot be read into a refusal naming it."""
+        raise OpenCheckError(f"The folder {exc.filename} could not be read: {exc.strerror or exc}.") from exc
+
+    files = {}
+    for here, _dirs, names in os.walk(folder, onerror=refuse, followlinks=False):
+        for name in names:
+            path = os.path.join(here, name)
+            try:
+                info = os.lstat(path)
+            except OSError as exc:
+                raise OpenCheckError(f"The file {path} could not be read: {exc.strerror or exc}.") from exc
+            if stat.S_ISREG(info.st_mode):
+                rel = os.path.relpath(path, folder).replace(os.sep, "/")
+                files[unicodedata.normalize(UNICODE_FORM, rel)] = info.st_size
+    return files
 
 
-def check_project(psx, listing: Optional[FrozenSet[str]] = None) -> dict:
+def _check_own(own) -> Optional[Tuple[str, ...]]:
+    """The own season labels as a tuple, None when not given; refused when one is not a label."""
+    if own is None:
+        return None
+    labels = tuple(own) if isinstance(own, (list, tuple, set, frozenset)) else None
+    if not labels or not all(isinstance(label, str) and label.strip() for label in labels):
+        raise OpenCheckError(f"The own seasons must be one or more chunk labels, got {own!r}.")
+    return labels
+
+
+def check_project(psx, listing: Optional[Mapping[str, int]] = None, own: Optional[Iterable[str]] = None) -> dict:
     """The open check of one project: every camera of every chunk, and each judged chunk's model.
 
     Parameters:
         psx: the project's .psx path.
-        listing: paths relative to the project folder to check the photos
-            against instead of the disk (read_listing), or None for the disk.
+        listing: {name: size} of the project folder's files (read_listing)
+            to check the photos against instead of the disk, or None.
+        own: the labels of the project's own seasons as the caller expects
+            them; None judges every chunk whose role is not "reference".
 
     Raises:
-        OpenCheckError: when the project's files cannot be read.
+        OpenCheckError: when the project's files or folder cannot be read, or `own` is not a list of labels.
     """
+    labels = _check_own(list(own) if own is not None and not isinstance(own, str) else own)
     project = read_project(psx)
-    exists = on_disk(project.folder) if listing is None else listing.__contains__
-    chunks = [_chunk_report(project, chunk, exists) for chunk in project.chunks]
-    reason = _verdict(chunks)
+    files = disk_files(project.folder) if listing is None else listing
+    chunks = []
+    for chunk in project.chunks:
+        judged = chunk.label in labels if labels is not None else chunk_role(chunk) != psx_seasons.REFERENCE_ROLE
+        chunks.append(_chunk_report(project, chunk, files, judged))
+    reason = _verdict(chunks, labels)
     return {"psx": str(project.psx), "mode": "disk" if listing is None else "listing", "ok": reason is None,
             "exit": EXIT_OPENS if reason is None else EXIT_NOT_FOUND,
+            "own": sorted(labels) if labels is not None else None,
             "reason": reason or "Every photo of the project's own chunks is found and each has its model.",
             "totals": _totals(chunks), "chunks": chunks}
 
 
-def _listing_name(line: str, number: int, path: Path) -> str:
-    """One listing line as a normalised path relative to the project folder; refused when it leaves it."""
-    if "\x00" in line:
-        raise OpenCheckError(f"Line {number} of the listing {path} holds a NUL character; line {number} is refused.")
-    if line.startswith("/"):
-        raise OpenCheckError(f"Line {number} of the listing {path} is an absolute path; a listing names files "
+def _listing_entry(line: str, number: int, path: Path) -> Tuple[str, int]:
+    """(name in NFC, size) of one listing line; refused when it is not in the documented shape or leaves its folder."""
+    match = LISTING_LINE.fullmatch(line)
+    if "\x00" in line or "\r" in line or match is None:
+        raise OpenCheckError(f"Line {number} of the listing {path} is not of the shape <size><tab><path>, as "
+                             f"find -type f -printf '%s\\t%P\\n' writes it (line {number}: {line!r}).")
+    name = match.group("path")
+    if name.startswith("/"):
+        raise OpenCheckError(f"Line {number} of the listing {path} names an absolute path; a listing names files "
                              f"relative to the project folder (line {number}).")
-    name = posixpath.normpath(line)
+    name = posixpath.normpath(name)
     if name in (".", PARENT_PART) or name.startswith(PARENT_PART + "/"):
         raise OpenCheckError(f"Line {number} of the listing {path} climbs out of the project folder "
                              f"(line {number}: {line!r}).")
-    return name
+    return unicodedata.normalize(UNICODE_FORM, name), int(match.group("size"))
 
 
-def read_listing(path) -> FrozenSet[str]:
-    """Every file a listing names, one path per line relative to the project folder; blank lines ignored.
+def read_listing(path) -> Dict[str, int]:
+    """{name in NFC: size} of a listing: find -type f -printf '%s\\t%P\\n' run on the project folder.
+
+    An empty file is an empty folder. Every line must have the shape
+    <size><tab><path relative to the folder>; only the last line ends the file.
 
     Raises:
-        OpenCheckError: for a missing, oversized or non UTF-8 file, or a line that leaves its folder.
+        OpenCheckError: for a missing, oversized or non UTF-8 file, or a line of any other shape.
     """
     listing = Path(str(path))
     data = read_bounded(listing, MAX_LISTING_BYTES, "listing")
@@ -439,19 +575,17 @@ def read_listing(path) -> FrozenSet[str]:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise OpenCheckError(f"The listing {listing} is not UTF-8 text ({exc.reason} at byte {exc.start}).") from exc
-    names = set()
-    for number, line in enumerate(text.split("\n"), start=1):
-        line = line[:-1] if line.endswith("\r") else line
-        if line:
-            names.add(_listing_name(line, number, listing))
-    return frozenset(names)
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return dict(_listing_entry(line, number, listing) for number, line in enumerate(lines, start=1))
 
 
-def run(psx, listing_path=None) -> Tuple[int, dict]:
+def run(psx, listing_path=None, own=None) -> Tuple[int, dict]:
     """(exit code, report) of the open check; a refusal is a report with ok false and the error."""
     try:
         listing = read_listing(listing_path) if listing_path else None
-        report = check_project(psx, listing)
+        report = check_project(psx, listing, own)
     except (OpenCheckError, psx_seasons.PsxSeasonError) as exc:
         return EXIT_REFUSED, {"psx": str(psx), "ok": False, "exit": EXIT_REFUSED, "error": str(exc)}
     report["listing"] = str(listing_path) if listing_path else None
@@ -464,9 +598,10 @@ def plain_text(report: dict) -> str:
         return f"Refused: {report['error']}"
     lines = [f"{report['psx']} ({report['mode']})"]
     for chunk in report["chunks"]:
-        role = " (reference, not judged)" if not chunk["judged"] else ""
+        role = " (not judged)" if not chunk["judged"] else ""
         lines.append(f"  chunk {chunk['label']}{role}: {chunk['cameras']} cameras, {chunk['found']} found, "
-                     f"{chunk['missing']} missing, {chunk['outside']} outside, model "
+                     f"{chunk['missing']} missing, {chunk['outside']} outside, "
+                     f"{chunk['no_photo'] + chunk['not_in_frame']} without a photo, model "
                      f"{'yes' if chunk['has_model'] else 'no'}")
     verdict = "opens with every photo found" if report["ok"] else "would not open with every photo found"
     lines.append(f"Result: {verdict}. {report['reason']}")
@@ -478,15 +613,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Would this Metashape project open with every photo found?")
     parser.add_argument("--psx", required=True, help="the project's .psx file")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
-    parser.add_argument("--listing", help="a file listing the project folder's files, one relative path a line, "
-                                          "checked instead of the disk for the photos")
+    parser.add_argument("--listing", help="the project folder's files as find -type f -printf '%%s\\t%%P\\n' "
+                                          "lists them, checked instead of the disk for the photos")
+    parser.add_argument("--own", action="append", metavar="LABEL",
+                        help="an own season of the project, as expected (repeatable)")
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Parse, check, print the report; return the exit code."""
     args = build_parser().parse_args(argv)
-    code, report = run(args.psx, args.listing)
+    code, report = run(args.psx, args.listing, args.own)
     print(json.dumps(report, indent=2) if args.json else plain_text(report))
     return code
 

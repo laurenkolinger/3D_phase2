@@ -307,10 +307,11 @@ def test_two_disks_refused(output, root, monkeypatch):
         seal_product.execute_seal(plan_for(output), output, root)
 
 
-def test_product_folder_given_as_root_refused(output, root):
-    """The product root is the folder that holds product folders; naming the product folder itself is refused."""
-    with pytest.raises(seal_product.SealError, match="not the product folder itself"):
-        seal_product.execute_seal(plan_for(output), output, root / SID)
+def test_product_folder_given_itself_is_the_same_folder(output, root):
+    """The driver names the product folder itself (layout3d.local_product_folder); the move tool names its parent."""
+    folder = seal_product.execute_seal(plan_for(output), output, root / SID)
+    assert folder == root / SID and layout3d.check_seal(str(folder)).passed
+    assert sorted(p.name for p in root.iterdir()) == [SID]
 
 
 def test_root_inside_output_refused(output):

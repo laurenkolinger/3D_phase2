@@ -32,6 +32,8 @@ Voyager 1 (`3D_phase_1`) builds the psx. The manual edit module straightens it a
 - The manual edit limits in force (`--limit-scale-mm`, `--limit-scale-pct`, `--limit-spread-mm`, with `--settings-saved-at` and `--settings-saved-by`). Voyager 2 records them and classifies against them; it never refuses on scale.
 - Parameters: `config/voyager2_defaults.yaml` in this clone, overlaid by the `voyager2:` block of a voyagerparams version file given with `--params-file`. Every run writes the parameters it used into its output folder as `voyager2_settings.yaml`.
 
+On the new places (the 3D places settings read by the 3D library `/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/layout3d.py`, file named by `VICARIUS_3D_PLACES_FILE`), the driver copy sits instead at `<tear processing>/voyager2/<batch folder>/{SITE}_{T#}/{SITE}_{T#}_3D`, the folder `layout3d.local_stage_folder(settings, "voyager2", <batch folder>, "{SITE}_{T#}")` names, and Voyager 2 takes it too. The batch folder must be a batch folder name of the new places that names this transect; Voyager 2 refuses a path with `..`, a link anywhere below the processing root, a transect folder of another name, and the new Edit bench. On the new places `--shelf-source` is the working copy's server path (`<host>:<working place>/{SITE}_{T#}/{SITE}_{T#}_3D`) or an old Shelf string, and a `psx_file` cell in either server form (the working copy's, or a finished season folder's `<short id>/<short id>.psx`) gives the psx name. A run on the old turn shape behaves exactly as before.
+
 The Voyager 2 stage root comes from `VOYAGER2_STAGE_ROOT`, else nas.yaml `defaults.voyager2_stage_root` in `/mnt/rip/vicarius_drive/vicarius/modules/driver/github_repo/config/nas.yaml`, else `<defaults.workbench_root>/voyager2_stage` (currently `/mnt/rip/driver_staging/voyager2_stage`).
 
 ## Parameters
@@ -99,6 +101,28 @@ MRS_T1_3doutput/
   logs/step2_results/<id>.json   the numbers each chunk produced, and _run_state.json for resume
   logs/flyover_results/<id>.json src/flyover.py's own outcome for the chunk, read back by step_flyover; not a delivered dataset
 ```
+
+### Sealed product folders (new places)
+
+After a run on the new places, the seal step (`src/seal_product.py`, called by the driver season by season) cuts each season's products out of the output folder into one flat folder, `<tear processing>/product/<short id>/`, where it waits for Approve:
+
+```
+MRS_T1_2024_pbl/
+  MRS_T1_2024_pbl_orthomosaic.tif   with _orthomosaic.tfw
+  MRS_T1_2024_pbl_elevation.tif     with _elevation.tfw
+  MRS_T1_2024_pbl_preview.jpg       with _preview.jgw
+  MRS_T1_2024_pbl_model_high.obj    with _model_high.mtl and _model_high_page1.tif, _page2.tif, ...
+  MRS_T1_2024_pbl_model_low.obj     with _model_low.mtl and _model_low.jpg (the Sketchfab-ready copy)
+  MRS_T1_2024_pbl_markers.csv
+  MRS_T1_2024_pbl_voyager2.pdf      with _voyager1.pdf and _manual-edit.pdf when the processing folder has them
+  README.txt                        what the folder holds
+  product.json                      each product's source and bytes, and the code block of every step
+  MANIFEST.sha256                   one checksum line per file; written last
+```
+
+The shared seal plan of the 3D library (`/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/seal_plan.py`) decides from a listing alone which file becomes which product; the move tool uses the same plan for folders already on the server. Every unchanged file is renamed on one disk (a seal across two disks is refused, never copied); each model is written with its one `mtllib` line naming its new material file, the material files name the renamed pages, and the export's own model stays in the output folder. The folder is built as `<short id>.partial-<stamp>`, checked file by file, sealed, then renamed; a stopped seal goes on from that folder when called again with the plan of the listing taken before the first seal, a second seal at once is refused, and a sealed folder is never written into again. Nothing is deleted: every other file (the other seasons, logs, the psx) stays in the output folder. `transect_vigil_manifest` writes a VIGIL manifest over a transect's sealed folders, each checked against its manifest first. The draft descriptor `3D_phase2_product_folder` (schema 1.0.0) goes into the live dictionary with this build.
+
+On the new places a run builds and checks the low model of every season and never publishes it, whatever `--sketchfab` says, and never reads the key: publishing reads the approved product folder. The save check after each season skips the chunks a seasons project marks as reference (the other seasons it was aligned to); every chunk of the run's own seasons is still checked.
 
 `module.yaml` binds eight outputs, each to a data-dictionary descriptor with `eml: true`:
 

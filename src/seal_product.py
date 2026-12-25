@@ -37,6 +37,7 @@ from __future__ import annotations
 import datetime
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -191,12 +192,13 @@ def _plain_folder(folder: Path, what: str) -> Path:
 def _product_root(root: Path, short_id: str, output: Path) -> Path:
     """The folder that holds product folders: made (one level) when its parent exists; refused otherwise.
 
-    Refused when it is named for the short id itself (the product folder, not
-    its parent) or sits inside the output folder.
+    A path named for the short id is the product folder itself
+    (layout3d.local_product_folder(...).path, as the driver gives it), and its
+    parent is the root; any other path is the root (as the move tool gives
+    it). Refused when the root sits inside the output folder.
     """
     if root.name == short_id:
-        raise SealError(f"The product root {root} is named for {short_id}; give the folder that holds product "
-                        f"folders (the parent of layout3d.local_product_folder), not the product folder itself.")
+        root = root.parent
     real_root, real_output = os.path.realpath(root), os.path.realpath(output)
     if real_root == real_output or real_root.startswith(real_output + os.sep):
         raise SealError(f"The product root {root} is inside the output folder {output}; a product folder sits apart.")
@@ -372,7 +374,9 @@ def execute_seal(plan, output_folder: Path, product_root: Path) -> Path:
             seal of the season, so a run started again plans the same files).
         output_folder: the Voyager 2 output folder the plan's listing was read from.
         product_root: the folder that holds product folders, such as
-            <tear processing>/product (the parent of layout3d.local_product_folder).
+            <tear processing>/product, or the product folder itself
+            (layout3d.local_product_folder(...).path, named for the short id);
+            both name the same sealed folder.
 
     Returns:
         the sealed product folder, <product_root>/<short id>.
@@ -459,7 +463,7 @@ def _timepoint(folder: Path, dest: Path) -> dict:
         name = layout3d.product_file_name(sid, word, ext)
         entry[key] = f"{rel}/{name}" if name in digests else None
     entry.update({"ortho_sha256": digests[ortho], "ortho_bytes": (folder / ortho).stat().st_size,
-                  "manifest_sha256": layout3d.hashlib.sha256((folder / MANIFEST_NAME).read_bytes()).hexdigest(),
+                  "manifest_sha256": hashlib.sha256((folder / MANIFEST_NAME).read_bytes()).hexdigest(),
                   "meters_per_pixel": _meters_per_pixel(folder / layout3d.product_file_name(sid, ORTHO_WORD, ".tfw"))})
     return entry
 

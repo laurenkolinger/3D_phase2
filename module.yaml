@@ -69,6 +69,12 @@ outputs:
   # only when it is told --sketchfab on; tools/sketchfab_publish.py (the retroactive tool)
   # publishes survey by survey. Both read the key from the keyring entry sketchfab_token and stop
   # when no usable key is saved.
+  # 3D_phase2_product_folder (<tear processing>/product/{readable_id}/, sealed with MANIFEST.sha256)
+  # is what src/seal_product.py makes of one season's products after a run on the new places; its
+  # draft descriptor (schema 1.0.0) goes into the live dictionary with the descriptor changes of the
+  # same build (orthomosaics 4.0.0 and the others, paths renamed inside the product folder), and this
+  # entry is added in that same turn, for the reason given above. The eight entries above keep the
+  # output folder paths: every run writes there first, and an old-places run never seals.
 
 # Hidden parameters: the driver (or the test-run tool) fills every one; the
 # form never shows them to a person. Each still carries a tooltip for the

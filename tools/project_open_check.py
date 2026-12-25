@@ -14,7 +14,7 @@ Purpose: Answer, from a Metashape project's own files and never from
     regular file of more than 0 bytes reached through no link, with names
     compared after Unicode normalisation (NFC); on the disk the folder is
     walked without following links, and a listing (--listing) is the output
-    of find -type f -printf '%s\t%P\n' run on the folder, so both modes give
+    of find -type f -printf '%s\\t%P\\n' run on the folder, so both modes give
     the same answer for the same folder. A camera without a photo path, or
     missing from its frame file, is not found. A chunk's role comes only from
     the shared season helper psx_seasons.chunk_role: a reference chunk (an
@@ -464,7 +464,8 @@ def _role_reasons(chunks: Sequence[dict], own: Optional[Sequence[str]]) -> List[
             reasons.append(f"{chunk['label']}, named as an own season, is marked as a reference in the project.")
         elif chunk["label"] not in own and not reference:
             reasons.append(f"{chunk['label']} is an own season the caller did not name.")
-    reasons.extend(f"{label}, named as an own season, is not in the project." for label in own if label not in labels)
+    reasons.extend(f"{label} is not in the project, though named as an own season." for label in own
+                   if label not in labels)
     return reasons
 
 
@@ -481,7 +482,7 @@ def _verdict(chunks: Sequence[dict], own: Optional[Sequence[str]]) -> Optional[s
 def disk_files(folder: Path) -> Dict[str, int]:
     """{name in NFC: size} of every regular file below `folder`, walked without following links.
 
-    This is what find -type f -printf '%s\t%P\n' prints for the folder, so
+    This is what find -type f -printf '%s\\t%P\\n' prints for the folder, so
     the disk and a listing are read by one rule (photo_found).
 
     Raises:

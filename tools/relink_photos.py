@@ -12,11 +12,19 @@ Purpose: Point a Metashape project's photo paths at its frames folder, so a
     folder, as Metashape stores them. A dry run is the default and writes
     nothing. --apply works only on a project under the local analysis place
     (the place tear_analysis of the 3D places settings, read through the path
-    library layout3d), refuses while Metashape's lock file is in the bundle,
-    and first keeps the untouched files beside the project: a copy of the .psx
-    as <name>.pre-relink.psx and a copy of every frame.zip it rewrites under
-    <name>.pre-relink.files/. It refuses when either already exists, so a
-    second --apply never writes over what the first kept.
+    library layout3d). The check is part of apply_relink itself, so no caller
+    skips it: every path it will write (the kept .psx and folder, the
+    bundle, each frame.zip and its temporary file) must lie inside the
+    analysis place with links followed and be reached through no link, and
+    nothing is written before every path has passed. It refuses while
+    Metashape's lock file is in the bundle, and first keeps the untouched
+    files beside the project: a copy of the .psx as <name>.pre-relink.psx and
+    a copy of every frame.zip it rewrites under <name>.pre-relink.files/. It
+    refuses when either already exists, so a second --apply never writes over
+    what the first kept. Temporary files are named <file>.relink-tmp<process
+    number>; every failure removes this run's own, and a later --apply
+    reports and removes one whose process has ended, after the project read
+    whole.
 Inputs: --psx <file> (the project), --frames <folder> (the folder named
     frames inside the project folder, holding one folder per season), --apply.
 Outputs: the plan on standard output; with --apply, the rewritten frame.zip
@@ -29,6 +37,7 @@ import argparse
 import copy
 import hashlib
 import os
+import re
 import shutil
 import sys
 import zipfile
@@ -49,6 +58,7 @@ psx_seasons = poc.psx_seasons
 FRAMES_DIR = psx_seasons.FRAMES_DIR
 KEPT_MARK = ".pre-relink"
 TEMP_MARK = ".relink-tmp"
+TEMP_NAME = re.compile(r"(?P<base>.+)" + re.escape(TEMP_MARK) + r"(?P<pid>[0-9]{1,10})")
 LOCK_NAME = locations.METASHAPE_LOCK
 EXIT_OK, EXIT_REFUSED = 0, 1
 
@@ -128,10 +138,124 @@ def check_apply_place(psx: Path, root: Path) -> None:
         if os.path.lexists(kept):
             raise RelinkError(f"{kept} already exists: an earlier relink kept the untouched files there. Nothing is "
                               f"written over it; move it away first if the project is to be relinked again.")
+    check_apply_place_lock(psx)
+
+
+def check_apply_place_lock(psx: Path) -> None:
+    """Refuse while Metashape's lock file is in the project bundle.
+
+    Raises:
+        RelinkError: naming the lock file.
+    """
     lock = psx.with_name(psx.stem + poc.FILES_SUFFIX) / LOCK_NAME
     if os.path.lexists(lock):
         raise RelinkError(f"Metashape's lock file {lock} is in the project bundle: the project is open in "
                           f"Metashape, or a crash left the lock. Nothing is written.")
+
+
+def first_link(path: str, root: str) -> Optional[str]:
+    """The first part of `path` at or below `root` that is a link, or None (lexical paths, `path` inside `root`)."""
+    here = os.path.normpath(root)
+    for part in os.path.relpath(os.path.normpath(path), here).split(os.sep):
+        here = os.path.join(here, part)
+        if os.path.islink(here):
+            return here
+    return None
+
+
+def temp_path(frame_zip: Path) -> Path:
+    """The temporary name this process writes a frame.zip under, beside it."""
+    return frame_zip.with_name(f"{frame_zip.name}{TEMP_MARK}{os.getpid()}")
+
+
+def write_paths(plan: RelinkPlan) -> List[Path]:
+    """Every path --apply writes: the kept .psx and folder and copies, the bundle, each frame.zip and its temp."""
+    kept_psx, kept_files = kept_paths(plan.project.psx)
+    bundle = plan.project.project_zip.parent
+    paths = [kept_psx, kept_files, bundle]
+    for change in plan.changes:
+        paths += [change.frame.zip_path, temp_path(change.frame.zip_path),
+                  kept_files / change.frame.zip_path.relative_to(bundle)]
+    paths += [leftover for leftover, _pid in find_leftovers(plan)]
+    return paths
+
+
+def check_write_paths(plan: RelinkPlan, root: Path) -> None:
+    """Refuse unless every path --apply writes is inside `root`, with links followed, and reached through no link.
+
+    Raises:
+        RelinkError: naming the first path that fails; nothing has been written.
+    """
+    lexical_root, real_root = os.path.normpath(str(root)), os.path.realpath(str(root))
+    for path in write_paths(plan):
+        text = os.path.normpath(str(path))
+        if not poc.is_within(text, lexical_root) or not poc.is_within(os.path.realpath(text), real_root):
+            raise RelinkError(f"{path} lies outside the local analysis place {root} once links are followed; "
+                              f"--apply writes only there, so nothing is written.")
+        link = first_link(text, lexical_root)
+        if link is not None:
+            raise RelinkError(f"{path} is reached through the link {link}; --apply writes nothing through a link, "
+                              f"so nothing is written.")
+
+
+def _process_running(pid: int) -> bool:
+    """True when process `pid` exists (one of another user counts); never true for 0, below or this process."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OverflowError, OSError):
+        return False
+    return True
+
+
+def find_leftovers(plan: RelinkPlan) -> List[Tuple[Path, int]]:
+    """(path, process number) of every temporary file of this tool's name beside a frame.zip of the project."""
+    folders = sorted({frame.folder for chunk in plan.project.chunks for frame in chunk.frames})
+    found = []
+    for folder in folders:
+        try:
+            names = sorted(entry.name for entry in os.scandir(folder))
+        except OSError as exc:
+            raise RelinkError(f"The frame folder {folder} could not be listed: {exc.strerror or exc}.") from exc
+        for name in names:
+            match = TEMP_NAME.fullmatch(name)
+            if match and (folder / match.group("base")).name.endswith(".zip"):
+                found.append((folder / name, int(match.group("pid"))))
+    return found
+
+
+def leftover_lines(plan: RelinkPlan) -> List[str]:
+    """What a dry run says about temporary files of this tool beside the project's frame files."""
+    lines = []
+    for path, pid in find_leftovers(plan):
+        if _process_running(pid):
+            lines.append(f"Temporary file of a running relink (process {pid}): {path}")
+        else:
+            lines.append(f"Leftover of a stopped relink: {path}; --apply removes it.")
+    return lines
+
+
+def clear_leftovers(plan: RelinkPlan) -> List[str]:
+    """Remove this tool's temporary files whose process has ended; refuse while one is still running.
+
+    Called only after the project read whole (plan_relink) and every write
+    path passed, so only a file of this tool's own name is ever removed.
+
+    Raises:
+        RelinkError: when another relink's process is still running; nothing is written.
+    """
+    found = find_leftovers(plan)
+    for path, pid in found:
+        if _process_running(pid):
+            raise RelinkError(f"{path} is being written by another relink (process {pid}); nothing is written.")
+    for path, _pid in found:
+        _remove(path)
+    return [f"Removed the leftover of a stopped relink: {path}" for path, _pid in found]
 
 
 def check_frames(frames, project: poc.Project) -> Path:
@@ -259,7 +383,7 @@ def write_temp(change: FrameChange) -> Path:
             failed; a temporary file this call made is removed first.
     """
     source = change.frame.zip_path
-    temp = source.with_name(f"{source.name}{TEMP_MARK}{os.getpid()}")
+    temp = temp_path(source)
     expected = ElementTree.tostring(_rewritten_root(change), encoding="UTF-8", xml_declaration=True)
     handle = _create_exclusive(temp)
     try:
@@ -341,40 +465,68 @@ def _check_written(plan: RelinkPlan) -> None:
                                   f"{path}; the untouched files are kept beside the project.")
 
 
+def _undo_sentence(plan: RelinkPlan) -> str:
+    """How to restore the project from the kept files, in one sentence."""
+    kept_psx, kept_files = kept_paths(plan.project.psx)
+    return (f"To restore it, copy each file under {kept_files} to the same place under "
+            f"{plan.project.project_zip.parent} and {kept_psx} over {plan.project.psx}.")
+
+
 def _replace_all(plan: RelinkPlan, temps: Sequence[Path]) -> None:
-    """Move each checked temporary file over its frame.zip; RelinkError naming how far it got when one fails."""
+    """Move each checked temporary file over its frame.zip; on a failure remove the rest and say what changed.
+
+    Raises:
+        RelinkError: naming the frame files rewritten and not rewritten, and how to restore.
+    """
     for done, (temp, change) in enumerate(zip(temps, plan.changes)):
         try:
             os.replace(temp, change.frame.zip_path)
         except OSError as exc:
-            kept_psx, kept_files = kept_paths(plan.project.psx)
-            raise RelinkError(f"{change.frame.zip_path} could not be replaced ({exc}) after {done} of "
-                              f"{len(temps)} frame files were; copy {kept_psx} and the files under {kept_files} "
-                              f"back over the project to undo it.") from exc
+            for left in temps[done:]:
+                _remove(left)
+            rewritten = ", ".join(str(c.frame.zip_path) for c in plan.changes[:done]) or "none"
+            untouched = ", ".join(str(c.frame.zip_path) for c in plan.changes[done:])
+            raise RelinkError(f"A frame file could not be replaced ({exc}); rewritten: {rewritten}; not rewritten: "
+                              f"{untouched}. {_undo_sentence(plan)}") from exc
 
 
-def apply_relink(plan: RelinkPlan) -> int:
-    """Keep the untouched files, write every changed frame.zip, read the project back; the paths rewritten.
+def _abandon(made: Sequence[Path], temps: Sequence[Path], exc: BaseException) -> RelinkError:
+    """Remove what this run made before the project changed; the refusal to raise."""
+    _remove_made(list(made) + list(temps))
+    return RelinkError(f"The relink could not be written ({exc}); the project is unchanged.")
+
+
+def apply_relink(plan: RelinkPlan) -> Tuple[int, List[str]]:
+    """Check every write path, clear stopped leftovers, keep the untouched files, write, read back.
+
+    The place check is here, not in the command line, so no caller can skip
+    it. Returns (photo paths rewritten, lines about leftovers removed).
 
     Raises:
-        RelinkError: a write failed before the project changed (what this run
-            made is removed again), a replace failed part way (named, with the
-            kept files to undo it), or the read back failed.
+        RelinkError: a path outside the analysis place or through a link, a
+            kept name or lock present, a running relink's file, a write that
+            failed before the project changed (what this run made is removed
+            again), a replace that failed part way (named, with how to restore),
+            or a read back that failed.
     """
+    root = analysis_root()
+    check_apply_place(plan.project.psx, root)
+    check_write_paths(plan, root)
+    notes = clear_leftovers(plan)
     if not plan.changes:
-        return 0
+        return 0, notes
     made: List[Path] = []
     temps: List[Path] = []
     try:
         keep_untouched(plan, made)
         for change in plan.changes:
             temps.append(write_temp(change))
+        check_apply_place_lock(plan.project.psx)
     except (OSError, zipfile.BadZipFile, RelinkError, poc.OpenCheckError) as exc:
-        _remove_made(list(made) + temps)
-        raise RelinkError(f"The relink could not be written ({exc}); the project is unchanged.") from exc
+        raise _abandon(made, temps, exc) from exc
     _replace_all(plan, temps)
     _check_written(plan)
-    return plan.photo_paths
+    return plan.photo_paths, notes
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -389,15 +541,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run(args: argparse.Namespace) -> str:
     """Plan, and with --apply write, the relink; the lines to print. RelinkError when refused."""
-    if args.apply:
-        check_apply_place(poc.check_psx_path(args.psx), analysis_root())
     plan = plan_relink(args.psx, args.frames)
     text = describe(plan)
+    if args.apply:
+        count, notes = apply_relink(plan)
+    else:
+        count, notes = 0, leftover_lines(plan)
+    text = "\n".join([text] + notes)
     if not plan.changes:
         return text + "\nEvery photo already points at its frame: nothing to change, nothing written."
     if not args.apply:
         return text + "\nDry run: nothing was written. Add --apply to write it (local analysis place only)."
-    count = apply_relink(plan)
     kept_psx, kept_files = kept_paths(plan.project.psx)
     return (text + f"\nKept the untouched files as {kept_psx} and {kept_files}."
             f"\nRewrote {count} photo paths in {len(plan.changes)} frame files.")

@@ -12,7 +12,10 @@ Purpose: The retroactive flyover-video batch tool, for a survey Voyager 2 alread
     altitude from its step2 Metashape report (vicarius/_METADATA/3d/snapshots/<id>/step2/
     <id>_step2.pdf, the "Flying altitude" line, read with pdftotext; cm or m, both seen in real
     reports), falling back to flyover3d_path.DEFAULT_DIVER_ALTITUDE_M with a logged note when the
-    report, the line, or pdftotext itself is missing. Each survey then launches src/flyover.py
+    report, the line, or pdftotext itself is missing. A survey of the new places
+    (sketchfab_publish.is_product_survey) is rendered only once a person approved it in ATLAS, from
+    the high model of its sealed product folder, which is only read (design R6). Each survey then
+    launches src/flyover.py
     exactly once, its own Blender subprocess (nice 19, CUDA_VISIBLE_DEVICES empty, both already
     flyover.py's own defaults; --threads cores / --parallel / 2, floored at 1, so --parallel
     concurrent renders never oversubscribe this box's own cores), at 1920 by 1080, 30 fps (the
@@ -23,12 +26,13 @@ Inputs: --readable-id (repeatable, or comma separated; required, this tool never
     long-running operation an operator should always name explicitly), --parallel (how many
     surveys render at once, default 4), --force (render again even if <id>_flyover.mp4 already
     exists).
-Outputs: /mnt/rip/driver_staging/flyover/<readable_id>/<readable_id>_flyover.mp4, a result JSON
+Outputs: <workbench>/flyover/<readable_id>/<readable_id>_flyover.mp4 (the folder beside the Voyager 2
+    stage, locations.stage_root()'s parent, so it follows the driver's config/nas.yaml), a result JSON
     (<readable_id>_flyover_result.json, flyover.py's own --result-json output), flyover.py's own
     raw stdout and stderr (flyover_subprocess.log) and this tool's own log (flyover_batch.log),
     every line signed LO: an operator tool, run by Lauren or on her behalf, never silently. Never
-    writes the NAS: every output sits on local driver staging, the same root the Voyager 2 and
-    Sketchfab stages are siblings of. Exit 0 when every survey rendered or was skipped; 1 when any
+    writes the NAS and never writes into a sealed folder: every output sits in the local Workbench,
+    the same root the Voyager 2 and Sketchfab stages are siblings of. Exit 0 when every survey rendered or was skipped; 1 when any
     survey failed or was refused; 3 when the whole run is refused before anything started (no
     --readable-id, a bad voyagerparams default, or the registry rows cannot be read).
 Environment: needs flyover.interpreter (the vicarius-tagfab conda environment by default) and
@@ -70,11 +74,12 @@ EXIT_REFUSED = 3
 OUTPUT_WIDTH_PX = 1920
 OUTPUT_HEIGHT_PX = 1080
 DEFAULT_PARALLEL = 4
-# Driver staging, never the NAS (CLAUDE.md: "Nothing frequent on the synced drive"; this is a
+# The local Workbench, never the NAS (CLAUDE.md: "Nothing frequent on the synced drive"; this is a
 # one-shot batch tool, not a frequent writer, but its own output is still real data, which lives
-# on the NAS only once Lauren deposits it there herself, "Make the tools, not the product").
+# on the NAS only once Lauren deposits it there herself, "Make the tools, not the product"). The
+# folder is derived from the driver's settings, as tools/sketchfab_publish.py derives its own.
 OUTPUT_ENV = "FLYOVER_BATCH_OUTPUT_ROOT"
-OUTPUT_ROOT_DEFAULT = Path("/mnt/rip/driver_staging/flyover")
+OUTPUT_SUBFOLDER = "flyover"
 RESULT_NAME_SUFFIX = "_flyover_result.json"
 SUBPROCESS_LOG_NAME = "flyover_subprocess.log"
 LOG_NAME = "flyover_batch.log"
@@ -101,12 +106,17 @@ def now_ast() -> str:
 
 
 def output_root() -> Path:
-    """/mnt/rip/driver_staging/flyover, a sibling of the Voyager 2 and Sketchfab stages.
-    FLYOVER_BATCH_OUTPUT_ROOT overrides it, for tests."""
+    """<workbench>/flyover: a sibling of the Voyager 2 and Sketchfab stages (locations.stage_root()
+    names the Voyager 2 stage directly inside the Workbench, from the driver's config/nas.yaml).
+    FLYOVER_BATCH_OUTPUT_ROOT overrides it, for tests.
+
+    Raises:
+        locations.LocationError: the driver configuration cannot be read.
+    """
     override = os.environ.get(OUTPUT_ENV)
     if override:
         return Path(override)
-    return OUTPUT_ROOT_DEFAULT
+    return locations.stage_root().parent / OUTPUT_SUBFOLDER
 
 
 def default_snapshots_root() -> Path:
@@ -167,6 +177,33 @@ def find_vigil_manifest(model_folder: Path) -> Optional[Path]:
     return candidate if candidate.is_file() else None
 
 
+def _model_and_manifest(row: dict, readable_id: str, fetch_root: Path, ssh_run, stage_root) -> tuple:
+    """(the OBJ to render, the vigil manifest or None) of one survey.
+
+    A survey of the new places renders the high model of its approved, sealed product folder (read
+    only; no manifest is passed, since the sealed folder carries none beside its model); any other
+    survey renders the delivered model resolve_model_folder finds, with its manifest when found.
+
+    Raises:
+        ToolRefusal: the survey is not approved, its sealed folder fails its manifest, or no model
+            is found.
+    """
+    try:
+        lay, places = sketchfab_publish._layout()
+        if sketchfab_publish.is_product_survey(row, lay, places):
+            folder = sketchfab_publish.approved_product_folder(readable_id, lay, places)
+            return (sketchfab_publish.product_model_file(folder, readable_id, sketchfab_publish.HIGH_MODEL_WORD),
+                    None)
+        model_folder = sketchfab_publish.resolve_model_folder(row, readable_id, fetch_root,
+                                                               ssh_run=ssh_run, stage_root=stage_root)
+    except sketchfab_publish.ToolRefusal as exc:
+        raise ToolRefusal(str(exc)) from exc
+    obj_path = model_folder / f"{readable_id}.obj"
+    if not obj_path.is_file():
+        raise ToolRefusal(f"{readable_id}: no {obj_path}")
+    return obj_path, find_vigil_manifest(model_folder)
+
+
 def render_threads(parallel: int, cpu_count: Optional[int] = None) -> int:
     """cores / `parallel` / 2, floored at 1 (coordinator: "threads = cores / N / 2"): a share of
     this box's own cores that still leaves headroom when `parallel` renders run at once, each its
@@ -198,6 +235,12 @@ def process_survey(row: dict, output_root_path: Path, blender: str, interpreter:
     readable_id = row["readable_id"]
     record = {"readable_id": readable_id, "status": None, "reason": "", "path": None}
     out = output_root_path / readable_id
+    try:
+        sketchfab_publish.refuse_sealed_output(out, readable_id, "flyover")
+    except sketchfab_publish.ToolRefusal as exc:
+        record.update(status="refused", reason=str(exc))
+        print(f"{now_ast()} LO: refused: {exc}", flush=True)
+        return record
     out.mkdir(parents=True, exist_ok=True)
     log_path = out / LOG_NAME
     mp4_path = out / f"{readable_id}_flyover.mp4"
@@ -218,16 +261,8 @@ def process_survey(row: dict, output_root_path: Path, blender: str, interpreter:
             log(f"skipped: {mp4_path} already exists")
             return record
         log("resolving the delivered model folder")
-        try:
-            model_folder = sketchfab_publish.resolve_model_folder(row, readable_id, fetch_root,
-                                                                   ssh_run=ssh_run, stage_root=stage_root)
-        except sketchfab_publish.ToolRefusal as exc:
-            raise ToolRefusal(str(exc)) from exc
-        obj_path = model_folder / f"{readable_id}.obj"
-        if not obj_path.is_file():
-            raise ToolRefusal(f"{readable_id}: no {obj_path}")
-        log(f"model folder is {model_folder}")
-        manifest_path = find_vigil_manifest(model_folder)
+        obj_path, manifest_path = _model_and_manifest(row, readable_id, fetch_root, ssh_run, stage_root)
+        log(f"model is {obj_path}")
         log(f"vigil manifest {'found at ' + str(manifest_path) if manifest_path else 'not found'}")
         diver_altitude_m, altitude_note = diver_altitude_from_step2_report(readable_id, run=altitude_run)
         log(altitude_note if altitude_note else f"diver altitude {diver_altitude_m} m, from the step2 report")

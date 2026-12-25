@@ -21,6 +21,16 @@ Purpose: The retroactive Sketchfab copy tool, for a survey Voyager 2
     Metashape's. --resolve-links instead resolves the link alone, for a
     survey an earlier run already published but could not confirm, with no
     Metashape run at all.
+    A survey of the new places (one with an approval, a products copies line,
+    or an output folder on a place of the local group of the 3D places
+    settings or inside a store tree; an old place of kind local, the old
+    Workbench, does not count) leaves this machine only after a person approved it in
+    ATLAS (design R6): its sealed low model is read from the approved product
+    folder (layout3d.analysis_product_folder, checked against its manifest),
+    zipped into this tool's own output folder, uploaded through a Sketchfab
+    client in ordinary Python (no Metashape run), and recorded as a
+    Sketchfab line of the copies index. Nothing is ever written into a
+    sealed folder.
 Inputs: --readable-id (repeatable; without it, every Voyager 2 survey the
     registry marks step2_status complete, or, with --resolve-links, every
     survey with a pending link), --force (publish again even if already
@@ -62,6 +72,8 @@ import posixpath
 import shutil
 import subprocess
 import sys
+import urllib.request
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -112,10 +124,321 @@ SHELF_FETCH_TIMEOUT_S = 3600
 # Review D8: rsync is pointed at this sibling of the real destination, renamed onto it only once
 # verified complete, so an interrupted fetch is never mistaken for a finished one.
 FETCH_TEMP_SUFFIX = ".fetching"
+# Approve in ATLAS (design R6): the driver's shelve job (driver/shelve.py) writes these facts and the
+# products copies line only once the products copy on the server is proven; this tool reads them.
+APPROVAL_SECTION = "approval"
+APPROVAL_KEYS = ("approved_by", "approved_at")
+COPY_WHAT_PRODUCT = "product"
+COPY_WHAT_SKETCHFAB = "sketchfab"
+CHECK_MATCHED = "matched"
+# A published model is known by its link; nobody has read it back yet (design 16.3).
+CHECK_NOT_READ = "not_read"
+SKETCHFAB_STORE = "sketchfab"
+LOW_MODEL_WORD = "model_low"
+LOW_MODEL_EXTS = (".obj", ".mtl", ".jpg")   # layout3d.PRODUCT_WORDS model_low; one JPEG page (seal_plan)
+HIGH_MODEL_WORD = "model_high"
+MODEL_EXT = ".obj"
+UPLOAD_ZIP_SUFFIX = "_sketchfab.zip"
+ZIP_TEMP_SUFFIX = ".partial"
+SEAL_MANIFEST_NAME = "MANIFEST.sha256"      # layout3d.MANIFEST_NAME: the file that makes a folder sealed
+SKETCHFAB_UPLOAD_URL = sketchfab_lookup.SKETCHFAB_API_BASE + "/models"   # POST: a new model from an archive
 
 
 class ToolRefusal(RuntimeError):
     """One survey cannot be published; the message says why. Caught per survey, never fatal to the batch."""
+
+
+def sealed_folder_holding(path: Path) -> Optional[Path]:
+    """The nearest folder at or above `path` that is sealed (holds MANIFEST.sha256), or None.
+
+    Used before this tool or the flyover tool makes an output folder, so no file is ever written into
+    a sealed product folder, whatever the output root is set to.
+    """
+    for folder in (path, *path.parents):
+        if (folder / SEAL_MANIFEST_NAME).is_file():
+            return folder
+    return None
+
+
+def refuse_sealed_output(out: Path, readable_id: str, tool: str) -> None:
+    """Refuse an output folder inside a sealed folder, before anything is made there.
+
+    Raises:
+        ToolRefusal: naming the sealed folder.
+    """
+    sealed = sealed_folder_holding(out)
+    if sealed is not None:
+        raise ToolRefusal(f"{readable_id}: the {tool} output folder {out} is inside the sealed folder {sealed}; "
+                          f"a sealed folder is never written to, so nothing was made there")
+
+
+def _registry():
+    """The registry library registry_client imported: the approval facts and the copies index are read
+    and written through it (registry_client wraps neither)."""
+    return registry_client._lib()
+
+
+def _layout():
+    """(layout3d, its places settings), or ToolRefusal naming the settings file problem."""
+    try:
+        return locations.layout_library(), locations.places_settings()
+    except locations.LocationError as exc:
+        raise ToolRefusal(f"the 3D places settings could not be read, so no survey can be checked for "
+                          f"approval: {exc}") from exc
+
+
+def _season_of(readable_id: str) -> str:
+    """The season token of a short id ("2025_pbl" of MRS_T1_2025_pbl)."""
+    parts = registry_client.naming().id_parts(readable_id)
+    return f"{parts['year']}{parts['token']}"
+
+
+def approval_facts(readable_id: str) -> dict:
+    """The row's approval facts as {key: value}; {} when Approve never ran for it."""
+    lines = _registry().facts(readable_id=readable_id, section=APPROVAL_SECTION)
+    return {line.get("key"): line.get("value") for line in lines if line.get("value") not in (None, "")}
+
+
+def _under_local_place(location: str, lay, settings) -> bool:
+    """True when `location` is a folder on a place of the local group of the 3D places settings.
+
+    Only the local group counts: an old place of kind local (the old Workbench) holds old-places
+    surveys whose output is not yet on the Shelf, and those keep their old path.
+    """
+    if not location or not os.path.isabs(location):
+        return False
+    clean = os.path.normpath(location)
+    for place in settings.places:
+        if place.group != lay.LOCAL_SECTION or not place.root:
+            continue
+        if clean == place.root or clean.startswith(place.root.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def is_product_survey(row: dict, lay, settings) -> bool:
+    """Whether a survey belongs to the new places' approval flow (design R6), from records only.
+
+    True when the row carries approval facts, has any products line in the copies index, or its
+    output_location is on a place of the local group of the 3D places settings or inside a store
+    tree. Reads no folder: a survey of the old places, with none of these (its output on the
+    Shelf or still on the old Workbench), keeps its old path.
+    """
+    readable_id = row["readable_id"]
+    if approval_facts(readable_id):
+        return True
+    if _registry().copies_for(short_id=readable_id, what=COPY_WHAT_PRODUCT, status=None):
+        return True
+    location = (row.get("output_location") or "").strip()
+    if _under_local_place(location, lay, settings):
+        return True
+    try:
+        return bool(location) and lay.parse_store_path(settings, location) is not None
+    except lay.LayoutError:
+        return True       # unsafe stored text is never taken as an old survey
+
+
+def approved_product_folder(readable_id: str, lay, settings) -> Path:
+    """The local sealed product folder of an approved survey, proven against its manifest.
+
+    Raises:
+        ToolRefusal: no approval in ATLAS, no proven products copy, no local sealed folder, or a
+            folder that no longer matches its manifest.
+    """
+    facts = approval_facts(readable_id)
+    if not all(facts.get(key) for key in APPROVAL_KEYS):
+        raise ToolRefusal(f"{readable_id}: no person has approved this product in ATLAS, so nothing of it "
+                          f"leaves this machine; approve it in ATLAS first")
+    proven = [line for line in _registry().copies_for(short_id=readable_id, what=COPY_WHAT_PRODUCT)
+              if line.get("check_state") == CHECK_MATCHED]
+    if not proven:
+        raise ToolRefusal(f"{readable_id}: approved by {facts['approved_by']}, but the copies index holds no "
+                          f"proven products copy of it, so Approve has not finished; nothing was sent")
+    try:
+        folder = Path(lay.analysis_product_folder(settings, readable_id).path)
+        if not folder.is_dir():
+            raise ToolRefusal(f"{readable_id}: its approved product folder {folder} is not on this machine; "
+                              f"fetch its products from ATLAS first")
+        check = lay.check_seal(str(folder))
+    except lay.LayoutError as exc:
+        raise ToolRefusal(f"{readable_id}: its approved product folder could not be read: {exc}") from exc
+    if not check.passed:
+        raise ToolRefusal(f"{readable_id}: the product folder {folder} no longer matches its manifest "
+                          f"(missing {list(check.missing)}, added {list(check.added)}, changed "
+                          f"{list(check.changed)}); nothing was sent")
+    return folder
+
+
+def product_model_file(folder: Path, readable_id: str, word: str, ext: str = MODEL_EXT) -> Path:
+    """One model file of a sealed product folder, "<short id>_<word><ext>"; ToolRefusal when absent."""
+    path = folder / f"{readable_id}_{word}{ext}"
+    if not path.is_file():
+        raise ToolRefusal(f"{readable_id}: the sealed product folder {folder} holds no {path.name}")
+    return path
+
+
+def build_upload_zip(folder: Path, readable_id: str, out: Path) -> Path:
+    """Zip the sealed low model (OBJ, MTL, JPEG page) of `folder` into out/<id>_sketchfab.zip; its path.
+
+    The sealed folder is only read. The zip is written beside itself under a temporary name and
+    renamed once whole, so an interrupted build never leaves a zip that looks finished.
+
+    Raises:
+        ToolRefusal: a low model file is missing or the zip cannot be written.
+    """
+    files = [product_model_file(folder, readable_id, LOW_MODEL_WORD, ext) for ext in LOW_MODEL_EXTS]
+    target = out / f"{readable_id}{UPLOAD_ZIP_SUFFIX}"
+    temp = out / (target.name + ZIP_TEMP_SUFFIX)
+    try:
+        with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for path in files:
+                archive.write(path, arcname=path.name)
+        os.replace(temp, target)
+    except OSError as exc:
+        raise ToolRefusal(f"{readable_id}: the upload archive {target} could not be written: {exc}") from exc
+    return target
+
+
+class SketchfabWebClient:
+    """The real Sketchfab client of the approved-product path: ordinary Python, the token in memory only."""
+
+    def __init__(self, opener=None):
+        """`opener`: None sends through sketchfab_lookup's own default opener, the one network sender."""
+        self.opener = opener
+
+    def upload(self, token: str, zip_path: Path, title: str, description: str, tags: list) -> str:
+        """POST /v3/models with the archive, title, description and tags; the new model's uid.
+
+        Raises:
+            sketchfab_copy.SketchfabCopyError: the archive cannot be read, the API refused, or its
+                answer names no uid.
+        """
+        try:
+            data = Path(zip_path).read_bytes()
+        except OSError as exc:
+            raise sketchfab_copy.SketchfabCopyError(f"{zip_path} cannot be read for upload: {exc}") from exc
+        fields = {"name": title, "description": description, "tags": list(tags), "isPublished": False}
+        body, content_type = sketchfab_lookup._multipart_body_with_file(fields, "modelFile", Path(zip_path).name, data)
+        request = urllib.request.Request(SKETCHFAB_UPLOAD_URL, data=body, method="POST",
+                                         headers={"Authorization": f"Token {token}", "Content-Type": content_type})
+        answer = sketchfab_lookup._send_request(request, self.opener, f"an upload of {Path(zip_path).name}")
+        try:
+            uid = json.loads(answer.decode("utf-8")).get("uid")
+        except (ValueError, AttributeError) as exc:
+            raise sketchfab_copy.SketchfabCopyError(f"Sketchfab's answer to the upload is not JSON: {exc}") from exc
+        if not uid:
+            raise sketchfab_copy.SketchfabCopyError("Sketchfab's answer to the upload names no model uid")
+        return uid
+
+    def finish(self, token: str, uid: str, orientation=None) -> list:
+        """Shading, a black background, the orientation when given, then public and never downloadable.
+
+        Returns:
+            Notes a person reads (a viewer or visibility call that failed, or a downloadable model).
+        """
+        notes = []
+        try:
+            sketchfab_lookup.patch_model_options(token, uid, shading=sketchfab_lookup.SHADING_SHADELESS,
+                                                 background=BACKGROUND_BLACK, orientation=orientation,
+                                                 opener=self.opener)
+        except sketchfab_copy.SketchfabCopyError as exc:
+            notes.append(f"viewer options not applied: {exc}")
+        try:
+            warning = sketchfab_lookup.publish_publicly(token, uid, opener=self.opener)
+            if warning:
+                notes.append(warning)
+        except sketchfab_copy.SketchfabCopyError as exc:
+            notes.append(f"visibility not confirmed: {exc}")
+        return notes
+
+
+def _sketchfab_place(lay, settings) -> str:
+    """The name of the Sketchfab place of the places settings; ToolRefusal when none is listed."""
+    try:
+        places = lay.store_places(settings, SKETCHFAB_STORE)
+    except lay.LayoutError as exc:
+        raise ToolRefusal(f"the Sketchfab store of the 3D places settings could not be read: {exc}") from exc
+    if not places:
+        raise ToolRefusal("the 3D places settings list no Sketchfab place, so a publish could not be recorded "
+                          "in the copies index; nothing was sent")
+    return places[0].name
+
+
+def record_sketchfab_copy(row: dict, place: str, url: str, product_copy: str) -> str:
+    """The Sketchfab line of the copies index for one published survey (once); its copy id."""
+    readable_id = row["readable_id"]
+    for line in _registry().copies_for(short_id=readable_id, what=COPY_WHAT_SKETCHFAB):
+        if line.get("link") == url:
+            return line["copy_id"]
+    parts = registry_client.naming().id_parts(readable_id)
+    return _registry().record_copy({"site": parts["site"], "transect": parts["transect"],
+                                    "season_set": _season_of(readable_id), "short_id": readable_id,
+                                    "what": COPY_WHAT_SKETCHFAB, "place": place, "relative_path": "",
+                                    "link": url, "check_state": CHECK_NOT_READ,
+                                    "note": f"published from the approved product copy {product_copy}"},
+                                   registry_client.ACTOR)
+
+
+def _proven_product_copy(readable_id: str) -> str:
+    """The copy id of the proven products line Approve recorded (approved_product_folder checked one exists)."""
+    lines = [line for line in _registry().copies_for(short_id=readable_id, what=COPY_WHAT_PRODUCT)
+             if line.get("check_state") == CHECK_MATCHED]
+    return lines[0]["copy_id"]
+
+
+def publish_product(row: dict, settings: dict, out: Path, folder: Path, place: str, dry_run: bool,
+                    site_names: dict, reference_angle: Optional[tuple], client, log) -> dict:
+    """Upload the sealed low model of an approved survey and record it; never writes into `folder`.
+
+    Returns:
+        process_survey's record ("published" or "dry_run"); the keyring is read only when publishing.
+
+    Raises:
+        ToolRefusal: a real publish of a timepoint of the test site TEST, refused before the key is read.
+    """
+    readable_id = row["readable_id"]
+    record = {"readable_id": readable_id, "status": None, "reason": "", "sketchfab_url": None}
+    zip_path = build_upload_zip(folder, readable_id, out)
+    title, description = title_and_description(row, readable_id, settings, site_names)
+    plan = {"readable_id": readable_id, "product_folder": str(folder), "zip_path": str(zip_path),
+           "publish": not dry_run, "title": title, "description": description, "tags": settings["tags"],
+           "code": code_record.block(drive_root=locations.vicarius_root().parent)}
+    (out / PLAN_NAME).write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    log(f"approved product folder is {folder}; upload archive {zip_path}")
+    if dry_run:
+        record.update(status="dry_run", reason=f"built {zip_path.name}; nothing uploaded and no key read")
+        log("dry run: built the upload archive; nothing uploaded and no key read")
+        return record
+    log(f"reading the Sketchfab token from the keyring ({settings['keyring_entry']})")
+    token = read_sketchfab_token(settings["keyring_entry"])
+    uploaded_at = sketchfab_copy.now_ast_iso()
+    uid = client.upload(token, zip_path, title, description, settings["tags"])
+    url = sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid=uid)
+    # The facts first: once sketchfab_uploaded_at is written, a rerun skips this survey rather than
+    # uploading a second model, even if the copies line below fails. Only the four publish facts:
+    # faces, texture size and colour check describe the low model build Voyager 2 recorded, and a
+    # publish of that sealed model leaves them as they are.
+    registry_client.facts(readable_id, {"sketchfab_uploaded_at": uploaded_at, "sketchfab_title": title,
+                                        "sketchfab_url": url, "sketchfab_uid": uid})
+    copy_id = record_sketchfab_copy(row, place, url, _proven_product_copy(readable_id))
+    for note in client.finish(token, uid, _product_orientation(folder, readable_id, reference_angle, log)):
+        log(note)
+    record.update(status="published", sketchfab_url=url)
+    log(f"published: {url} (copies line {copy_id})")
+    return record
+
+
+def _product_orientation(folder: Path, readable_id: str, reference_angle: Optional[tuple], log):
+    """The orientation option of the sealed low model against the reference axis, or None."""
+    if reference_angle is None:
+        return None
+    try:
+        vertices = sketchfab_metadata.read_obj_vertices(str(product_model_file(folder, readable_id, LOW_MODEL_WORD)))
+        angle, axis = sketchfab_metadata.long_axis_angle_degrees(vertices)
+        return sketchfab_metadata.orientation_option(reference_angle[0], reference_angle[1], angle, axis)
+    except (ToolRefusal, sketchfab_copy.SketchfabCopyError) as exc:
+        log(f"orientation not computed for {readable_id}: {exc}")
+        return None
 
 
 def now_ast() -> str:
@@ -397,10 +720,15 @@ def _remove_fetched_model_copy(model_folder: Path, out: Path, log) -> None:
 def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dry_run: bool,
                    timeout_s: float, site_names: Optional[dict] = None,
                    reference_angle: Optional[tuple] = None, ssh_run=None, run=None,
-                   stage_root: Optional[Path] = None, reencode_run=None) -> dict:
+                   stage_root: Optional[Path] = None, reencode_run=None, client=None) -> dict:
     """Build, and (unless dry_run) publish, one survey's Sketchfab copy; never raises.
 
+    A survey of the new places (is_product_survey) is published only once approved in ATLAS, from
+    its sealed low model, through `client`; every other survey keeps the Metashape build below.
+
     Parameters:
+        client: the Sketchfab client of the approved-product path; None means SketchfabWebClient()
+            (tests pass a stand-in, so no test ever uploads).
         site_names: the platform's own site code table (flyover.read_site_names's own shape),
             for the title and description; {} by default (every title then falls back to the
             bare site code, build_title's own rule), since a caller that does not care about the
@@ -427,6 +755,12 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
     readable_id = row["readable_id"]
     record = {"readable_id": readable_id, "status": None, "reason": "", "sketchfab_url": None}
     out = output_root / readable_id
+    try:
+        refuse_sealed_output(out, readable_id, "Sketchfab")
+    except ToolRefusal as exc:
+        record.update(status="refused", reason=str(exc))
+        print(f"{now_ast()} LO: refused: {exc}", flush=True)
+        return record
     out.mkdir(parents=True, exist_ok=True)
     log_path = out / LOG_NAME
 
@@ -438,6 +772,11 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
             handle.write(line + "\n")
 
     try:
+        # A timepoint of the test site TEST is a test and only a test: a real run is refused here, on
+        # every path and with or without --force, before any key is read or any plan is made.
+        if not dry_run and _registry().is_test_row(readable_id):
+            raise ToolRefusal(f"{readable_id}: a timepoint of the test site is only ever built with --dry-run; "
+                              f"nothing was uploaded and no key read")
         # Review D7: --readable-id can name any row, not only one the no-argument mode would
         # have listed; refuse unless this survey's own step2_status reads complete and no real
         # Voyager 2 turn currently holds it (a turn in progress can leave models/<id>/ with an
@@ -457,6 +796,13 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
             excluded = flyover.skip_reason(readable_id)
             if excluded:
                 raise ToolRefusal(f"{readable_id}: {excluded}; rerun with --force to publish it anyway")
+        # Design R6: a survey of the new places leaves this machine only after Approve in ATLAS;
+        # every check of that path runs here, before anything is built, read or sent.
+        lay, places = _layout()
+        product_folder = None
+        if is_product_survey(row, lay, places):
+            product_folder = approved_product_folder(readable_id, lay, places)
+            sketchfab_place = _sketchfab_place(lay, places)
         if not force:
             # Review D4: an upload whose link lookup never resolved still has sketchfab_uploaded_at
             # recorded, so the skip check honours that fact too, not only sketchfab_url, or a
@@ -465,10 +811,16 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
             already_at = registry_client.fact_value(readable_id, "sketchfab_uploaded_at")
             if already_url or already_at:
                 reason = already_url or f"uploaded at {already_at} (link not yet confirmed)"
+                if product_folder is not None and already_url:
+                    # A publish whose copies line was not written (stopped after its facts) gets it now.
+                    record_sketchfab_copy(row, sketchfab_place, already_url, _proven_product_copy(readable_id))
                 record.update(status="skipped", sketchfab_url=already_url,
                               reason=f"already published ({reason}); rerun with --force to publish again")
                 log(f"skipped: already published ({reason})")
                 return record
+        if product_folder is not None:
+            return publish_product(row, settings, out, product_folder, sketchfab_place, dry_run, site_names,
+                                   reference_angle, client or SketchfabWebClient(), log)
         log("resolving the delivered model folder")
         model_folder = resolve_model_folder(row, readable_id, output_root, ssh_run=ssh_run, stage_root=stage_root)
         obj_path = model_folder / f"{readable_id}.obj"
@@ -597,6 +949,10 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
     except ToolRefusal as exc:
         record.update(status="refused", reason=str(exc))
         log(f"refused: {exc}")
+        return record
+    except sketchfab_copy.SketchfabCopyError as exc:
+        record.update(status="failed", reason=str(exc))
+        log(f"failed: {exc}")
         return record
     except Exception as exc:  # one survey's bug must never stop the batch
         record.update(status="failed", reason=f"unexpected {type(exc).__name__}: {exc}")

@@ -48,9 +48,10 @@ def test_output_root_follows_the_override(monkeypatch, tmp_path):
     assert fbatch.output_root() == tmp_path / "custom"
 
 
-def test_output_root_defaults_to_driver_staging_flyover(monkeypatch):
+def test_output_root_defaults_to_a_sibling_of_the_voyager2_stage(monkeypatch, tmp_path):
     monkeypatch.delenv(fbatch.OUTPUT_ENV, raising=False)
-    assert fbatch.output_root() == Path("/mnt/rip/driver_staging/flyover")
+    monkeypatch.setenv("VOYAGER2_STAGE_ROOT", str(tmp_path / "driver_staging" / "voyager2_stage"))
+    assert fbatch.output_root() == tmp_path / "driver_staging" / "flyover"
 
 
 # -- requested_ids --------------------------------------------------------------------------------

@@ -229,12 +229,12 @@ locations:
     env: "FLYOVER_BATCH_OUTPUT_ROOT"
     default: "/mnt/rip/driver_staging/flyover"
     kind: "work"
-    purpose: "Where tools/flyover_batch.py writes the flyover video of a finished survey."
+    purpose: "Where tools/flyover_batch.py writes the flyover video of a finished survey: the folder flyover beside the Voyager 2 stage, inside the Workbench the driver's config/nas.yaml names, unless the variable is set."
   sketchfab_output:
     env: "SKETCHFAB_OUTPUT_ROOT"
     default: "/mnt/rip/driver_staging/sketchfab"
     kind: "work"
-    purpose: "Where tools/sketchfab_publish.py builds the Sketchfab copy of a finished survey."
+    purpose: "Where tools/sketchfab_publish.py builds the Sketchfab copy of a finished survey: the folder sketchfab beside the Voyager 2 stage, inside the Workbench the driver's config/nas.yaml names, unless the variable is set."
   scratch:
     env: "VICARIUS_3D_PHASE2_SCRATCH"
     default: "/mnt/rip/vicarius_scratch/3D_phase2"

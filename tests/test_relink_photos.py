@@ -282,6 +282,43 @@ def test_failed_write_removes_its_own_files(analysis, capsys, monkeypatch):
     assert not any(p.exists() for p in kept_paths(psx)) and not made[0].exists()
 
 
+@pytest.mark.parametrize("taken", ["kept folder", "kept psx"])
+def test_a_relink_racing_another_never_removes_the_others_files(analysis, capsys, monkeypatch, taken):
+    folder = analysis.joinpath(*PROJECT_REL)
+    psx = moved_project(folder)
+    kept_psx, kept_files = kept_paths(psx)
+    real_check = rp.check_apply_place
+    before = snapshot(folder)
+
+    def another_relink_keeps_first(psx_path, root):
+        real_check(psx_path, root)
+        if taken == "kept folder":
+            kept_files.mkdir()
+            (kept_files / "theirs.txt").write_text("the other relink's", encoding="utf-8")
+        else:
+            kept_psx.write_text("the other relink's", encoding="utf-8")
+
+    monkeypatch.setattr(rp, "check_apply_place", another_relink_keeps_first)
+    code, _out, err = relink(capsys, psx, folder / "frames", apply=True)
+    assert code == rp.EXIT_REFUSED and "not made by this relink" in err and "unchanged" in err
+    theirs = kept_files / "theirs.txt" if taken == "kept folder" else kept_psx
+    assert theirs.read_text(encoding="utf-8") == "the other relink's"
+    after = snapshot(folder)
+    assert {k: v for k, v in after.items() if ".pre-relink" not in k} == before
+    assert (kept_files.exists(), kept_psx.exists()) == ((True, False) if taken == "kept folder" else (False, True))
+
+
+def test_a_stale_temporary_file_is_never_written_over(analysis, capsys):
+    folder = analysis.joinpath(*PROJECT_REL)
+    psx = moved_project(folder)
+    stale = frame_zip(psx, 0).with_name(f"frame.zip.relink-tmp{os.getpid()}")
+    stale.write_bytes(b"left by a stopped run")
+    before = snapshot(folder)
+    code, _out, err = relink(capsys, psx, folder / "frames", apply=True)
+    assert code == rp.EXIT_REFUSED and str(stale) in err
+    assert snapshot(folder) == before and not any(p.exists() for p in kept_paths(psx))
+
+
 def test_command_line_dry_run_then_apply(analysis, capsys):
     folder = analysis.joinpath(*PROJECT_REL)
     psx = moved_project(folder)

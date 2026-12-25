@@ -136,3 +136,8 @@ def test_every_output_binds_a_descriptor_and_every_parameter_has_a_tooltip():
         if name not in ("purpose", "yes"):
             assert any(p["name"] == name for p in data["parameters"]), key
         assert flag in {a for action in run_phase2.build_parser()._actions for a in action.option_strings}
+
+
+def test_module_yaml_is_the_only_place_the_version_is_written():
+    readme = (CLONE / "README.md").read_text(encoding="utf-8")
+    assert "Version:" not in readme, "README.md states a version; module.yaml is the only place it is written"

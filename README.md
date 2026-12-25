@@ -2,7 +2,7 @@
 
 VOYAGER 2 exports the delivered products of one manually edited TCRMP transect: digital elevation model (DEM), full resolution orthomosaic, textured OBJ, markers for VIGIL (module `tagfab`), reports and the Voyager 2 project.
 
-- Tags: 3D, TCRMP | Version: 1.0.0 | Status: active, real runs behind the Atlas control panel's run switch | Owner: Lauren K Olinger
+- Tags: 3D, TCRMP | Status: active, real runs behind the Atlas control panel's run switch | Owner: Lauren K Olinger
 - Repo: `vicarius/modules/3D_phase2/github_repo` (`laurenkolinger/3D_phase2`) | Related studies: `S2_3D_structure`
 - Spec: `/mnt/rip/vicarius_drive/docs/superpowers/specs/2026-09-26-chain-d-voyager2-and-space-guard-design.md` (Amendment 1 governs). The design brief kept in the Voyager 1 module from before Voyager 2 existed, `/mnt/rip/vicarius_drive/vicarius/modules/3D_phase_1/STEP2_HANDOFF.md`, is superseded and stays for history.
 

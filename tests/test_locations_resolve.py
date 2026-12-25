@@ -142,3 +142,26 @@ def test_the_site_table_with_nothing_set_is_todays(monkeypatch):
 def test_no_frozen_site_table_path_is_left_for_a_caller_to_read():
     import flyover
     assert not hasattr(flyover, "DEFAULT_SITE_TABLE")
+
+
+def test_the_step2_reports_folder_follows_the_platform_root(monkeypatch, tmp_path):
+    monkeypatch.delenv(locations.REGISTRY_ROOT_ENV, raising=False)
+    monkeypatch.setenv("VICARIUS_ROOT", str(tmp_path))
+    assert flyover_batch.default_snapshots_root() == tmp_path / "_METADATA" / "3d" / "snapshots"
+
+
+def test_the_step2_reports_folder_follows_the_registry_root_the_writer_follows(monkeypatch, tmp_path):
+    monkeypatch.setenv(locations.REGISTRY_ROOT_ENV, str(tmp_path / "registry"))
+    assert flyover_batch.default_snapshots_root() == tmp_path / "registry" / "snapshots"
+
+
+def test_the_step2_reports_folder_with_nothing_set_is_todays(monkeypatch):
+    monkeypatch.delenv(locations.REGISTRY_ROOT_ENV, raising=False)
+    monkeypatch.delenv("VICARIUS_ROOT", raising=False)
+    assert flyover_batch.default_snapshots_root() == Path(TODAY["platform_root"]) / "_METADATA" / "3d" / "snapshots"
+
+
+def test_the_altitude_lookup_reads_the_resolved_reports_folder(monkeypatch, tmp_path):
+    monkeypatch.setenv(locations.REGISTRY_ROOT_ENV, str(tmp_path / "registry"))
+    _altitude, note = flyover_batch.diver_altitude_from_step2_report("NO_SUCH_SURVEY")
+    assert str(tmp_path / "registry" / "snapshots") in note

@@ -38,7 +38,7 @@ import registry_client  # noqa: E402
 import sketchfab_publish  # noqa: E402
 
 READABLE_ID = fake_project.IDS[0]
-REAL_SNAPSHOTS_ROOT = Path("/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/snapshots")
+REAL_SNAPSHOTS_ROOT = fbatch.default_snapshots_root()  # the folder the lookup itself reads
 PDFTOTEXT_MISSING = shutil.which("pdftotext") is None
 
 # -- output_root --------------------------------------------------------------------------------

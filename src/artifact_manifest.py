@@ -26,7 +26,7 @@ import locations
 
 # The module.yaml version, repeated here because this file also loads inside Metashape's Python;
 # tests/test_cli_contract.py holds the two equal.
-MODULE_VERSION = "1.1.0"
+MODULE_VERSION = "1.2.0"
 AST = timezone(timedelta(hours=-4))
 MANIFEST_NAME = "manifest.csv"
 HEADERS = ["timestamp", "module_version", "project", "model_id", "artifact", "action", "path", "details"]

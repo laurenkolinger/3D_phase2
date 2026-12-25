@@ -13,7 +13,7 @@
 name: "3D_phase2"
 display_name: "VOYAGER 2"
 tags: ["3D", "TCRMP"]
-version: "1.1.0"
+version: "1.2.0"
 contract: 2
 description: "Exports the delivered products of an edited TCRMP transect: DEM, full resolution orthomosaic, textured OBJ, markers for VIGIL, reports and the Voyager 2 project"
 author: "Lauren K Olinger"
@@ -54,6 +54,14 @@ outputs:
     eml: true
   - dataset: "3D_phase2_vigil_manifest"
     path_template: "${output_folder}/vigil_manifest.json"
+    eml: true
+  # One season's sealed products, made from the output folder by src/seal_product.py (execute_seal)
+  # after a run on the new places: a flat folder named for the readable id under the product root
+  # the caller passes (the local product folder of the path library, or the move tool's transit
+  # folder), closed by MANIFEST.sha256. The runner knows no ${product_root}, so it writes no
+  # sidecar for this folder; the eight entries above keep the output folder paths every run writes.
+  - dataset: "3D_phase2_product_folder"
+    path_template: "${product_root}/{readable_id}/"
     eml: true
   # 3D_phase2_texture_tone (colour/{readable_id}_tone.json) is drafted at
   # deploy/descriptors/3D_phase2_texture_tone.yaml, status draft, schema 1.0.0; this entry is added here

@@ -24,7 +24,7 @@ FILES = sorted(p for d in ("src", "tools", "tests") for p in (CLONE / d).rglob("
 # reading and writing, which does, is never reached from inside Metashape.
 METASHAPE_SIDE = ("step2_export.py", "events.py", "measures.py", "markers_out.py", "space_check.py",
                   "tiff_check.py", "fileio.py", "raster_extent.py", "preview.py", "texture_tone.py",
-                  "sketchfab_copy.py")
+                  "sketchfab_copy.py", "seal_product.py")
 TOOLS_METASHAPE_SIDE = ("probe_own_extent.py",)
 RETIRED_MOUNT = "/mnt/" + "vicarius_drive"
 # src/gpu_claim.py is a verbatim copy of the platform's reference client

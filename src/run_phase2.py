@@ -116,6 +116,8 @@ TEST_RUN_KIND, DRIVER_RUN_KIND = "test", "driver"   # manifest_out.RUN_KINDS
 # driver's turn stops at its module stage and uploads nothing.
 REAL_TURN_PSX_CAP_GB = 50
 MANIFEST_NAME = "vigil_manifest.json"
+# The shared season library (psx_seasons.chunk_role) a run on the new places hands step2_export.py.
+SEASONS_LIB_REL = ("_METADATA", "3d", "seasons")
 # The manifest header's description of where every raster sits: the chunk
 # world frame the manual edit placed every chunk in, seen from above.
 COORDINATE_FRAME = "chunk world frame after manual edit placement"
@@ -555,6 +557,11 @@ class Run:
         self.started = time.monotonic()
         self.started_at = now_ast()
         self.log = None
+        # The places a real run's copy sits on: the old turn shape, or the new places of the 3D path
+        # library (locations.LAYOUT_NEW), whose settings are then kept for the psx_file read.
+        self.layout = locations.LAYOUT_OLD
+        self.places = None
+        self.low_model_only = False
 
     # -- resolution ---------------------------------------------------------------
 
@@ -603,7 +610,8 @@ class Run:
         if (site, transect) != (self.rows[0]["site"], self.rows[0]["transect"]):
             raise Refusal(f"{self.processing.name} is not the processing folder of {self.rows[0]['site']} "
                           f"{self.rows[0]['transect']}")
-        expected = None if self.test else os.path.basename(self.rows[0].get("psx_file") or "") or None
+        expected = None if self.test else locations.expected_psx_name(
+            self.rows[0].get("psx_file") or "", f"{site}_{transect}", self.places)
         self.psx = locations.the_psx(self.processing, expected)
         self.output = locations.output_folder(self.processing)
         try:
@@ -618,6 +626,12 @@ class Run:
         self.sketchfab_setting_ignored = (bool(self.params["sketchfab"]["enabled"])
                                           and args.sketchfab != SKETCHFAB_ON)
         self.params["sketchfab"]["enabled"] = args.sketchfab == SKETCHFAB_ON
+        if self.layout == locations.LAYOUT_NEW:
+            # A run on the new places builds the low model and never publishes (design R6: nothing
+            # leaves this machine before Approve; publishing reads the approved product folder), so the
+            # Sketchfab key is never read, whatever --sketchfab says; start() names this on the console.
+            self.params["sketchfab"]["enabled"] = False
+            self.low_model_only = True
         # --sketchfab-description-template overrides the setting for this run only, the same way
         # (review, T20261107: the Voyager 2 setup window shows the setting's own text so Lauren can
         # edit it per batch); parsed here, eagerly, so a broken template is refused before Metashape
@@ -667,7 +681,30 @@ class Run:
         if not value or ":" in value.split("/")[0] or not os.path.isabs(value):
             raise Refusal(f"the processing folder is on the Shelf ({value}); Voyager 2 runs only on a local "
                           f"copy the driver pulled back")
-        return locations.validate_turn_folder(value, locations.stage_root(root), locations.edit_bench(root))
+        stage = locations.stage_root(root)
+        folder = locations.validate_turn_folder(value, stage, locations.edit_bench(root))
+        self.layout = locations.turn_folder_layout(folder, stage)
+        if self.layout == locations.LAYOUT_NEW:
+            self.places = locations.places_settings(root)
+            self._check_new_places_source(folder)
+        return folder
+
+    def _check_new_places_source(self, folder: Path) -> None:
+        """A run on the new places names its build: the transect's working copy, or an old Shelf folder.
+
+        Raises:
+            Refusal: a --shelf-source inside a store tree that is not the working
+                copy of this transect, or text the path library refuses.
+        """
+        lay = locations.layout_library()
+        try:
+            found = lay.parse_store_path(self.places, self.args.shelf_source)
+        except lay.LayoutError as exc:
+            raise Refusal(f"--shelf-source {self.args.shelf_source!r} cannot be read: {exc}") from exc
+        name = folder.name[:-len(locations.PROCESSING_SUFFIX)]
+        if found is not None and (found.store != locations.WORKING_STORE or found.transect != name):
+            raise Refusal(f"--shelf-source {self.args.shelf_source} is in the {found.store} store of "
+                          f"{found.transect}, not the working copy of {name}")
 
     # -- preflight -------------------------------------------------------------------
 
@@ -794,10 +831,13 @@ class Run:
         if self.sketchfab_setting_ignored:
             self.say("VOYAGER 2: a parameter file sets sketchfab.enabled, but this run was not told "
                      "--sketchfab on, so it publishes nothing to Sketchfab")
+        if self.low_model_only:
+            self.say("VOYAGER 2: this copy is on the new places, so the run builds the low model and publishes "
+                     "nothing to Sketchfab; publishing reads the sealed product folder after Approve")
         reading = code_record.block(drive_root=locations.vicarius_root().parent)
         written = run_state.update_project_json(
             str(self.run_dir), steps={1: "running"}, current_step=1,
-            project_dir=str(self.processing), sketchfab=sketchfab_choice,
+            project_dir=str(self.processing), sketchfab="off" if self.low_model_only else sketchfab_choice,
             sketchfab_description_template=template_choice, code=reading,
             access={"initials": self.initials, "action": "start",
                     "purpose": self.args.purpose or f"Voyager 2 {self.run_id}"})
@@ -840,6 +880,11 @@ class Run:
                 "scale_utils_dir": str(self.scale_utils_dir), "force": self.args.force,
                 "pause_sentinel": str(self.processing / PAUSE_SENTINEL), "gpu_mask": self.gpu_mask,
                 "psx_out": psx_out, "code": self.code}
+        if self.layout == locations.LAYOUT_NEW:
+            # Read by step2_export.py only on the new places: the low model is built and never
+            # published, and the save check reads chunk roles through the shared season library.
+            plan.update({"layout_version": self.layout, "low_model_only": self.low_model_only,
+                         "seasons_lib_dir": str(locations.vicarius_root().joinpath(*SEASONS_LIB_REL))})
         path = self.run_dir / PLAN_NAME
         path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
         return path

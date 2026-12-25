@@ -102,6 +102,7 @@ DEM_BYTES_PER_PIXEL = 6
 OBJ_BYTES_PER_FACE = 120
 TEXTURE_BYTES_PER_TEXTURE = 2_200_000_000
 PSX_SAMPLE_CAMERAS = 5
+REFERENCE_ROLE = "reference"    # psx_seasons.REFERENCE_ROLE, the role of an appended reference chunk
 DEM_NODATA = -32767.0
 REPORT_FONT_SIZE = 12
 PREVIEW_TMP_STEM = ".preview_tmp"
@@ -1008,6 +1009,9 @@ class Exporter:
             published without ever reaching that function.
         """
         settings = self.params["sketchfab"]
+        if self.plan.get("low_model_only"):
+            # A run on the new places builds and checks the low model and never publishes it.
+            settings = {**settings, "enabled": True}
         excluded = flyover.skip_reason(readable_id)
         if excluded:
             return sketchfab_copy.skipped_result(
@@ -1022,7 +1026,8 @@ class Exporter:
             texture_size_px=settings.get("texture_size_px"),
             description_template=settings.get("description_template"))
         plan = {"readable_id": readable_id, "obj_path": model_export.get("path"), "output_folder": self.out,
-                "settings": settings, "publish": self.plan.get("run_kind") == DRIVER_RUN_KIND,
+                "settings": settings,
+                "publish": self.plan.get("run_kind") == DRIVER_RUN_KIND and not self.plan.get("low_model_only"),
                 "title": title, "description": description, "tags": settings["tags"]}
         try:
             record = sketchfab_copy.run_sketchfab_copy(self.ms, self.doc, plan)
@@ -1371,7 +1376,7 @@ class Exporter:
                                      mode)
         colour = self.run_step(result, "colour_correction", readable_id,
                                lambda: self.step_colour_correction(readable_id, ortho, result), mode)
-        if self.params["sketchfab"]["enabled"]:
+        if self.params["sketchfab"]["enabled"] or self.plan.get("low_model_only"):
             # Guarded here, not only inside step_sketchfab, for the same reason the flyover guard
             # below is: run_step always announces a "stage" event before calling its function, so
             # calling it at all while the setting is off would put a "sketchfab" stage on every
@@ -1406,8 +1411,36 @@ class Exporter:
 
     # -- the Voyager 2 psx ------------------------------------------------------------
 
+    def chunk_role(self, chunk) -> str:
+        """A chunk's VICARIUS role through the shared season library ("" or "reference").
+
+        Only a run on the new places names the library (plan "seasons_lib_dir"),
+        and only its projects can hold appended reference chunks; on the old
+        places every chunk is the run's own, as before.
+
+        Raises:
+            RuntimeError: the library named cannot be imported, or the chunk
+                carries a role VICARIUS never writes.
+        """
+        folder = self.plan.get("seasons_lib_dir")
+        if not folder:
+            return ""
+        if folder not in sys.path:
+            sys.path.append(folder)     # last, so no library file shadows a module of this run
+        try:
+            import psx_seasons
+        except ImportError as exc:
+            raise RuntimeError(f"the season library at {folder} could not be imported: {exc}") from exc
+        try:
+            return psx_seasons.chunk_role(chunk)
+        except psx_seasons.PsxSeasonError as exc:
+            raise RuntimeError(str(exc)) from exc
+
     def verify_saved_psx(self, path: str) -> int:
         """Reopen the saved psx read only and check every chunk is there and sampled photos resolve.
+
+        A reference chunk (an earlier season appended for alignment on the new
+        places) is skipped: its photos stay on the finished store.
 
         Returns:
             How many chunks of the saved psx still hold an orthomosaic or DEM asset.
@@ -1422,6 +1455,10 @@ class Exporter:
         if missing:
             raise RuntimeError(f"the saved psx lacks {', '.join(missing)}")
         for chunk in check.chunks:
+            if self.chunk_role(chunk) == REFERENCE_ROLE:
+                if chunk.label in self.plan["ids"]:
+                    raise RuntimeError(f"the saved psx marks {chunk.label}, a season of this run, as a reference")
+                continue    # an appended reference season: its photos are on the finished store, not here
             sample = [c for c in chunk.cameras if c.photo is not None][:PSX_SAMPLE_CAMERAS]
             lost = [c.photo.path for c in sample if not self.photo_exists(c.photo.path, path)]
             if lost:

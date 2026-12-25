@@ -47,7 +47,7 @@ Each item restates a rule from the `Modules` section of `/mnt/rip/vicarius_drive
 ## Tests
 
 - `python3 tests/test_house_rules.py` from this clone scans every Markdown file for em and en dashes, the banned verb and its forms, and emoji, skipping backtick code spans and fenced code blocks. It prints `PASS` or the offending `file:line` list and exits 1. It runs before every commit that touches prose.
-- The suite is pytest: `bash tests/run_all_tests.sh` from this clone (it uses `/mnt/rip/vicarius_drive/vicarius_ui_os/.venv/bin/python`). The fake Metashape in `tests/fake_metashape/` stands in for the real one, so no test starts Metashape or touches a card; a test that must stub `subprocess` does it inside the test (never at module level, which would leak into the end-to-end tests that run the fake executable).
+- The checks `module.yaml` declares are `bash tests/run_checks.sh quick` (the unit tests, under two minutes) and `bash tests/run_checks.sh full` (the whole pytest suite, which `bash tests/run_all_tests.sh` also runs), from this clone; both use `/mnt/rip/vicarius_drive/vicarius_ui_os/.venv/bin/python` unless `VICARIUS_MODULE_PYTHON` names another. The fake Metashape in `tests/fake_metashape/` stands in for the real one, so no test starts Metashape or touches a card; a test that must stub `subprocess` does it inside the test (never at module level, which would leak into the end-to-end tests that run the fake executable).
 - Code that runs inside Metashape (`src/step2_export.py` and the pure modules it imports) stays Python 3.9: `tests/test_code_rules.py` parses those files with `feature_version=(3, 9)`.
 
 ## Provenance

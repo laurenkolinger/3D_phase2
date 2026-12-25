@@ -35,7 +35,10 @@ SETTINGS = {"enabled": True, "max_faces": 1000, "texture_size_px": 64, "max_uplo
            "is_private": True, "is_draft": False, "keyring_entry": "sketchfab_api_key", "tags": ["TCRMP"],
            "reencode_interpreter": "/fake/reencode/python"}
 PRODUCTS_PLACE = "archivep_test"      # the products place of the shared fixture
+OLD_WORKBENCH_PLACE = "staging_test"  # the fixture's old Workbench: an old place whose kind is local
 UID = "abc123uid"
+# What a Voyager 2 run on the new places records when it builds and checks the low model.
+BUILD_FACTS = {"sketchfab_faces": "1000", "sketchfab_texture_px": "64", "sketchfab_colour_check": "pass"}
 
 
 class StandInClient:
@@ -100,6 +103,16 @@ def _local_row(world) -> dict:
     """The row as a new-places run leaves it: output_location on the local processing place."""
     root = world["lay"].local_stage_folder(world["settings"], "voyager2").place.root
     return dict(world["row"], output_location=f"{root}/voyager2/batch/MRS_T1/MRS_T1_3doutput")
+
+
+def _old_workbench_row(world) -> dict:
+    """An old-places timepoint whose output is still on the old Workbench (an old place of kind local),
+    not yet deposited on the Shelf, with its delivered model folder there; the row."""
+    root = world["lay"].place_named(world["settings"], OLD_WORKBENCH_PLACE).root
+    output = Path(root) / "voyager2_stage" / "batch_v2_20261101-000000" / "turn001" / "MRS_T1_3doutput"
+    (output / "models" / SHORT_ID).mkdir(parents=True)
+    (output / "models" / SHORT_ID / f"{SHORT_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    return dict(world["row"], output_location=str(output))
 
 
 def _manifest_text(folder: Path) -> str:
@@ -174,6 +187,40 @@ def test_publish_records_sketchfab_copy_line(world, monkeypatch):
     assert uploaded[0][2].parent == world["tmp"] / "out" / SHORT_ID
     assert _manifest_text(world["folder"]) == before
     assert world["lay"].check_seal(str(world["folder"])).passed
+
+
+def test_publish_keeps_the_low_model_build_facts(world, monkeypatch):
+    """The faces, texture size and colour check of the low model build stay beside the new link."""
+    _approve(world)
+    registry_client.facts(SHORT_ID, {"sketchfab_faces": 1000, "sketchfab_texture_px": 64,
+                                     "sketchfab_colour_check": "pass"})
+    monkeypatch.setattr(sp, "read_sketchfab_token", lambda entry: "test-token-not-real")
+
+    record = sp.process_survey(_local_row(world), SETTINGS, world["tmp"] / "out", force=False, dry_run=False,
+                               timeout_s=60, run=_never, client=StandInClient())
+
+    assert record["status"] == "published", record["reason"]
+    kept = {key: registry_client.fact_value(SHORT_ID, key) for key in BUILD_FACTS}
+    assert {key: str(value) if value is not None else None for key, value in kept.items()} == BUILD_FACTS
+    assert registry_client.fact_value(SHORT_ID, "sketchfab_uid") == UID
+
+
+def test_an_old_places_survey_still_on_the_old_workbench_keeps_its_old_path(world, monkeypatch):
+    """An old-places timepoint whose output_location is on the old Workbench is built as before, not refused."""
+    called = {}
+
+    def metashape(command, **_kwargs):
+        called["command"] = command
+        return subprocess.CompletedProcess(command, 1, "", "stand-in stop")
+
+    monkeypatch.setattr(run_phase2, "detect_metashape", lambda: "/fake/metashape")
+
+    record = sp.process_survey(_old_workbench_row(world), SETTINGS, world["tmp"] / "out", force=False,
+                               dry_run=True, timeout_s=60, run=metashape, client=StandInClient())
+
+    assert "approved" not in record["reason"], record["reason"]
+    assert "command" in called
+    assert record["status"] == "failed"
 
 
 def test_publish_twice_records_one_line_and_uploads_once(world, monkeypatch):
@@ -289,6 +336,20 @@ def test_flyover_refuses_unapproved(world):
 
     assert record["status"] == "refused"
     assert "approved" in record["reason"]
+
+
+def test_flyover_renders_an_old_places_survey_still_on_the_old_workbench(world):
+    """The flyover of an old-places timepoint on the old Workbench renders its delivered model, not refused."""
+    row = _old_workbench_row(world)
+    seen = {}
+
+    record = fbatch.process_survey(row, world["tmp"] / "flyover", "/fake/blender", "/fake/python", 60.0, 1, False,
+                                   world["tmp"] / "fetch", run=_flyover_stand_in(seen), altitude_run=_never)
+
+    assert record["status"] == "rendered", record["reason"]
+    command = seen["command"]
+    model = Path(row["output_location"]) / "models" / SHORT_ID / f"{SHORT_ID}.obj"
+    assert command[command.index("--model") + 1] == str(model)
 
 
 def test_flyover_output_root_follows_the_driver_workbench(tmp_path, monkeypatch):

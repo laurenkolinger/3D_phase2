@@ -295,7 +295,7 @@ class SketchfabWebClient:
     """The real Sketchfab client of the approved-product path: ordinary Python, the token in memory only."""
 
     def __init__(self, opener=None):
-        """`opener`: urllib.request.urlopen by default."""
+        """`opener`: None sends through sketchfab_lookup's own default opener, the one network sender."""
         self.opener = opener
 
     def upload(self, token: str, zip_path: Path, title: str, description: str, tags: list) -> str:

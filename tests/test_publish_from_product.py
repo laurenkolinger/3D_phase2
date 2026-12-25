@@ -205,6 +205,25 @@ def test_publish_keeps_the_low_model_build_facts(world, monkeypatch):
     assert registry_client.fact_value(SHORT_ID, "sketchfab_uid") == UID
 
 
+def test_a_test_timepoint_is_never_published(world, monkeypatch):
+    """A timepoint of the test site TEST is built by a dry run only; a real publish is refused before the key."""
+    _approve(world)
+    monkeypatch.setattr(registry_client._lib(), "is_test_row", lambda row_or_id: row_or_id == SHORT_ID)
+    monkeypatch.setattr(sp, "read_sketchfab_token", _never)
+    client = StandInClient()
+
+    dry = sp.process_survey(_local_row(world), SETTINGS, world["tmp"] / "out", force=False, dry_run=True,
+                            timeout_s=60, run=_never, client=client)
+    real = sp.process_survey(_local_row(world), SETTINGS, world["tmp"] / "out", force=True, dry_run=False,
+                             timeout_s=60, run=_never, client=client)
+
+    assert dry["status"] == "dry_run", dry["reason"]
+    assert real["status"] == "refused"
+    assert "test" in real["reason"]
+    assert client.calls == []
+    assert world["world"].registry().copies_for(short_id=SHORT_ID, what="sketchfab") == []
+
+
 def test_an_old_places_survey_still_on_the_old_workbench_keeps_its_old_path(world, monkeypatch):
     """An old-places timepoint whose output_location is on the old Workbench is built as before, not refused."""
     called = {}

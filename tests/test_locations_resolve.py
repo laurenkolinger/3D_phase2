@@ -119,3 +119,49 @@ def test_nothing_the_module_runs_or_tests_names_the_retired_build_area():
             if RETIRED_AREA in line:
                 hits.append(f"{name}:{number}")
     assert not hits, hits
+
+
+SITE_TABLE_PARTS = ("modules", "reef_point_seg", "github_repo", "supporting_data", "site_codes.csv")
+FLYOVER_REQUIRED_ARGS = ["--out", "x.mp4", "--readable-id", "MRS_T1_2023ann", "--result-json", "r.json"]
+
+
+def test_the_site_table_follows_the_platform_root(monkeypatch, tmp_path):
+    import flyover
+    monkeypatch.setenv("VICARIUS_ROOT", str(tmp_path))
+    expected = tmp_path.joinpath(*SITE_TABLE_PARTS)
+    assert flyover.default_site_table() == expected
+    assert flyover.build_parser().parse_args(FLYOVER_REQUIRED_ARGS).site_table == str(expected)
+
+
+def test_the_site_table_with_nothing_set_is_todays(monkeypatch):
+    import flyover
+    monkeypatch.delenv("VICARIUS_ROOT", raising=False)
+    assert flyover.default_site_table() == Path(TODAY["platform_root"]).joinpath(*SITE_TABLE_PARTS)
+
+
+def test_no_frozen_site_table_path_is_left_for_a_caller_to_read():
+    import flyover
+    assert not hasattr(flyover, "DEFAULT_SITE_TABLE")
+
+
+def test_the_step2_reports_folder_follows_the_platform_root(monkeypatch, tmp_path):
+    monkeypatch.delenv(locations.REGISTRY_ROOT_ENV, raising=False)
+    monkeypatch.setenv("VICARIUS_ROOT", str(tmp_path))
+    assert flyover_batch.default_snapshots_root() == tmp_path / "_METADATA" / "3d" / "snapshots"
+
+
+def test_the_step2_reports_folder_follows_the_registry_root_the_writer_follows(monkeypatch, tmp_path):
+    monkeypatch.setenv(locations.REGISTRY_ROOT_ENV, str(tmp_path / "registry"))
+    assert flyover_batch.default_snapshots_root() == tmp_path / "registry" / "snapshots"
+
+
+def test_the_step2_reports_folder_with_nothing_set_is_todays(monkeypatch):
+    monkeypatch.delenv(locations.REGISTRY_ROOT_ENV, raising=False)
+    monkeypatch.delenv("VICARIUS_ROOT", raising=False)
+    assert flyover_batch.default_snapshots_root() == Path(TODAY["platform_root"]) / "_METADATA" / "3d" / "snapshots"
+
+
+def test_the_altitude_lookup_reads_the_resolved_reports_folder(monkeypatch, tmp_path):
+    monkeypatch.setenv(locations.REGISTRY_ROOT_ENV, str(tmp_path / "registry"))
+    _altitude, note = flyover_batch.diver_altitude_from_step2_report("NO_SUCH_SURVEY")
+    assert str(tmp_path / "registry" / "snapshots") in note

@@ -114,8 +114,17 @@ CM_PER_M = 100.0
 # READABLE_ID carry the identical pattern): <site code>_T<transect>_<year><season token>.
 READABLE_ID = re.compile(r"^(?P<site>[A-Za-z0-9]+)_T(?P<transect>\d+)_(?P<year>\d{4})(?P<season>ann|_pbl)\Z")
 SEASON_WORDS = {"ann": "Annual", "_pbl": "Post bleaching"}
-DEFAULT_SITE_TABLE = Path("/mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/github_repo/"
-                          "supporting_data/site_codes.csv")
+# The platform's site code table, under VICARIUS_ROOT (tools/texture_tone_trial.py names the same parts).
+SITE_TABLE_REL = ("modules", "reef_point_seg", "github_repo", "supporting_data", "site_codes.csv")
+
+
+def default_site_table() -> Path:
+    """The platform's site code table, <VICARIUS_ROOT>/modules/reef_point_seg/github_repo/supporting_data/site_codes.csv.
+
+    locations is imported here, not at the top: importing this module stays standard library only.
+    """
+    import locations
+    return locations.vicarius_root().joinpath(*SITE_TABLE_REL)
 
 # -- the Blender render subprocess ---------------------------------------------------------------
 
@@ -1083,7 +1092,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--readable-id", required=True, help="The survey's readable id, for the label and "
                                                            "the manifest lookup.")
     parser.add_argument("--result-json", required=True, help="Where this run's outcome is recorded.")
-    parser.add_argument("--site-table", default=str(DEFAULT_SITE_TABLE), help="The platform's site code table.")
+    parser.add_argument("--site-table", default=str(default_site_table()), help="The platform's site code table.")
     parser.add_argument("--manifest", default=None, help="An existing VIGIL manifest to read the survey's "
                                                        "date from, when one is already there.")
     parser.add_argument("--blender", default=BLENDER_DEFAULT, help="The Blender executable that renders "

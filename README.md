@@ -236,25 +236,43 @@ Voyager 2 never prompts, and every child process it starts (Metashape, colour co
 
 ### Project open check and photo relink
 
-Two tools answer whether a Metashape project still finds its photos, for a project fetched back or moved between places. Neither starts Metashape: both read the project's own files (the `.psx`, then `project.zip`, each `chunk.zip` and each `frame.zip` in its `.files` bundle).
+Two tools check and repair where a Metashape project's photos are stored, for a project whose frames sit in its own folder (`frames/<season>/` beside the `.psx`) and that was fetched back or moved between places. Neither starts Metashape: both read the project's own files (the `.psx`, then `project.zip`, each `chunk.zip` and each `frame.zip` in its `.files` bundle).
 
-`tools/project_open_check.py` answers one question: would this project open with every photo found? It reads every camera of every chunk, not a sample. A photo counts as found only when its stored path stays inside the project folder (the folder holding the `.psx`) and names a file there; a path that leaves the folder, by `..` or as an absolute path elsewhere, is reported as outside, because a copy of the folder would lose it. A chunk whose role is `reference` (an earlier season appended for alignment, whose photos stay on the finished store) is counted but does not decide the answer, as in Voyager 2's save check. Every other chunk must also have its model. Exit 0 when the project opens with every photo found, 1 when a photo or a model is missing, 2 when the project or the listing cannot be read.
+`tools/project_open_check.py` answers one question: does every stored photo path name a photo inside the project folder (the folder holding the `.psx`), and does every season chunk have its model? Whether Metashape accepts the pixels is not checked. It reads every camera of every chunk, not a sample. A photo counts as found only when its stored path stays inside the project folder and names a regular file of more than 0 bytes, reached through no link; names are compared after Unicode normalisation (NFC), so an accented name written in either form matches. A path that leaves the folder, by `..` or as an absolute path elsewhere, is reported as outside, because a copy of the folder would lose it. A photo that is a link, or that sits in a linked folder, counts as not found: a link may point out of the folder, and a copy would then lose the photo. A camera with no photo path, or one the chunk names but its frame file leaves out, also fails its chunk. A model counts only when it is a regular file of plausible size that reads as an archive.
+
+A chunk's role comes from the shared season helper `chunk_role` (`/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/seasons/psx_seasons.py`). A chunk whose role is `reference` (an earlier season appended for alignment, whose photos stay on the finished store) is counted but does not decide the answer, as in Voyager 2's save check; every other chunk must find all its photos and have its model. A project with no own season chunk fails: no season chunk decides the answer. `--own <label>`, given once per season, names the project's own seasons as the caller expects them; a named chunk is then judged even when it is marked as a reference, and the check fails when the project's roles differ from that list. Exit 0 when every judged chunk passes, 1 when one does not or the roles differ, 2 when the project or the listing cannot be read.
 
 ```
 python3 tools/project_open_check.py --psx <project>.psx --json
+python3 tools/project_open_check.py --psx <project>.psx --json --own <season> --own <season>
 python3 tools/project_open_check.py --psx <project>.psx --json --listing <listing.txt>
 ```
 
-With `--listing`, the photos are checked against a text file of the project folder's files, one path a line relative to that folder, instead of the disk, so the driver can ask about a folder on the storage server without mounting it. Both ways give the same answer for the same folder. Without `--json` the report is a few plain lines.
+With `--listing`, the photos are checked against a text file of the project folder's files instead of the disk, so the driver can ask about a folder on the storage server without mounting it. The listing is exactly what this command prints when run on the project folder:
 
-`tools/relink_photos.py` points a project's photo paths at its frames folder (the folder named `frames` inside the project folder, holding one folder per season). Each chunk is relinked to `frames/<chunk label>/<the photo's own file name>` by the shared season helper `relink_chunk` (`/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/seasons/psx_seasons.py`); a reference chunk is left as it is. Only a frame of the same file name counts: when one photo has none, nothing is written.
+```
+find <project folder> -type f -printf '%s\t%P\n' > listing.txt
+```
+
+one line per regular file: its size in bytes, a tab, its path relative to the folder. `find` lists no folder and no link this way, and the sizes show empty files. A listing in any other shape, or naming a path outside the folder, is refused with exit 2. The project's own files and models are read from the disk in both ways. On the disk the check walks the folder the same way, without following links, and both ways apply one rule, so they give the same answer for the same folder. Without `--json` the report is a few plain lines.
+
+`tools/relink_photos.py` points a project's photo paths at its frames folder (the folder named `frames` inside the project folder, holding one folder per season). Each chunk is relinked to `frames/<chunk label>/<the photo's own file name>` by the shared season helper `relink_chunk` in the same file; a reference chunk is left as it is. Only a frame of the same file name counts: when one photo has none, nothing is written.
 
 ```
 python3 tools/relink_photos.py --psx <project>.psx --frames <project folder>/frames
 python3 tools/relink_photos.py --psx <project>.psx --frames <project folder>/frames --apply
 ```
 
-The first form is a dry run: it prints what would change and writes nothing. `--apply` writes only to a project under the local analysis place (`tear_analysis` in the 3D places settings), never to a server copy, and refuses while Metashape's lock file is in the bundle. Before it writes, it keeps the untouched files beside the project: `<name>.pre-relink.psx` and, under `<name>.pre-relink.files/`, every `frame.zip` it rewrites. To undo a relink, copy those files back over the project's. A second `--apply` is refused while either kept name exists. Run the open check again afterwards.
+The first form is a dry run: it prints what would change and writes nothing. `--apply` writes only inside the local analysis place (`tear_analysis` in the 3D places settings), never to a server copy: every path it will write must lie there with links followed and be reached through no link, and nothing is written until every path has passed. It refuses while Metashape's lock file is in the bundle. Before it writes, it keeps the untouched files beside the project: `<name>.pre-relink.psx` and, under `<name>.pre-relink.files/`, every `frame.zip` it rewrites. Each new `frame.zip` is written first as `frame.zip.relink-tmp<process number>` beside the old one and checked, then moved over it. A failure removes this run's temporary files; when it stops part way through the moves, it names the frame files rewritten and not rewritten. A later `--apply` removes a temporary file of that name whose process has ended, after the project has read whole, and says so; a dry run lists it.
+
+To undo a relink:
+
+1. Close the project in Metashape: no file named `lock` may be in `<name>.files/`.
+2. Copy every file under `<name>.pre-relink.files/` to the same relative path under `<name>.files/` (for example `<name>.pre-relink.files/1/0/frame.zip` over `<name>.files/1/0/frame.zip`).
+3. Copy `<name>.pre-relink.psx` over `<name>.psx`. The relink does not change the `.psx`, so this restores the same bytes.
+4. After a relink that stopped part way, remove any `frame.zip.relink-tmp<process number>` left in `<name>.files/`.
+5. Run the open check again and compare it with the report from before the relink.
+6. The kept names stay until someone removes them; a new `--apply` is refused while either exists.
 
 ## How it works inside
 

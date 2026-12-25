@@ -14,13 +14,20 @@ Purpose: Answer, from a Metashape project's own files and never from
     regular file of more than 0 bytes reached through no link, with names
     compared after Unicode normalisation (NFC); on the disk the folder is
     walked without following links, and a listing (--listing) is the output
-    of find -type f -printf '%s\\t%P\\n' run on the folder, so both modes give
-    the same answer for the same folder. A camera without a photo path, or
-    missing from its frame file, is not found. A chunk's role comes only from
-    the shared season helper psx_seasons.chunk_role: a reference chunk (an
-    earlier season appended for alignment, whose photos stay on the finished
-    store) is counted but does not decide the answer, as in Voyager 2's save
-    check, unless the caller names it as an own season (--own). Whether
+    of find -type f -printf '%s\\t%P\\0' run on the folder (records ended by
+    NUL, which no name can hold), so both modes give the same answer for the
+    same folder. A camera without a photo path, or missing from its frame
+    file, is not found. A chunk's role comes only from the shared season
+    helper psx_seasons.chunk_role: a reference chunk (an earlier season
+    appended for alignment, whose photos stay on the finished store) is
+    counted but does not decide the answer, as in Voyager 2's save check. The
+    caller names the own seasons with --own; without it, the project states
+    them itself: a chunk is a reference only when it carries both marks
+    psx_seasons.mark_reference writes (the role and a label ending in
+    " reference"), and a chunk carrying one mark without the other leaves the
+    answer not proven. A zip that cannot be read (damaged, cut short, of an
+    unknown version, with an encrypted member, or a member over its size
+    limit) is refused, named, before any member is read whole. Whether
     Metashape accepts the pixels is not checked here. Nothing is written:
     every file is opened for reading only.
 Inputs: --psx <file> (the project), --json (print the report as JSON),
@@ -32,8 +39,9 @@ Inputs: --psx <file> (the project), --json (print the report as JSON),
     named chunk not in the project fails the check).
 Outputs: the report on standard output. Exit 0 when every photo of every
     judged chunk is found and each judged chunk has its model; 1 when one is
-    not, when no season chunk decides the answer, or when the roles differ
-    from --own; 2 when the question cannot be answered (a bad argument, a
+    not, when no season chunk decides the answer, when the roles differ
+    from --own, or when the project does not prove which chunks are its own
+    seasons; 2 when the question cannot be answered (a bad argument, a
     project file or listing that cannot be read).
 """
 from __future__ import annotations
@@ -50,7 +58,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar
 from xml.etree import ElementTree
 
 DEFAULT_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
@@ -68,8 +76,16 @@ FOUND, MISSING, OUTSIDE = "found", "missing", "outside"
 NO_PHOTO, NOT_IN_FRAME = "no photo", "not in frame file"
 PARENT_PART = ".."
 UNICODE_FORM = "NFC"                    # names on both sides are compared in this normal form
-LISTING_LINE = re.compile(r"(?P<size>[0-9]+)\t(?P<path>.+)")   # find -type f -printf '%s\t%P\n'
+LISTING_RECORD = re.compile(r"(?P<size>[0-9]+)\t(?P<path>.+)", re.DOTALL)   # a name may hold a newline or a tab
+LISTING_END = "\0"                      # find -type f -printf '%s\t%P\0' ends every record so
+LISTING_COMMAND = "find <project folder> -type f -printf '%s\\t%P\\0' > listing.txt"
 MIN_MODEL_BYTES = 23                    # an empty zip is 22 bytes; a model archive holds at least one member
+ENCRYPTED_FLAG = 0x1                    # bit 0 of a zip member's general purpose flags
+ZIP_READ_ERRORS = (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, RuntimeError, zlib.error,
+                   EOFError, OSError, ValueError)   # what zipfile raises for a damaged or unsupported archive
+
+
+T = TypeVar("T")
 
 
 class OpenCheckError(ValueError):
@@ -185,29 +201,78 @@ def _parse_xml(data: bytes, what: str) -> ElementTree.Element:
         raise OpenCheckError(f"{what} is not readable XML ({exc}); Metashape would not open it.") from exc
 
 
+def use_zip(zip_path: Path, action: Callable[[zipfile.ZipFile], T]) -> T:
+    """The result of `action` on the zip at `zip_path`: the one place a zip is opened.
+
+    Every member is listed first, and one marked as encrypted is refused, so
+    `action` never meets one. Every error zipfile raises for a damaged or
+    unsupported archive becomes an OpenCheckError naming the file.
+
+    Raises:
+        OpenCheckError: for a missing file, a zip that cannot be read, an encrypted member, or what `action` refuses.
+    """
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            for info in archive.infolist():
+                if info.flag_bits & ENCRYPTED_FLAG:
+                    raise OpenCheckError(f"The project file {zip_path} holds the encrypted member {info.filename}; "
+                                         f"Metashape writes none, so the file is not read.")
+            return action(archive)
+    except FileNotFoundError:
+        raise OpenCheckError(f"The project file {zip_path} does not exist; Metashape would not open the project.") \
+            from None
+    except ZIP_READ_ERRORS as exc:
+        raise OpenCheckError(f"The project file {zip_path} could not be read as a zip ({type(exc).__name__}: "
+                             f"{exc}); it is damaged, cut short or not a zip.") from exc
+
+
+def member_bytes(archive: zipfile.ZipFile, zip_path: Path, info: zipfile.ZipInfo, limit: int) -> bytes:
+    """The bytes of one member, refused before it is read when it says it holds more than `limit` bytes.
+
+    The read itself stops at `limit` + 1 bytes, so a member whose header
+    lies about its size is refused too.
+
+    Raises:
+        OpenCheckError: for a member over `limit`.
+    """
+    too_large = (f"The member {info.filename} inside {zip_path} holds more than the {limit} bytes a project "
+                 f"document may hold, so it was not read")
+    if info.file_size > limit:
+        raise OpenCheckError(f"{too_large} (its header says {info.file_size} bytes).")
+    with archive.open(info) as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise OpenCheckError(f"{too_large}.")
+    return data
+
+
+def read_zip_members(zip_path: Path, limit: int) -> List[Tuple[zipfile.ZipInfo, bytes]]:
+    """(entry, bytes) of every member of the zip at `zip_path`, each refused over `limit` before it is read.
+
+    Raises:
+        OpenCheckError: as use_zip and member_bytes do.
+    """
+    return use_zip(zip_path, lambda archive: [(info, member_bytes(archive, zip_path, info, limit))
+                                              for info in archive.infolist()])
+
+
 def read_zip_doc(zip_path: Path) -> ElementTree.Element:
     """The parsed doc.xml inside the project zip at `zip_path`.
 
     Raises:
-        OpenCheckError: for a missing file, one that is not a zip or is cut
-            short, a zip without doc.xml, or a doc.xml over MAX_DOC_BYTES.
+        OpenCheckError: for a missing file, a zip that cannot be read (use_zip),
+            a zip without doc.xml, or a doc.xml over MAX_DOC_BYTES.
     """
-    try:
-        with zipfile.ZipFile(zip_path) as archive:
+    def doc(archive: zipfile.ZipFile) -> bytes:
+        """The doc.xml member's bytes; refused when the zip holds none."""
+        try:
             info = archive.getinfo(DOC_XML)
-            if info.file_size > MAX_DOC_BYTES:
-                raise OpenCheckError(f"The {DOC_XML} inside {zip_path} holds {info.file_size} bytes, more than the "
-                                     f"{MAX_DOC_BYTES} bytes a project document may hold, so it was not read.")
-            data = archive.read(info)
-    except FileNotFoundError:
-        raise OpenCheckError(f"The project file {zip_path} does not exist; Metashape would not open the project.") \
-            from None
-    except KeyError:
-        raise OpenCheckError(f"The project file {zip_path} holds no {DOC_XML}; Metashape would not open it.") from None
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, OSError) as exc:
-        raise OpenCheckError(f"The project file {zip_path} could not be read as a zip ({exc}); it is not a zip "
-                             f"or it is cut short.") from exc
-    return _parse_xml(data, f"The {DOC_XML} inside {zip_path}")
+        except KeyError:
+            raise OpenCheckError(f"The project file {zip_path} holds no {DOC_XML}; Metashape would not open it.") \
+                from None
+        return member_bytes(archive, zip_path, info, MAX_DOC_BYTES)
+
+    return _parse_xml(use_zip(zip_path, doc), f"The {DOC_XML} inside {zip_path}")
 
 
 def inside(folder: Path, relative: Optional[str], what: str) -> Path:
@@ -357,19 +422,25 @@ def no_link_below(path: str, folder: str) -> bool:
 def is_model_file(path: str, project_folder: Path) -> bool:
     """True when `path` is a model archive: a regular file reached through no link, of plausible size, a readable zip.
 
-    Only the zip's end records are read: at least one member, members whose
-    sizes are not 0 in total and whose stored bytes fit in the file.
+    Only the zip's directory is read (use_zip): at least one member, members
+    whose sizes are not 0 in total and whose stored bytes fit in the file.
+    A missing, empty or linked file is no model; a zip that cannot be read
+    is refused.
+
+    Raises:
+        OpenCheckError: for a model file that exists but cannot be read.
     """
     if not no_link_below(path, str(project_folder)):
         return False
     try:
         info = os.lstat(path)
-        if not stat.S_ISREG(info.st_mode) or info.st_size < MIN_MODEL_BYTES:
-            return False
-        with zipfile.ZipFile(path) as archive:
-            members = archive.infolist()
-    except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, ValueError):
+    except FileNotFoundError:
         return False
+    except OSError as exc:
+        raise OpenCheckError(f"The model file {path} could not be read: {exc.strerror or exc}.") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_size < MIN_MODEL_BYTES:
+        return False
+    members = use_zip(Path(path), lambda archive: archive.infolist())
     stored = sum(member.compress_size for member in members)
     return bool(members) and sum(member.file_size for member in members) > 0 and stored <= info.st_size
 
@@ -482,7 +553,7 @@ def _verdict(chunks: Sequence[dict], own: Optional[Sequence[str]]) -> Optional[s
 def disk_files(folder: Path) -> Dict[str, int]:
     """{name in NFC: size} of every regular file below `folder`, walked without following links.
 
-    This is what find -type f -printf '%s\\t%P\\n' prints for the folder, so
+    This is what find -type f -printf '%s\\t%P\\0' prints for the folder, so
     the disk and a listing are read by one rule (photo_found).
 
     Raises:
@@ -516,6 +587,34 @@ def _check_own(own) -> Optional[Tuple[str, ...]]:
     return labels
 
 
+def stated_own(chunks: Sequence[Chunk]) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """(own season labels, labels not proven) as the project states them, without --own.
+
+    A chunk is a reference only when it carries both marks
+    psx_seasons.mark_reference writes: the role, read through chunk_role, and
+    a label ending in psx_seasons.REFERENCE_LABEL_SUFFIX. It is an own season
+    when it carries neither. One mark without the other proves neither.
+    """
+    own, unproven = [], []
+    for chunk in chunks:
+        marked = chunk_role(chunk) == psx_seasons.REFERENCE_ROLE
+        labelled = chunk.label.endswith(psx_seasons.REFERENCE_LABEL_SUFFIX)
+        if marked != labelled:
+            unproven.append(chunk.label)
+        elif not marked:
+            own.append(chunk.label)
+    return tuple(own), tuple(unproven)
+
+
+def _unproven_reason(unproven: Sequence[str]) -> List[str]:
+    """The one sentence for chunks whose reference marks disagree (none when every chunk is proven)."""
+    if not unproven:
+        return []
+    return [f"Not proven: {', '.join(unproven)} carries the reference role or the label ending "
+            f"{psx_seasons.REFERENCE_LABEL_SUFFIX.strip()!r} without the other, so the project does not say whether "
+            f"it is an own season; name the own seasons with --own."]
+
+
 def check_project(psx, listing: Optional[Mapping[str, int]] = None, own: Optional[Iterable[str]] = None) -> dict:
     """The open check of one project: every camera of every chunk, and each judged chunk's model.
 
@@ -524,7 +623,8 @@ def check_project(psx, listing: Optional[Mapping[str, int]] = None, own: Optiona
         listing: {name: size} of the project folder's files (read_listing)
             to check the photos against instead of the disk, or None.
         own: the labels of the project's own seasons as the caller expects
-            them; None judges every chunk whose role is not "reference".
+            them; None takes them from the project (stated_own), and a chunk
+            whose marks disagree is judged and leaves the answer not proven.
 
     Raises:
         OpenCheckError: when the project's files or folder cannot be read, or `own` is not a list of labels.
@@ -532,43 +632,45 @@ def check_project(psx, listing: Optional[Mapping[str, int]] = None, own: Optiona
     labels = _check_own(list(own) if own is not None and not isinstance(own, str) else own)
     project = read_project(psx)
     files = disk_files(project.folder) if listing is None else listing
-    chunks = []
-    for chunk in project.chunks:
-        judged = chunk.label in labels if labels is not None else chunk_role(chunk) != psx_seasons.REFERENCE_ROLE
-        chunks.append(_chunk_report(project, chunk, files, judged))
-    reason = _verdict(chunks, labels)
+    stated, unproven = stated_own(project.chunks) if labels is None else (labels, ())
+    chunks = [_chunk_report(project, chunk, files, chunk.label in stated or chunk.label in unproven)
+              for chunk in project.chunks]
+    reason = " ".join(_unproven_reason(unproven) + [_verdict(chunks, labels) or ""]).strip() or None
     return {"psx": str(project.psx), "mode": "disk" if listing is None else "listing", "ok": reason is None,
             "exit": EXIT_OPENS if reason is None else EXIT_NOT_FOUND,
-            "own": sorted(labels) if labels is not None else None,
+            "own": sorted(stated), "own_from": "project" if labels is None else "caller",
+            "not_proven": list(unproven),
             "reason": reason or "Every photo of the project's own chunks is found and each has its model.",
             "totals": _totals(chunks), "chunks": chunks}
 
 
-def _listing_entry(line: str, number: int, path: Path) -> Tuple[str, int]:
-    """(name in NFC, size) of one listing line; refused when it is not in the documented shape or leaves its folder."""
-    match = LISTING_LINE.fullmatch(line)
-    if "\x00" in line or "\r" in line or match is None:
-        raise OpenCheckError(f"Line {number} of the listing {path} is not of the shape <size><tab><path>, as "
-                             f"find -type f -printf '%s\\t%P\\n' writes it (line {number}: {line!r}).")
+def _listing_entry(record: str, number: int, path: Path) -> Tuple[str, int]:
+    """(name in NFC, size) of one listing record; refused when it is not in the documented shape or leaves its folder."""
+    match = LISTING_RECORD.fullmatch(record)
+    if match is None:
+        raise OpenCheckError(f"Record {number} of the listing {path} is not of the shape <size><tab><path>, as "
+                             f"{LISTING_COMMAND} writes it (record {number}: {record!r}).")
     name = match.group("path")
     if name.startswith("/"):
-        raise OpenCheckError(f"Line {number} of the listing {path} names an absolute path; a listing names files "
-                             f"relative to the project folder (line {number}).")
+        raise OpenCheckError(f"Record {number} of the listing {path} names an absolute path; a listing names files "
+                             f"relative to the project folder (record {number}).")
     name = posixpath.normpath(name)
     if name in (".", PARENT_PART) or name.startswith(PARENT_PART + "/"):
-        raise OpenCheckError(f"Line {number} of the listing {path} climbs out of the project folder "
-                             f"(line {number}: {line!r}).")
+        raise OpenCheckError(f"Record {number} of the listing {path} climbs out of the project folder "
+                             f"(record {number}: {record!r}).")
     return unicodedata.normalize(UNICODE_FORM, name), int(match.group("size"))
 
 
 def read_listing(path) -> Dict[str, int]:
-    """{name in NFC: size} of a listing: find -type f -printf '%s\\t%P\\n' run on the project folder.
+    """{name in NFC: size} of a listing: find -type f -printf '%s\\t%P\\0' run on the project folder.
 
-    An empty file is an empty folder. Every line must have the shape
-    <size><tab><path relative to the folder>; only the last line ends the file.
+    Every record has the shape <size><tab><path relative to the folder> and
+    ends with a NUL, the one character no file name can hold, so a name
+    holding a newline cannot forge a record. A listing that does not end with
+    a NUL (an empty one, or one of newline-ended lines) is refused.
 
     Raises:
-        OpenCheckError: for a missing, oversized or non UTF-8 file, or a line of any other shape.
+        OpenCheckError: for a missing, oversized or non UTF-8 file, one not ended by NUL, or a record of any other shape.
     """
     listing = Path(str(path))
     data = read_bounded(listing, MAX_LISTING_BYTES, "listing")
@@ -576,10 +678,11 @@ def read_listing(path) -> Dict[str, int]:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise OpenCheckError(f"The listing {listing} is not UTF-8 text ({exc.reason} at byte {exc.start}).") from exc
-    lines = text.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    return dict(_listing_entry(line, number, listing) for number, line in enumerate(lines, start=1))
+    if not text.endswith(LISTING_END):
+        raise OpenCheckError(f"The listing {listing} does not end each record with a NUL; make it with "
+                             f"{LISTING_COMMAND}.")
+    records = text[:-len(LISTING_END)].split(LISTING_END)
+    return dict(_listing_entry(record, number, listing) for number, record in enumerate(records, start=1))
 
 
 def run(psx, listing_path=None, own=None) -> Tuple[int, dict]:
@@ -614,7 +717,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Would this Metashape project open with every photo found?")
     parser.add_argument("--psx", required=True, help="the project's .psx file")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
-    parser.add_argument("--listing", help="the project folder's files as find -type f -printf '%%s\\t%%P\\n' "
+    parser.add_argument("--listing", help="the project folder's files as find -type f -printf '%%s\\t%%P\\0' "
                                           "lists them, checked instead of the disk for the photos")
     parser.add_argument("--own", action="append", metavar="LABEL",
                         help="an own season of the project, as expected (repeatable)")

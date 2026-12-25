@@ -352,9 +352,9 @@ def _rewritten_root(change: FrameChange) -> ElementTree.Element:
 
 
 def _members(zip_path: Path) -> Dict[str, bytes]:
-    """{member name: bytes} of every member of a zip except doc.xml."""
-    with zipfile.ZipFile(zip_path) as archive:
-        return {info.filename: archive.read(info) for info in archive.infolist() if info.filename != poc.DOC_XML}
+    """{member name: bytes} of every member of a zip except doc.xml, read through the open check's one zip reader."""
+    return {info.filename: data for info, data in poc.read_zip_members(zip_path, poc.MAX_DOC_BYTES)
+            if info.filename != poc.DOC_XML}
 
 
 def _verify_temp(temp: Path, change: FrameChange, expected: bytes) -> None:
@@ -379,17 +379,18 @@ def write_temp(change: FrameChange) -> Path:
     """Write the changed frame.zip beside the original under a temporary name, read it back; its path.
 
     Raises:
-        OSError, zipfile.BadZipFile, RelinkError: the write or its read back
-            failed; a temporary file this call made is removed first.
+        OSError, poc.OpenCheckError, RelinkError: the read, the write or its
+            read back failed; a temporary file this call made is removed first.
     """
     source = change.frame.zip_path
     temp = temp_path(source)
     expected = ElementTree.tostring(_rewritten_root(change), encoding="UTF-8", xml_declaration=True)
+    members = poc.read_zip_members(source, poc.MAX_DOC_BYTES)
     handle = _create_exclusive(temp)
     try:
-        with handle, zipfile.ZipFile(source) as old, zipfile.ZipFile(handle, "w") as new:
-            for info in old.infolist():
-                new.writestr(info, expected if info.filename == poc.DOC_XML else old.read(info))
+        with handle, zipfile.ZipFile(handle, "w") as new:
+            for info, data in members:
+                new.writestr(info, expected if info.filename == poc.DOC_XML else data)
         with open(temp, "rb") as written:
             os.fsync(written.fileno())
         _verify_temp(temp, change, expected)

@@ -522,8 +522,11 @@ def apply_relink(plan: RelinkPlan) -> Tuple[int, List[str]]:
         for change in plan.changes:
             temps.append(write_temp(change))
         check_apply_place_lock(plan.project.psx)
-    except (OSError, zipfile.BadZipFile, RelinkError, poc.OpenCheckError) as exc:
-        raise _abandon(made, temps, exc) from exc
+    except BaseException as exc:      # a stop (Ctrl-C) too: nothing of this run stays behind
+        refusal = _abandon(made, temps, exc)
+        if not isinstance(exc, (OSError, zipfile.BadZipFile, RelinkError, poc.OpenCheckError)):
+            raise
+        raise refusal from exc
     _replace_all(plan, temps)
     _check_written(plan)
     return plan.photo_paths, notes

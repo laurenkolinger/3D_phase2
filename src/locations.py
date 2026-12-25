@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 import yaml
@@ -61,6 +62,17 @@ CLAIMS_DEFAULT = Path.home() / ".local" / "state" / "vicarius" / "gpu_claims.jso
 CLAIMS_REL = ("_METADATA", "gpu_claims.json")
 CLAIMS_ENV = "VICARIUS_GPU_CLAIMS_PATH"
 EDITOR_KIND = "editor"
+# The new storage places (layout 2, design 2.2 and 7.1): the 3D path library names Voyager 2's local
+# stage folder from the places settings, and a driver turn copy sits at
+# <that folder>/<batch folder>/<SITE>_<T#>/<SITE>_<T#>_3D. The library is never copied here.
+LIBRARY_REL = ("_METADATA", "3d")
+NEW_STAGE = "voyager2"                  # layout3d.LOCAL_STAGES entry of Voyager 2's stage folder
+LAYOUT_OLD, LAYOUT_NEW = 1, 2           # layout3d.LAYOUT_STAGING, layout3d.LAYOUT_3D
+PARENT_PART = ".."
+# The one store a psx_file of a layout 2 run may name in server form, and the store of a season folder.
+WORKING_STORE, FINISHED_STORE = "working", "finished"
+PSX_SUFFIX = ".psx"
+PROCESSING_SUFFIX = "_3D"               # <SITE>_<T#>_3D, PROCESSING_FOLDER's own ending
 
 
 class LocationError(ValueError):
@@ -146,34 +158,177 @@ def _inside(path: Path, folder: Path) -> bool:
     return path == folder or folder in path.parents
 
 
-def validate_turn_folder(value: str, stage: Path, bench) -> Path:
-    """A driver turn copy: <stage>/batch_v2_<stamp>/turn<NNN>/<SITE>_<T#>_3D, never on the Edit bench.
+def layout_library(root: Path | None = None):
+    """The 3D path library (layout3d), imported from <VICARIUS_ROOT>/_METADATA/3d.
+
+    Raises:
+        LocationError: when the library cannot be imported, naming the folder and the error.
+    """
+    lib = str((root or vicarius_root()).joinpath(*LIBRARY_REL))
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import layout3d
+    except Exception as exc:  # any import failure of the shared library is one refusal sentence
+        raise LocationError(f"the 3D path library at {lib} could not be imported: {type(exc).__name__}: "
+                            f"{exc}") from exc
+    return layout3d
+
+
+def places_settings(root: Path | None = None):
+    """The 3D places settings, read by the path library (places3d.json, or VICARIUS_3D_PLACES_FILE).
+
+    Raises:
+        LocationError: when the library cannot be imported or the settings cannot be read.
+    """
+    lay = layout_library(root)
+    try:
+        return lay.load_settings()
+    except lay.LayoutError as exc:
+        raise LocationError(f"the 3D places settings could not be read: {exc}") from exc
+
+
+def is_old_turn_folder(path: Path, stage: Path) -> bool:
+    """True when `path` has the old driver turn shape <stage>/batch_v2_<stamp>/turn<NNN>/<name>."""
+    turn, batch = path.parent, path.parent.parent
+    return batch.parent == stage and bool(BATCH_FOLDER.match(batch.name)) and bool(TURN_FOLDER.match(turn.name))
+
+
+def turn_folder_layout(path: Path, stage: Path) -> int:
+    """LAYOUT_OLD for a folder of the old turn shape, LAYOUT_NEW for any other (validate it first)."""
+    return LAYOUT_OLD if is_old_turn_folder(path, stage) else LAYOUT_NEW
+
+
+def _shape_refusal(stage: Path, new_stage, path: Path) -> LocationError:
+    """The refusal of a folder of neither turn shape, naming both."""
+    new = f" or {new_stage}/<batch folder>/<SITE>_<T#>/<SITE>_<T#>_3D" if new_stage else ""
+    return LocationError(f"a real run works only on a driver copy at {stage}/batch_v2_<YYYYMMDD-HHMMSS>/"
+                         f"turn<NNN>/<SITE>_<T#>_3D{new}; the rows point at {path}")
+
+
+def validate_turn_folder(value: str, stage: Path, bench, settings=None) -> Path:
+    """A driver turn copy, old or new places, never on an Edit bench.
+
+    The old shape is <stage>/batch_v2_<stamp>/turn<NNN>/<SITE>_<T#>_3D and is
+    checked exactly as before; nothing of the new places is read for it. The
+    new shape is <voyager2 stage folder>/<batch folder>/<SITE>_<T#>/<SITE>_<T#>_3D,
+    the stage folder named by layout3d.local_stage_folder(settings, "voyager2").
 
     Parameters:
         value: the rows' processing_location.
-        stage: the Voyager 2 stage root.
-        bench: the Edit bench folder from edit_bench(), or None.
+        stage: the old Voyager 2 stage root.
+        bench: the old Edit bench folder from edit_bench(), or None.
+        settings: the 3D places settings; None reads them (places_settings) only
+            when the folder is not of the old shape.
 
     Raises:
-        LocationError: for a folder on the Edit bench, outside the stage,
-            without the batch_v2_<stamp>/turn<NNN> parents, not named as a
-            processing folder, reached through a symbolic link, or missing.
+        LocationError: for a folder on an Edit bench (old or a job bench of the
+            new places), of neither shape, naming a '..' part, whose batch folder
+            name is no batch folder name or does not name the transect, whose
+            transect folder does not match the processing folder, reached through
+            a symbolic link, or missing.
     """
     path = Path(os.path.normpath(os.path.abspath(value)))
     if bench is not None and (_inside(path, bench) or _inside(bench, path)):
         raise LocationError(f"{path} is on the Edit bench ({bench}); Voyager 2 never opens, locks or writes an "
                             f"Edit bench folder, and a real run works only on the copy the driver pulls into "
                             f"the Voyager 2 stage")
-    turn, batch = path.parent, path.parent.parent
-    if batch.parent != stage or not BATCH_FOLDER.match(batch.name) or not TURN_FOLDER.match(turn.name):
-        raise LocationError(f"a real run works only on a driver copy at {stage}/batch_v2_<YYYYMMDD-HHMMSS>/"
-                            f"turn<NNN>/<SITE>_<T#>_3D; the rows point at {path}")
-    if not PROCESSING_FOLDER.match(path.name):
+    if is_old_turn_folder(path, stage):
+        if not PROCESSING_FOLDER.match(path.name):
+            raise LocationError(f"{path.name} is not a processing folder name ({{SITE}}_{{T#}}_3D)")
+        _no_symlink_below(path, stage)
+        if not path.is_dir():
+            raise LocationError(f"the processing folder {path} is not there; the atlas row may point at an old "
+                                f"location")
+        return path
+    return _validate_new_turn_folder(value, path, stage, settings)
+
+
+def _validate_new_turn_folder(value: str, path: Path, stage: Path, settings) -> Path:
+    """The new-places half of validate_turn_folder (see there); `path` is `value` normalised."""
+    if PARENT_PART in str(value).split("/"):
+        raise LocationError(f"the processing folder {value!r} names a '..' part; a real run takes the driver "
+                            f"copy's own path")
+    lay = layout_library()
+    settings = settings if settings is not None else places_settings()
+    try:
+        located = lay.local_stage_folder(settings, NEW_STAGE)
+        new_stage, processing_root = Path(os.path.normpath(located.path)), Path(os.path.normpath(located.place.root))
+        on_bench = lay.is_on_edit_bench(settings, str(path))
+    except lay.LayoutError as exc:   # a link out of the local root is refused here too
+        raise LocationError(f"the Voyager 2 stage folder of the new places could not be named: {exc}") from exc
+    if on_bench:
+        raise LocationError(f"{path} is on an Edit bench of the new places; Voyager 2 never opens, locks or "
+                            f"writes an Edit bench folder, and a real run works only on the copy the driver "
+                            f"pulls into {new_stage}")
+    transect_dir, batch = path.parent, path.parent.parent
+    if batch.parent != new_stage:
+        raise _shape_refusal(stage, new_stage, path)
+    match = PROCESSING_FOLDER.match(path.name)
+    if not match:
         raise LocationError(f"{path.name} is not a processing folder name ({{SITE}}_{{T#}}_3D)")
-    _no_symlink_below(path, stage)
+    transect_name = f"{match.group('site')}_{match.group('transect')}"
+    if transect_dir.name != transect_name:
+        raise LocationError(f"the transect folder {transect_dir.name} does not hold the processing folder "
+                            f"{path.name}; a driver copy sits at <batch folder>/{transect_name}/{path.name}")
+    _check_batch_names_transect(lay, batch.name, transect_name, match.group("site"))
+    _no_symlink_below(path, processing_root)
     if not path.is_dir():
         raise LocationError(f"the processing folder {path} is not there; the atlas row may point at an old location")
     return path
+
+
+def _check_batch_names_transect(lay, batch_name: str, transect_name: str, site: str) -> None:
+    """Refuse a batch folder name that is not one, or that does not name the transect (or its site)."""
+    try:
+        parts = lay.parse_batch_folder_name(batch_name)
+    except lay.LayoutError as exc:
+        raise LocationError(f"{batch_name!r} is not a batch folder of the new places: {exc}") from exc
+    named = transect_name in parts["transects"] if parts["transects"] is not None else site in parts["sites"]
+    if not named:
+        raise LocationError(f"the batch folder {batch_name} does not name {transect_name}, so the copy is not "
+                            f"one of its turns")
+
+
+def expected_psx_name(psx_file: str, transect_name: str, settings=None):
+    """The psx name the registry's psx_file names, or None for a blank cell.
+
+    Without settings (a run on the old places) this is the cell's base name,
+    exactly as before. With settings (a run on the new places) a psx_file in
+    any form is read first through layout3d.parse_store_path: one under the
+    working tree must sit directly in <SITE>_<T#>/<SITE>_<T#>_3D/, one in a
+    season folder must be <season>/<short id>/<short id>.psx, and either must
+    be of this run's transect; a path outside every store tree (a local copy or
+    an old Shelf folder) gives its base name.
+
+    Raises:
+        LocationError: unsafe text, a name that is not a psx, a store path of
+            another transect, or a psx not where its store keeps it.
+    """
+    value = (psx_file or "").strip()
+    if not value:
+        return None
+    if settings is None:
+        return os.path.basename(value) or None
+    lay = layout_library()
+    try:
+        found = lay.parse_store_path(settings, value)
+    except lay.LayoutError as exc:
+        raise LocationError(f"the registry's psx_file {value!r} cannot be read: {exc}") from exc
+    name = value.rsplit("/", 1)[-1]
+    if not name.endswith(PSX_SUFFIX):
+        raise LocationError(f"the registry's psx_file {value!r} does not name a psx")
+    if found is None:
+        return name
+    if found.transect != transect_name:
+        raise LocationError(f"the registry's psx_file {value} is of {found.transect}, not {transect_name}")
+    parts = found.relative.split("/")
+    if found.store == WORKING_STORE and parts[-3:-1] == [transect_name, transect_name + "_3D"]:
+        return name
+    if found.store == FINISHED_STORE and found.short_id and name == found.short_id + PSX_SUFFIX \
+            and parts[-2] == found.short_id:
+        return name
+    raise LocationError(f"the registry's psx_file {value} is not where the {found.store} store keeps a project")
 
 
 def run_root(root: Path | None = None) -> Path:

@@ -409,9 +409,6 @@ def publish_product(row: dict, settings: dict, out: Path, folder: Path, place: s
         record.update(status="dry_run", reason=f"built {zip_path.name}; nothing uploaded and no key read")
         log("dry run: built the upload archive; nothing uploaded and no key read")
         return record
-    if _registry().is_test_row(readable_id):
-        raise ToolRefusal(f"{readable_id}: a timepoint of the test site is only ever built with --dry-run; "
-                          f"nothing was uploaded and no key read")
     log(f"reading the Sketchfab token from the keyring ({settings['keyring_entry']})")
     token = read_sketchfab_token(settings["keyring_entry"])
     uploaded_at = sketchfab_copy.now_ast_iso()
@@ -775,6 +772,11 @@ def process_survey(row: dict, settings: dict, output_root: Path, force: bool, dr
             handle.write(line + "\n")
 
     try:
+        # A timepoint of the test site TEST is a test and only a test: a real run is refused here, on
+        # every path and with or without --force, before any key is read or any plan is made.
+        if not dry_run and _registry().is_test_row(readable_id):
+            raise ToolRefusal(f"{readable_id}: a timepoint of the test site is only ever built with --dry-run; "
+                              f"nothing was uploaded and no key read")
         # Review D7: --readable-id can name any row, not only one the no-argument mode would
         # have listed; refuse unless this survey's own step2_status reads complete and no real
         # Voyager 2 turn currently holds it (a turn in progress can leave models/<id>/ with an

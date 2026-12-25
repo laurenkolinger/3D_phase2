@@ -105,14 +105,14 @@ def _local_row(world) -> dict:
     return dict(world["row"], output_location=f"{root}/voyager2/batch/MRS_T1/MRS_T1_3doutput")
 
 
-def _old_workbench_row(world) -> dict:
+def _old_workbench_row(world, short_id: str = SHORT_ID) -> dict:
     """An old-places timepoint whose output is still on the old Workbench (an old place of kind local),
     not yet deposited on the Shelf, with its delivered model folder there; the row."""
     root = world["lay"].place_named(world["settings"], OLD_WORKBENCH_PLACE).root
-    output = Path(root) / "voyager2_stage" / "batch_v2_20261101-000000" / "turn001" / "MRS_T1_3doutput"
-    (output / "models" / SHORT_ID).mkdir(parents=True)
-    (output / "models" / SHORT_ID / f"{SHORT_ID}.obj").write_text("v 0 0 0\n", encoding="utf-8")
-    return dict(world["row"], output_location=str(output))
+    output = Path(root) / "voyager2_stage" / "batch_v2_20261101-000000" / "turn001" / f"{short_id}_3doutput"
+    (output / "models" / short_id).mkdir(parents=True)
+    (output / "models" / short_id / f"{short_id}.obj").write_text("v 0 0 0\n", encoding="utf-8")
+    return dict(world["row"], readable_id=short_id, output_location=str(output))
 
 
 def _manifest_text(folder: Path) -> str:
@@ -222,6 +222,39 @@ def test_a_test_timepoint_is_never_published(world, monkeypatch):
     assert "test" in real["reason"]
     assert client.calls == []
     assert world["world"].registry().copies_for(short_id=SHORT_ID, what="sketchfab") == []
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_a_test_timepoint_on_the_old_places_is_never_sent_to_metashape(world, monkeypatch, force):
+    """A real run of a TEST timepoint on the old Workbench is refused before the key, the plan and Metashape."""
+    test_id = "TEST_T1_2024_pbl"
+    row = _old_workbench_row(world, test_id)
+    monkeypatch.setattr(sp, "read_sketchfab_token", _never)
+    monkeypatch.setattr(run_phase2, "detect_metashape", _never)
+    out_root = world["tmp"] / "out"
+
+    record = sp.process_survey(row, SETTINGS, out_root, force=force, dry_run=False, timeout_s=60,
+                               run=_never, client=StandInClient())
+
+    assert record["status"] == "refused"
+    assert "test" in record["reason"]
+    assert not list(out_root.rglob(sp.PLAN_NAME))
+
+
+def test_a_test_timepoint_on_the_old_places_still_shows_a_dry_run(world, monkeypatch):
+    """--dry-run of a TEST timepoint is not refused: it reaches the Metashape stand-in as before."""
+    called = {}
+
+    def metashape(command, **_kwargs):
+        called["command"] = command
+        return subprocess.CompletedProcess(command, 1, "", "stand-in stop")
+
+    monkeypatch.setattr(run_phase2, "detect_metashape", lambda: "/fake/metashape")
+    record = sp.process_survey(_old_workbench_row(world, "TEST_T1_2025_pbl"), SETTINGS, world["tmp"] / "out",
+                               force=False, dry_run=True, timeout_s=60, run=metashape, client=StandInClient())
+
+    assert record["status"] != "refused", record["reason"]
+    assert "command" in called
 
 
 def test_an_old_places_survey_still_on_the_old_workbench_keeps_its_old_path(world, monkeypatch):

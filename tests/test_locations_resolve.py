@@ -119,3 +119,26 @@ def test_nothing_the_module_runs_or_tests_names_the_retired_build_area():
             if RETIRED_AREA in line:
                 hits.append(f"{name}:{number}")
     assert not hits, hits
+
+
+SITE_TABLE_PARTS = ("modules", "reef_point_seg", "github_repo", "supporting_data", "site_codes.csv")
+FLYOVER_REQUIRED_ARGS = ["--out", "x.mp4", "--readable-id", "MRS_T1_2023ann", "--result-json", "r.json"]
+
+
+def test_the_site_table_follows_the_platform_root(monkeypatch, tmp_path):
+    import flyover
+    monkeypatch.setenv("VICARIUS_ROOT", str(tmp_path))
+    expected = tmp_path.joinpath(*SITE_TABLE_PARTS)
+    assert flyover.default_site_table() == expected
+    assert flyover.build_parser().parse_args(FLYOVER_REQUIRED_ARGS).site_table == str(expected)
+
+
+def test_the_site_table_with_nothing_set_is_todays(monkeypatch):
+    import flyover
+    monkeypatch.delenv("VICARIUS_ROOT", raising=False)
+    assert flyover.default_site_table() == Path(TODAY["platform_root"]).joinpath(*SITE_TABLE_PARTS)
+
+
+def test_no_frozen_site_table_path_is_left_for_a_caller_to_read():
+    import flyover
+    assert not hasattr(flyover, "DEFAULT_SITE_TABLE")

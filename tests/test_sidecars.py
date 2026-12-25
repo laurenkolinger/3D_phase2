@@ -35,6 +35,7 @@ sys.path.insert(0, str(fake_project.SRC))
 import artifact_manifest  # noqa: E402
 
 PER_TIMEPOINT_TOKEN = "{readable_id}"
+OUTPUT_FOLDER_ROOT = "${output_folder}/"
 PSX_STEM = Path(fake_project.PSX_NAME).stem
 
 
@@ -83,9 +84,10 @@ def _run_id(world) -> str:
 
 
 def _declared_outputs() -> list:
-    """This module's outputs: entries, parsed straight from module.yaml (the contract, not a copy of it)."""
+    """This module's outputs: entries a run writes into its output folder, parsed straight from
+    module.yaml (the contract, not a copy of it); the sealed product folder is made later, elsewhere."""
     data = yaml.safe_load((fake_project.CLONE / "module.yaml").read_text(encoding="utf-8"))
-    return data["outputs"]
+    return [o for o in data["outputs"] if o["path_template"].startswith(OUTPUT_FOLDER_ROOT)]
 
 
 # -- the per-timepoint map matches the declared contract ------------------------------------------------------

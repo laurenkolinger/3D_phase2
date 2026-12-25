@@ -13,7 +13,7 @@
 name: "3D_phase2"
 display_name: "VOYAGER 2"
 tags: ["3D", "TCRMP"]
-version: "1.1.0"
+version: "1.2.0"
 contract: 2
 description: "Exports the delivered products of an edited TCRMP transect: DEM, full resolution orthomosaic, textured OBJ, markers for VIGIL, reports and the Voyager 2 project"
 author: "Lauren K Olinger"
@@ -55,6 +55,14 @@ outputs:
   - dataset: "3D_phase2_vigil_manifest"
     path_template: "${output_folder}/vigil_manifest.json"
     eml: true
+  # One season's sealed products, made from the output folder by src/seal_product.py (execute_seal)
+  # after a run on the new places: a flat folder named for the readable id under the product root
+  # the caller passes (the local product folder of the path library, or the move tool's transit
+  # folder), closed by MANIFEST.sha256. The runner knows no ${product_root}, so it writes no
+  # sidecar for this folder; the eight entries above keep the output folder paths every run writes.
+  - dataset: "3D_phase2_product_folder"
+    path_template: "${product_root}/{readable_id}/"
+    eml: true
   # 3D_phase2_texture_tone (colour/{readable_id}_tone.json) is drafted at
   # deploy/descriptors/3D_phase2_texture_tone.yaml, status draft, schema 1.0.0; this entry is added here
   # at the same deploy turn that copies that descriptor into the live dictionary, not before, because
@@ -69,12 +77,6 @@ outputs:
   # only when it is told --sketchfab on; tools/sketchfab_publish.py (the retroactive tool)
   # publishes survey by survey. Both read the key from the keyring entry sketchfab_token and stop
   # when no usable key is saved.
-  # 3D_phase2_product_folder (<tear processing>/product/{readable_id}/, sealed with MANIFEST.sha256)
-  # is what src/seal_product.py makes of one season's products after a run on the new places; its
-  # draft descriptor (schema 1.0.0) goes into the live dictionary with the descriptor changes of the
-  # same build (orthomosaics 4.0.0 and the others, paths renamed inside the product folder), and this
-  # entry is added in that same turn, for the reason given above. The eight entries above keep the
-  # output folder paths: every run writes there first, and an old-places run never seals.
 
 # Hidden parameters: the driver (or the test-run tool) fills every one; the
 # form never shows them to a person. Each still carries a tooltip for the

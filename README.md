@@ -124,7 +124,7 @@ The shared seal plan of the 3D library (`/mnt/rip/vicarius_drive/vicarius/_METAD
 
 On the new places a run builds and checks the low model of every season except the two the hardcoded Sketchfab ruling excludes (2023ann and 2024_pbl, whose product folders list `model_low` among the missing words), and never publishes it, whatever `--sketchfab` says, and never reads the key: publishing reads the approved product folder. The save check after each season skips the chunks a seasons project marks as reference (the other seasons it was aligned to); every chunk of the run's own seasons is still checked.
 
-`module.yaml` binds eight outputs, each to a data-dictionary descriptor with `eml: true`:
+`module.yaml` binds nine outputs, each to a data-dictionary descriptor with `eml: true`:
 
 | Output dataset | Path template | Descriptor | What it is |
 |---|---|---|---|
@@ -136,6 +136,7 @@ On the new places a run builds and checks the low model of every season except t
 | `3D_phase2_previews` | `${output_folder}/previews/{readable_id}_preview.jpg` | [3D_phase2_previews](../../../_METADATA/dictionary/datasets/3D_phase2_previews.yaml) | An 8-bit JPEG preview cropped to the model, with its `.jgw`. |
 | `3D_phase2_output_psx` | `${output_folder}/psx/{psx_stem}_voyager2.psx` | [3D_phase2_output_psx](../../../_METADATA/dictionary/datasets/3D_phase2_output_psx.yaml) | The Voyager 2 psx of the transect with its `.files` bundle. |
 | `3D_phase2_vigil_manifest` | `${output_folder}/vigil_manifest.json` | [3D_phase2_vigil_manifest](../../../_METADATA/dictionary/datasets/3D_phase2_vigil_manifest.yaml) | The manifest VIGIL builds a study from (schema 2.0.0): every timepoint with its own extent and pixel size. |
+| `3D_phase2_product_folder` | `${product_root}/{readable_id}/` | [3D_phase2_product_folder](../../../_METADATA/dictionary/datasets/3D_phase2_product_folder.yaml) | One season's sealed products after a run on the new places, closed by `MANIFEST.sha256`; made by `src/seal_product.py`, so the runner writes no sidecar for it. |
 
 `3D_phase2_lopoly_models` ([descriptor](../../../_METADATA/dictionary/datasets/3D_phase2_lopoly_models.yaml)) is deprecated: Voyager 2 no longer writes it, and its descriptor stays in the dictionary.
 

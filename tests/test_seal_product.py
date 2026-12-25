@@ -513,6 +513,64 @@ def test_huge_file_count_within_time(output, root):
     assert time.monotonic() - started < HUGE_TIME_LIMIT_S and layout3d.check_seal(str(folder)).passed
 
 
+# -- the sealed folder is what module.yaml and its descriptor (3D_phase2_product_folder) say ----------------------
+
+PRODUCT_FOLDER_DATASET = "3D_phase2_product_folder"
+PRODUCT_JSON_KEYS = {"format", "short_id", "site", "transect", "season", "layout_version", "products",
+                     "missing_words", "code"}
+PRODUCT_KEYS = {"name", "word", "bytes", "from", "how"}
+PRODUCT_HOWS = {"renamed", "rewritten", "relinked"}
+CODE_STEPS = {"voyager1", "manual_edit", "voyager2", "seal"}
+MANIFEST_LINE = r"[0-9a-f]{64}  (?P<name>[^\n]+)"
+README_FILE_LINE = r"  (?P<name>\S+)  \((?P<word>[a-z0-9_-]+), (?P<bytes>[0-9]+) bytes\)"
+
+
+def test_module_yaml_binds_the_sealed_folder_where_execute_seal_writes_it(output, root):
+    import re
+    import yaml
+    entries = [o for o in yaml.safe_load((fake_project.CLONE / "module.yaml").read_text())["outputs"]
+               if o["dataset"] == PRODUCT_FOLDER_DATASET]
+    assert len(entries) == 1 and entries[0]["eml"] is True
+    template = entries[0]["path_template"]
+    folder = seal_product.execute_seal(plan_for(output), output, root)
+    assert Path(template.replace("${product_root}", str(root)).replace("{readable_id}", SID)) == folder
+    assert re.fullmatch(r"\$\{product_root\}/\{readable_id\}/", template)
+
+
+def test_sealed_folder_holds_what_its_descriptor_says(output, root):
+    import re
+    folder = seal_product.execute_seal(plan_for(output), output, root)
+    names = sorted(p.name for p in folder.iterdir())
+    assert all(p.is_file() and not p.is_symlink() for p in folder.iterdir())
+    products = [n for n in names if n not in ("README.txt", "product.json", "MANIFEST.sha256")]
+    assert all(n.startswith(SID + "_") for n in products)
+    for name in products:
+        stem, ext = name[len(SID) + 1:].rsplit(".", 1)
+        if re.fullmatch(r"model_high_page[1-9][0-9]*", stem):
+            assert ext in ("tif", "png", "jpg"), name
+        else:
+            assert "." + ext in layout3d.PRODUCT_WORDS[stem], name
+    record = json.loads((folder / "product.json").read_text())
+    assert set(record) == PRODUCT_JSON_KEYS and record["format"] == 1 and record["layout_version"] == 2
+    assert (record["short_id"], record["site"], record["transect"], record["season"]) == (SID, "MRS", "T1", "2023ann")
+    assert sorted(p["name"] for p in record["products"]) == products
+    for product in record["products"]:
+        assert set(product) == PRODUCT_KEYS and product["how"] in PRODUCT_HOWS
+        assert product["bytes"] == (folder / product["name"]).stat().st_size and product["word"] in layout3d.PRODUCT_WORDS
+    assert record["missing_words"] == sorted(w for w in layout3d.PRODUCT_WORDS if w not in {p["word"] for p in record["products"]})
+    assert set(record["code"]) == CODE_STEPS and record["code"]["seal"] == CODE and record["code"]["voyager1"] is None
+    readme = (folder / "README.txt").read_text().splitlines()
+    assert readme[0] == f"{SID}: the sealed products of one season of one transect."
+    listed = [re.fullmatch(README_FILE_LINE, line) for line in readme[readme.index("Files:") + 1:] if line.strip()]
+    assert all(listed) and [m["name"] for m in listed] == products
+    by_name = {p["name"]: p for p in record["products"]}
+    assert all((m["word"], int(m["bytes"])) == (by_name[m["name"]]["word"], by_name[m["name"]]["bytes"]) for m in listed)
+    lines = (folder / "MANIFEST.sha256").read_text().splitlines()
+    found = [re.fullmatch(MANIFEST_LINE, line)["name"] for line in lines]
+    assert found == sorted(n for n in names if n != "MANIFEST.sha256")
+    assert all(line.split("  ", 1)[0] == sha(folder / line.split("  ", 1)[1]) for line in lines)
+
+
 # -- the transect manifest -------------------------------------------------------------------------------------
 
 

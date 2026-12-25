@@ -130,24 +130,29 @@ def two_season_project(folder: Path) -> Path:
 
 
 def listing_of(folder: Path) -> bytes:
-    """The listing of `folder` made with the command the README documents: find -type f -printf '%s\\t%P\\n'."""
-    done = subprocess.run([FIND, str(folder), "-type", "f", "-printf", "%s\\t%P\\n"], capture_output=True,
+    """The listing of `folder` made with the command the README documents: find -type f -printf '%s\\t%P\\0'."""
+    done = subprocess.run([FIND, str(folder), "-type", "f", "-printf", "%s\\t%P\\0"], capture_output=True,
                           timeout=60, check=True, stdin=subprocess.DEVNULL)
     return done.stdout
 
 
 def listing_line(name: str, size: int = 12) -> str:
-    """One listing line in the documented shape: the size, a tab, the path relative to the project folder."""
+    """One listing record in the documented shape: the size, a tab, the path relative to the project folder."""
     return f"{size}\t{name}"
 
 
 def write_listing(path: Path, lines) -> Path:
-    """Write a listing file: bytes as given, or one listing line per text line."""
+    """Write a listing file: bytes as given, or each record followed by a NUL."""
     if isinstance(lines, bytes):
         path.write_bytes(lines)
     else:
-        path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+        path.write_bytes("".join(line + "\0" for line in lines).encode("utf-8"))
     return path
+
+
+def records_of(listing: bytes) -> list:
+    """The records of a documented listing, without their NUL ends."""
+    return listing.decode("utf-8").split("\0")[:-1]
 
 
 def run_check(capsys, psx: Path, listing: Path = None, own=()) -> tuple:
@@ -326,6 +331,24 @@ def _own_and_marked(folder: Path) -> Path:
     return write_project(folder, [{"label": OWN_A, "photos": stored_paths(OWN_A, names)}, marked])
 
 
+def test_a_reference_role_without_the_reference_label_is_not_proven(tmp_path, capsys):
+    psx = _own_and_marked(tmp_path / "MRS_T1_3D")
+    for listing in (None, write_listing(tmp_path / "listing.txt", listing_of(psx.parent))):
+        code, report = run_check(capsys, psx, listing)
+        assert code == poc.EXIT_NOT_FOUND and report["ok"] is False
+        assert f"Not proven: {OWN_B}" in report["reason"]
+
+
+def test_a_reference_label_without_the_reference_role_is_not_proven(tmp_path, capsys):
+    folder = tmp_path / "MRS_T1_3D"
+    names = frame_names(OWN_A)
+    make_frames(folder, OWN_A, names)
+    unmarked = {"label": REFERENCE, "photos": stored_paths("MRS_T1_2022ann", frame_names("MRS_T1_2022ann"))}
+    psx = write_project(folder, [{"label": OWN_A, "photos": stored_paths(OWN_A, names)}, unmarked])
+    code, report = run_check(capsys, psx)
+    assert code == poc.EXIT_NOT_FOUND and f"Not proven: {REFERENCE}" in report["reason"]
+
+
 def test_a_season_the_caller_names_is_judged_whatever_its_role(tmp_path, capsys):
     psx = _own_and_marked(tmp_path / "MRS_T1_3D")
     code, report = run_check(capsys, psx, own=(OWN_A, OWN_B))
@@ -350,7 +373,7 @@ def test_expected_seasons_that_match_pass(tmp_path, capsys):
     assert report["ok"] is True
 
 
-@pytest.mark.parametrize("model", ["empty", "not a zip", "a zip with no member", "a link"])
+@pytest.mark.parametrize("model", ["empty", "a zip with no member", "a link"])
 def test_a_model_file_that_is_no_model_fails(tmp_path, capsys, model):
     folder = tmp_path / "MRS_T1_3D"
     psx = two_season_project(folder)
@@ -402,6 +425,65 @@ def test_damaged_frame_zip_refused(tmp_path, capsys, damage):
     code, report = run_check(capsys, psx)
     assert code == poc.EXIT_REFUSED and report["ok"] is False
     assert str(frame_zip) in report["error"]
+
+
+def damage_zip(path: Path, damage: str) -> None:
+    """Damage a zip in place: not a zip, cut short, a version byte no reader knows, or an encrypted member."""
+    data = bytearray(path.read_bytes())
+    with zipfile.ZipFile(path) as archive:
+        central, local = archive.start_dir, archive.infolist()[0].header_offset
+    if damage == "not a zip":
+        data = bytearray(b"x" * 4096)
+    elif damage == "cut short":
+        data = data[:len(data) // 2]
+    elif damage == "version byte":
+        data[central + 6] = 0xFF          # "version needed to extract" in the central directory
+    elif damage == "encrypted member":
+        data[central + 8] |= 0x01         # general purpose flag bit 0, in the central directory
+        data[local + 6] |= 0x01           # and in the member's local header
+    path.write_bytes(bytes(data))
+
+
+def bomb_zip(path: Path) -> None:
+    """Rewrite a frame.zip so its doc.xml unpacks to 1,000,000 bytes from a few kilobytes."""
+    with zipfile.ZipFile(path) as archive:
+        doc = archive.read("doc.xml")
+    _zip_doc(path, doc.decode("utf-8") + " " * 1_000_000, extra={"thumbs.bin": b"t" * 64})
+
+
+ZIP_DAMAGES = ["not a zip", "cut short", "version byte", "encrypted member"]
+
+
+@pytest.mark.parametrize("target", ["frame", "model"])
+@pytest.mark.parametrize("damage", ZIP_DAMAGES)
+def test_a_damaged_zip_is_refused_in_the_report(tmp_path, capsys, damage, target):
+    folder = tmp_path / "MRS_T1_3D"
+    psx = two_season_project(folder)
+    path = folder / (NAME + ".files") / "1" / "0" / ("frame.zip" if target == "frame" else "model/model.zip")
+    damage_zip(path, damage)
+    code, report = run_check(capsys, psx)
+    assert code == poc.EXIT_REFUSED and report["ok"] is False and str(path) in report["error"]
+
+
+def test_a_zip_bomb_member_is_refused_before_it_is_read(tmp_path, capsys, monkeypatch):
+    folder = tmp_path / "MRS_T1_3D"
+    psx = two_season_project(folder)
+    path = folder / (NAME + ".files") / "1" / "0" / "frame.zip"
+    bomb_zip(path)
+    assert path.stat().st_size < 20_000
+    monkeypatch.setattr(poc, "MAX_DOC_BYTES", 100_000)
+    code, report = run_check(capsys, psx)
+    assert code == poc.EXIT_REFUSED and str(path) in report["error"] and "100000 bytes" in report["error"]
+
+
+def test_a_damaged_version_byte_gives_json_and_exit_2_on_the_command_line(tmp_path):
+    folder = tmp_path / "MRS_T1_3D"
+    psx = two_season_project(folder)
+    damage_zip(folder / (NAME + ".files") / "1" / "0" / "model" / "model.zip", "version byte")
+    done = subprocess.run([INTERPRETER, "-B", str(TOOLS / "project_open_check.py"), "--psx", str(psx), "--json"],
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == poc.EXIT_REFUSED and "Traceback" not in done.stderr
+    assert json.loads(done.stdout)["ok"] is False
 
 
 @pytest.mark.parametrize("content", [b"", b"not xml at all <", b"<document version='2.0.0'/>", b"\x00\xff" * 50])
@@ -462,33 +544,33 @@ def test_path_climbing_out_reported_outside(tmp_path, capsys):
     assert report["chunks"][0]["outside"] == 1 and report["chunks"][0]["problems"][0]["state"] == poc.OUTSIDE
 
 
-def test_empty_listing_every_photo_missing(tmp_path, capsys):
+@pytest.mark.parametrize("content", [b"", "12\tframes/a.tiff\n12\tframes/b.tiff\n".encode("utf-8"),
+                                     "12\tframes/a.tiff\x0012\tframes/b.tiff\n".encode("utf-8")])
+def test_a_listing_not_ended_by_nul_is_refused_with_the_right_command(tmp_path, capsys, content):
     psx = two_season_project(tmp_path / "MRS_T1_3D")
-    listing = write_listing(tmp_path / "listing.txt", [])
-    code, report = run_check(capsys, psx, listing)
-    assert code == poc.EXIT_NOT_FOUND
-    assert report["totals"]["missing"] == 6 and report["totals"]["found"] == 0
+    code, report = run_check(capsys, psx, write_listing(tmp_path / "listing.txt", content))
+    assert code == poc.EXIT_REFUSED and "find <project folder> -type f -printf '%s\\t%P\\0'" in report["error"]
 
 
 def test_huge_listing_of_100000_lines(tmp_path, capsys):
     folder = tmp_path / "MRS_T1_3D"
     psx = two_season_project(folder)
     lines = [listing_line(f"frames/other_season/frame_{i:06d}.tiff") for i in range(100_000 - 6)]
-    lines += [line for line in listing_of(folder).decode("utf-8").splitlines() if "\tframes/" in line]
+    lines += [line for line in records_of(listing_of(folder)) if "\tframes/" in line]
     listing = write_listing(tmp_path / "listing.txt", lines)
-    assert sum(1 for _ in listing.open(encoding="utf-8")) == 100_000
+    assert listing.read_bytes().count(b"\0") == 100_000
     code, report = run_check(capsys, psx, listing)
     assert code == poc.EXIT_OPENS and report["totals"]["found"] == 6
 
 
-@pytest.mark.parametrize("bad_line", ["12\t/volume95/TCRMP_3D_working/frames/x.tiff", "12\t../sibling/frames/x.tiff",
-                                      "12\ta/\x00b", "frames/x.tiff", "twelve\tframes/x.tiff", "12 frames/x.tiff",
-                                      "12\t", "-1\tframes/x.tiff", "", "12\tframes/x.tiff\r"])
-def test_a_listing_line_of_any_other_shape_refused(tmp_path, capsys, bad_line):
+@pytest.mark.parametrize("bad_line", ["12\t/volume1/made_up_share/frames/x.tiff", "12\t../sibling/frames/x.tiff",
+                                      "frames/x.tiff", "twelve\tframes/x.tiff", "12 frames/x.tiff",
+                                      "12\t", "-1\tframes/x.tiff", ""])
+def test_a_listing_record_of_any_other_shape_refused(tmp_path, capsys, bad_line):
     psx = two_season_project(tmp_path / "MRS_T1_3D")
     listing = write_listing(tmp_path / "listing.txt", [listing_line("frames/x.tiff"), bad_line, listing_line("y")])
     code, report = run_check(capsys, psx, listing)
-    assert code == poc.EXIT_REFUSED and "line 2" in report["error"]
+    assert code == poc.EXIT_REFUSED and "record 2" in report["error"]
 
 
 def test_listing_missing_or_not_text_refused(tmp_path, capsys):
@@ -526,6 +608,15 @@ def _tree(tmp_path: Path, case: str) -> Path:
         (season / names[2] / "inner.tiff").write_bytes(b"pixels")
     elif case == "an empty photo":
         (season / names[1]).write_bytes(b"")
+    elif case == "a folder whose name forges a listing record":
+        (season / names[0]).unlink()
+        forged = folder / "x\n6\tframes" / OWN_A
+        forged.mkdir(parents=True)
+        (forged / names[0]).write_bytes(b"pixels")
+    elif case in ("a photo name holding a tab", "a photo name holding a newline"):
+        odd = f"{OWN_A}_00009{chr(9) if case.endswith('tab') else chr(10)}odd.tiff"
+        (season / odd).write_bytes(b"pixels")
+        stored_names.append(odd)
     elif case in ("stored composed, on disk decomposed", "stored decomposed, on disk composed"):
         composed = "Bah\u00eda_00009.tiff"
         decomposed = unicodedata.normalize("NFD", composed)
@@ -540,6 +631,8 @@ PARITY_TABLE = {"plain files": poc.EXIT_OPENS, "a photo that is a link inside th
                 "a photo that is a link out of the folder": poc.EXIT_NOT_FOUND,
                 "a season folder that is a link": poc.EXIT_NOT_FOUND,
                 "a folder named like a photo": poc.EXIT_NOT_FOUND, "an empty photo": poc.EXIT_NOT_FOUND,
+                "a folder whose name forges a listing record": poc.EXIT_NOT_FOUND,
+                "a photo name holding a tab": poc.EXIT_OPENS, "a photo name holding a newline": poc.EXIT_OPENS,
                 "stored composed, on disk decomposed": poc.EXIT_OPENS,
                 "stored decomposed, on disk composed": poc.EXIT_OPENS}
 
@@ -557,8 +650,7 @@ def test_disk_and_documented_listing_agree_over_a_table_of_trees(tmp_path, capsy
 def test_a_listing_with_dot_slash_paths_reads_as_the_disk(tmp_path, capsys):
     folder = tmp_path / "MRS_T1_3D"
     psx = two_season_project(folder)
-    lines = [size + "\t./" + rel for size, rel in (line.split("\t", 1) for line in
-                                                 listing_of(folder).decode("utf-8").splitlines())]
+    lines = [size + "\t./" + rel for size, rel in (line.split("\t", 1) for line in records_of(listing_of(folder)))]
     code, _report = run_check(capsys, psx, write_listing(tmp_path / "listing.txt", lines))
     assert code == poc.EXIT_OPENS
 

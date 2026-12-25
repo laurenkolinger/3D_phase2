@@ -29,7 +29,8 @@ sys.path.insert(0, str(TOOLS))
 import fake_places  # noqa: E402
 import project_open_check as poc  # noqa: E402
 import relink_photos as rp  # noqa: E402
-from test_project_open_check import (NAME, OWN_A, OWN_B, REFERENCE, frame_names, make_frames,  # noqa: E402
+from test_project_open_check import (NAME, OWN_A, OWN_B, REFERENCE, ZIP_DAMAGES, bomb_zip,  # noqa: E402
+                                     damage_zip, frame_names, make_frames,
                                      run_check, snapshot, stored_paths, write_project)
 
 PROJECT_REL = ("projects", "TCRMP", "20261225-1200_MRS_T1_2023ann+2024_pbl_LO_metashape", "MRS_T1_3D")
@@ -405,6 +406,22 @@ def test_apply_refused_when_a_folder_it_writes_through_is_a_link(tmp_path, analy
     code, _out, err = relink(capsys, psx, folder / "frames", apply=True)
     assert code == rp.EXIT_REFUSED and "link" in err and str(target) in err
     assert snapshot(watched) == before
+
+
+@pytest.mark.parametrize("damage", ZIP_DAMAGES + ["a zip bomb member"])
+def test_the_dry_run_refuses_a_damaged_frame_zip_by_name(analysis, capsys, monkeypatch, damage):
+    folder = analysis.joinpath(*PROJECT_REL)
+    psx = moved_project(folder)
+    damaged = frame_zip(psx, 1)
+    if damage == "a zip bomb member":
+        bomb_zip(damaged)
+        monkeypatch.setattr(poc, "MAX_DOC_BYTES", 100_000)
+    else:
+        damage_zip(damaged, damage)
+    before = snapshot(folder)
+    code, out, err = relink(capsys, psx, folder / "frames")
+    assert code == rp.EXIT_REFUSED and err.startswith("Refused: ") and str(damaged) in err and out == ""
+    assert snapshot(folder) == before
 
 
 def test_apply_relink_called_from_code_checks_the_place_itself(tmp_path, analysis):

@@ -282,7 +282,7 @@ def test_build_flyover_turns_a_render_error_into_an_error_dict_never_a_raise(tmp
     render_video's exception reach the caller; it always comes back as {"error": ...}."""
     blender = fake_blender(tmp_path)
     out_path = tmp_path / "out" / f"{READABLE_ID}_flyover.mp4"
-    result = flyover.build_flyover(None, None, None, str(out_path), READABLE_ID, str(flyover.DEFAULT_SITE_TABLE),
+    result = flyover.build_flyover(None, None, None, str(out_path), READABLE_ID, str(flyover.default_site_table()),
                                    None, blender, FFMPEG, timeout_s=30)
     assert "error" in result
     assert not out_path.exists()
@@ -459,7 +459,7 @@ def test_the_longest_label_the_registry_can_produce_never_touches_the_scale_bar(
     """The coordinator's own report: at frame 60 of the re-encoded preview4, "2023 Annual" ran
     straight into the left end of the 50 cm bar. This pins the fix at the worst case the real
     registry can ever hand the label: the longest site full name (read from the real platform
-    site table, flyover.DEFAULT_SITE_TABLE, so this test tracks the registry, not a guess frozen
+    site table, flyover.default_site_table(), so this test tracks the registry, not a guess frozen
     in the test) plus the longest TCRMP season word, at both widths the label is designed for.
 
     The scale bar is set to SCALE_BAR_NICE_CM's own longest candidate at _max_scale_bar_px, the
@@ -467,9 +467,9 @@ def test_the_longest_label_the_registry_can_produce_never_touches_the_scale_bar(
     longest possible bar), not whatever a real ground sampling distance happens to pick, so this
     proves the gap for every bar nice_scale_cm could ever actually choose, not just one of them.
     """
-    site_names = flyover.read_site_names(flyover.DEFAULT_SITE_TABLE)
+    site_names = flyover.read_site_names(flyover.default_site_table())
     if not site_names:
-        pytest.skip(f"{flyover.DEFAULT_SITE_TABLE} is not readable in this environment")
+        pytest.skip(f"{flyover.default_site_table()} is not readable in this environment")
     longest_code = max(site_names, key=lambda code: len(site_names[code]))
     longest_season = max(flyover.SEASON_WORDS.values(), key=len)
     text = flyover.LABEL_SEPARATOR.join([

@@ -79,7 +79,7 @@ RESULT_NAME_SUFFIX = "_flyover_result.json"
 SUBPROCESS_LOG_NAME = "flyover_subprocess.log"
 LOG_NAME = "flyover_batch.log"
 VIGIL_MANIFEST_NAME = "vigil_manifest.json"
-SNAPSHOTS_ROOT = Path("/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/snapshots")
+SNAPSHOTS_SUBDIR = "snapshots"          # under the TCRMP 3D registry folder, where registry.py writes them
 PDFTOTEXT_BIN_DEFAULT = "/usr/bin/pdftotext"
 PDFTOTEXT_TIMEOUT_S = 30.0
 # Seen in real step2 reports both ways: "68.5 cm" and "1.07 m". The unit is matched, never
@@ -109,7 +109,15 @@ def output_root() -> Path:
     return OUTPUT_ROOT_DEFAULT
 
 
-def diver_altitude_from_step2_report(readable_id: str, snapshots_root: Path = SNAPSHOTS_ROOT,
+def default_snapshots_root() -> Path:
+    """The registry's snapshots folder: <VICARIUS_3D_REGISTRY_ROOT>/snapshots, else
+    <VICARIUS_ROOT>/_METADATA/3d/snapshots, the same folder registry.py writes the step2 reports to."""
+    registry_root = os.environ.get(locations.REGISTRY_ROOT_ENV)
+    base = Path(registry_root) if registry_root else locations.vicarius_root().joinpath(*locations.REGISTRY_REL)
+    return base / SNAPSHOTS_SUBDIR
+
+
+def diver_altitude_from_step2_report(readable_id: str, snapshots_root: Optional[Path] = None,
                                      pdftotext: str = PDFTOTEXT_BIN_DEFAULT, run=None) -> tuple:
     """(diver_altitude_m, note): the survey's own real diver altitude, read from its step2
     Metashape report's own "Flying altitude" line, in whichever unit that report happens to carry
@@ -118,9 +126,11 @@ def diver_altitude_from_step2_report(readable_id: str, snapshots_root: Path = SN
     "Flying altitude" line is found in its text. `note` is empty on success.
 
     Parameters:
+        snapshots_root: the registry's snapshots folder; None means default_snapshots_root().
         run: the command runner; None means subprocess.run (tests pass a stand-in).
     """
     run = run or subprocess.run
+    snapshots_root = snapshots_root or default_snapshots_root()
     pdf_path = snapshots_root / readable_id / "step2" / f"{readable_id}_step2.pdf"
     default_note_suffix = f"using the default diver altitude {flyover3d_path.DEFAULT_DIVER_ALTITUDE_M} m"
     if not pdf_path.is_file():

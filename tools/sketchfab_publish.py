@@ -853,7 +853,7 @@ def main(argv: Optional[list] = None) -> int:
         if not rows:
             print("sketchfab_publish: no survey with a pending Sketchfab link to resolve")
             return EXIT_OK
-        site_names = flyover.read_site_names(flyover.DEFAULT_SITE_TABLE)
+        site_names = flyover.read_site_names(flyover.default_site_table())
         records = resolve_pending_links(rows, settings, output_root, site_names)
         _report(records)
         failed = [r for r in records if r["status"] == "refused"]
@@ -867,7 +867,7 @@ def main(argv: Optional[list] = None) -> int:
         if not rows:
             print("sketchfab_publish: no published survey to update")
             return EXIT_OK
-        site_names = flyover.read_site_names(flyover.DEFAULT_SITE_TABLE)
+        site_names = flyover.read_site_names(flyover.default_site_table())
         try:
             records = update_metadata(rows, settings, site_names, output_root)
         except ToolRefusal as exc:
@@ -884,7 +884,7 @@ def main(argv: Optional[list] = None) -> int:
     if not rows:
         print("sketchfab_publish: no finished Voyager 2 survey to publish")
         return EXIT_OK
-    site_names = flyover.read_site_names(flyover.DEFAULT_SITE_TABLE)
+    site_names = flyover.read_site_names(flyover.default_site_table())
     reference_angle = reference_long_axis(output_root)
     records = [process_survey(row, settings, output_root, args.force, args.dry_run, args.timeout_s, site_names,
                               reference_angle) for row in rows]

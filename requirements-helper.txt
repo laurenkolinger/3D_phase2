@@ -1,0 +1,13 @@
+# VOYAGER 2 (3D_phase2): the helper interpreter, a second Python 3.10 or newer environment.
+# config/voyager2_defaults.yaml names it three times (colour_correction.interpreter,
+# flyover.interpreter, sketchfab.reencode_interpreter): tools/texture_tone_apply.py,
+# src/flyover.py and src/sketchfab_reencode.py run under it as subprocesses, because neither
+# Metashape's own Python nor the interpreter of requirements.txt carries these packages.
+# Each floor is the version this module runs with today. tests/test_helper_requirements.py
+# fails when a helper script imports a package this file does not list.
+numpy>=2.4        # texture measuring and rewriting, the flyover's DEM fallback
+tifffile>=2026.3  # reads and writes the texture pages and the orthomosaic
+imagecodecs>=2026.3  # the compressions tifffile needs for those files
+rasterio>=1.4     # reads the DEM and the orthomosaic for the flyover fallback
+Pillow>=12.2      # the flyover label bar and the Sketchfab texture re-encode
+pyyaml>=6.0       # src/locations.py, which resolves the flyover's site code table

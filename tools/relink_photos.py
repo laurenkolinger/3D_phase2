@@ -29,6 +29,7 @@ import argparse
 import copy
 import hashlib
 import os
+import shutil
 import sys
 import zipfile
 from dataclasses import dataclass, field
@@ -241,21 +242,32 @@ def _verify_temp(temp: Path, change: FrameChange, expected: bytes) -> None:
         raise RelinkError(f"The rewritten {temp} does not carry the other files of {change.frame.zip_path} unchanged.")
 
 
+def _create_exclusive(path: Path):
+    """Open a new file at `path` for writing; RelinkError when the name is taken (it is never written over)."""
+    try:
+        return open(path, "xb")
+    except FileExistsError:
+        raise RelinkError(f"{path} already exists and was not made by this relink; nothing is written over it.") \
+            from None
+
+
 def write_temp(change: FrameChange) -> Path:
     """Write the changed frame.zip beside the original under a temporary name, read it back; its path.
 
     Raises:
-        OSError, zipfile.BadZipFile, RelinkError: the write or its read back failed.
+        OSError, zipfile.BadZipFile, RelinkError: the write or its read back
+            failed; a temporary file this call made is removed first.
     """
     source = change.frame.zip_path
     temp = source.with_name(f"{source.name}{TEMP_MARK}{os.getpid()}")
     expected = ElementTree.tostring(_rewritten_root(change), encoding="UTF-8", xml_declaration=True)
+    handle = _create_exclusive(temp)
     try:
-        with zipfile.ZipFile(source) as old, zipfile.ZipFile(temp, "x") as new:
+        with handle, zipfile.ZipFile(source) as old, zipfile.ZipFile(handle, "w") as new:
             for info in old.infolist():
                 new.writestr(info, expected if info.filename == poc.DOC_XML else old.read(info))
-        with open(temp, "rb") as handle:
-            os.fsync(handle.fileno())
+        with open(temp, "rb") as written:
+            os.fsync(written.fileno())
         _verify_temp(temp, change, expected)
     except BaseException:
         _remove(temp)
@@ -272,41 +284,50 @@ def _remove(path: Path) -> None:
 
 
 def _copy_exclusive(source: Path, dest: Path) -> None:
-    """Copy `source` to a new file `dest` (refused when it exists) and prove the bytes are equal."""
+    """Copy `source` to a new file `dest` (refused when the name is taken) and prove the bytes are equal."""
     data = source.read_bytes()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with open(dest, "xb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    if hashlib.sha256(dest.read_bytes()).digest() != hashlib.sha256(data).digest():
-        raise RelinkError(f"The kept copy {dest} does not match {source}.")
+    handle = _create_exclusive(dest)
+    try:
+        with handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if hashlib.sha256(dest.read_bytes()).digest() != hashlib.sha256(data).digest():
+            raise RelinkError(f"The kept copy {dest} does not match {source}.")
+    except BaseException:
+        _remove(dest)
+        raise
 
 
-def keep_untouched(plan: RelinkPlan) -> List[Path]:
-    """Copy the .psx and every frame.zip the relink rewrites into the kept names; the files made."""
+def keep_untouched(plan: RelinkPlan, made: List[Path]) -> None:
+    """Copy the .psx and every frame.zip the relink rewrites into the kept names, adding each to `made`.
+
+    The kept folder is made first and exclusively, so a second relink of the
+    same project stops there and never removes what the first one kept.
+    """
     kept_psx, kept_files = kept_paths(plan.project.psx)
-    made = [kept_psx]
+    try:
+        os.mkdir(kept_files)
+    except FileExistsError:
+        raise RelinkError(f"{kept_files} already exists and was not made by this relink; nothing is written.") \
+            from None
+    made.append(kept_files)
     _copy_exclusive(plan.project.psx, kept_psx)
+    made.append(kept_psx)
     bundle = plan.project.project_zip.parent
     for change in plan.changes:
         dest = kept_files / change.frame.zip_path.relative_to(bundle)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         _copy_exclusive(change.frame.zip_path, dest)
-        made.append(dest)
-    return made
 
 
-def _remove_kept(plan: RelinkPlan) -> None:
-    """Remove the kept copies this run made before anything in the project changed."""
-    kept_psx, kept_files = kept_paths(plan.project.psx)
-    _remove(kept_psx)
-    for here, dirs, files in os.walk(kept_files, topdown=False):
-        for name in files:
-            _remove(Path(here) / name)
-        for name in dirs:
-            os.rmdir(os.path.join(here, name))
-    if kept_files.is_dir():
-        kept_files.rmdir()
+def _remove_made(made: Sequence[Path]) -> None:
+    """Remove what this run made before anything in the project changed: its kept folder and files, its temps."""
+    for path in reversed(made):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            _remove(path)
 
 
 def _check_written(plan: RelinkPlan) -> None:
@@ -320,27 +341,38 @@ def _check_written(plan: RelinkPlan) -> None:
                                   f"{path}; the untouched files are kept beside the project.")
 
 
+def _replace_all(plan: RelinkPlan, temps: Sequence[Path]) -> None:
+    """Move each checked temporary file over its frame.zip; RelinkError naming how far it got when one fails."""
+    for done, (temp, change) in enumerate(zip(temps, plan.changes)):
+        try:
+            os.replace(temp, change.frame.zip_path)
+        except OSError as exc:
+            kept_psx, kept_files = kept_paths(plan.project.psx)
+            raise RelinkError(f"{change.frame.zip_path} could not be replaced ({exc}) after {done} of "
+                              f"{len(temps)} frame files were; copy {kept_psx} and the files under {kept_files} "
+                              f"back over the project to undo it.") from exc
+
+
 def apply_relink(plan: RelinkPlan) -> int:
     """Keep the untouched files, write every changed frame.zip, read the project back; the paths rewritten.
 
     Raises:
-        RelinkError: a write failed before the project changed (the kept
-            copies this run made are removed again), or the read back failed.
+        RelinkError: a write failed before the project changed (what this run
+            made is removed again), a replace failed part way (named, with the
+            kept files to undo it), or the read back failed.
     """
     if not plan.changes:
         return 0
-    temps = []
+    made: List[Path] = []
+    temps: List[Path] = []
     try:
-        keep_untouched(plan)
+        keep_untouched(plan, made)
         for change in plan.changes:
             temps.append(write_temp(change))
     except (OSError, zipfile.BadZipFile, RelinkError, poc.OpenCheckError) as exc:
-        for temp in temps:
-            _remove(temp)
-        _remove_kept(plan)
+        _remove_made(list(made) + temps)
         raise RelinkError(f"The relink could not be written ({exc}); the project is unchanged.") from exc
-    for temp, change in zip(temps, plan.changes):
-        os.replace(temp, change.frame.zip_path)
+    _replace_all(plan, temps)
     _check_written(plan)
     return plan.photo_paths
 

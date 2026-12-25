@@ -166,7 +166,7 @@ def layout_library(root: Path | None = None):
     """
     lib = str((root or vicarius_root()).joinpath(*LIBRARY_REL))
     if lib not in sys.path:
-        sys.path.insert(0, lib)
+        sys.path.append(lib)        # last, so no library file shadows a module of this run
     try:
         import layout3d
     except Exception as exc:  # any import failure of the shared library is one refusal sentence
@@ -305,11 +305,11 @@ def expected_psx_name(psx_file: str, transect_name: str, settings=None):
         LocationError: unsafe text, a name that is not a psx, a store path of
             another transect, or a psx not where its store keeps it.
     """
-    value = (psx_file or "").strip()
-    if not value:
-        return None
+    value = psx_file or ""
     if settings is None:
-        return os.path.basename(value) or None
+        return os.path.basename(value) or None      # the cell as it stands, as on the old places always
+    if not value.strip():
+        return None
     lay = layout_library()
     try:
         found = lay.parse_store_path(settings, value)

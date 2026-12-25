@@ -59,6 +59,16 @@ def test_save_check_still_checks_own_chunks(tmp_path):
         _exporter(new_places=True).verify_saved_psx(str(psx))
 
 
+def test_own_season_marked_reference_refused(tmp_path):
+    """A chunk of this run's own seasons never counts as a reference, whatever its mark says."""
+    psx = _project(tmp_path, {"vicarius_role": "reference"})
+    data = json.loads(psx.read_text(encoding="utf-8"))
+    data["chunks"][0]["meta"] = {"vicarius_role": "reference"}
+    psx.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(RuntimeError, match=f"marks {OWN}, a season of this run, as a reference"):
+        _exporter(new_places=True).verify_saved_psx(str(psx))
+
+
 def test_old_places_check_every_chunk_as_before(tmp_path):
     """Without the season library named (a run on the old places) a reference mark changes nothing."""
     psx = _project(tmp_path, {"vicarius_role": "reference"})

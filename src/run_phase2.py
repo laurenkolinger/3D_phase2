@@ -837,7 +837,7 @@ class Run:
         reading = code_record.block(drive_root=locations.vicarius_root().parent)
         written = run_state.update_project_json(
             str(self.run_dir), steps={1: "running"}, current_step=1,
-            project_dir=str(self.processing), sketchfab=sketchfab_choice,
+            project_dir=str(self.processing), sketchfab="off" if self.low_model_only else sketchfab_choice,
             sketchfab_description_template=template_choice, code=reading,
             access={"initials": self.initials, "action": "start",
                     "purpose": self.args.purpose or f"Voyager 2 {self.run_id}"})

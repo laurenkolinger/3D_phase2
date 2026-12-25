@@ -225,3 +225,28 @@ def test_hostile_psx_file_refused(places, value, why):
     settings, _root, _stage = places
     with pytest.raises(locations.LocationError, match=why):
         locations.expected_psx_name(value, TRANSECT_NAME, settings)
+
+
+# -- review notes: pinned refusals and the old reading ------------------------------------------------
+
+
+def test_prefix_of_the_stage_folder_refused(places):
+    """A folder beside the Voyager 2 stage folder whose name only begins like it is not a stage folder."""
+    settings, root, stage = places
+    folder = root / "voyager2_evil" / fake_places.BATCH_FOLDER / TRANSECT_NAME / f"{TRANSECT_NAME}_3D"
+    folder.mkdir(parents=True)
+    with pytest.raises(locations.LocationError):
+        locations.validate_turn_folder(str(folder), stage, None, settings)
+
+
+def test_path_library_absent_refused(tmp_path, monkeypatch):
+    monkeypatch.delitem(sys.modules, "layout3d", raising=False)
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if not p.endswith("/_METADATA/3d")])
+    with pytest.raises(locations.LocationError, match="3D path library at .* could not be imported"):
+        locations.layout_library(tmp_path / "no_platform")
+
+
+def test_old_places_psx_name_is_the_raw_base_name(places):
+    """On the old places the cell's base name is taken as it stands, outer spaces included, as before."""
+    assert locations.expected_psx_name(" /a/MRS_T1.psx ", TRANSECT_NAME) == "MRS_T1.psx "
+    assert locations.expected_psx_name("", TRANSECT_NAME) is None

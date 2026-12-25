@@ -20,8 +20,11 @@ import hashlib
 import importlib.util
 import json
 import os
+import pickle
+import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -44,6 +47,40 @@ OBJ_HIGH = f"# Metashape\nmtllib {SID}.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl ma
 OBJ_LOW = f"mtllib {SID}_sketchfab.mtl\nv 0 0 0\r\nf 1 1 1\r\n"
 LEFTOVERS = ("vigil_manifest.json", f"logs/step2_results/{SID}.json", f"colour/{SID}_ortho_original.tif",
              "colour/it's a \"quoted\" name.txt")
+RENAMES_IN_OUTPUT = 13               # the planned renames make_output gives one season
+KILLED = 77                          # the exit status of a seal ended on purpose in a child process
+KILL_POINTS = [str(n) for n in range(RENAMES_IN_OUTPUT)] + ["relinks", "small_files", "manifest", "finish"]
+# A child process that runs one seal and ends itself (os._exit, no cleanup) at a named point:
+# a number N ends it after N renames out of the output folder, a step name just before that step.
+KILL_SCRIPT = r"""
+import os, pickle, sys
+sys.path.insert(0, sys.argv[1])
+import seal_product
+with open(sys.argv[2], "rb") as fh:
+    plan = pickle.load(fh)
+output, root, point, killed = sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6])
+real_rename, done = os.rename, [0]
+def rename(src, dst, *args, **kwargs):
+    if str(src).startswith(output + os.sep):
+        if point.isdigit() and done[0] == int(point):
+            os._exit(killed)
+        done[0] += 1
+    return real_rename(src, dst, *args, **kwargs)
+os.rename = rename
+end = lambda *args, **kwargs: os._exit(killed)
+if point == "relinks":
+    seal_product._write_relinks = end
+if point == "small_files":
+    seal_product._write_small_files = end
+if point == "manifest":
+    seal_product.layout3d.seal = end
+if point == "finish":
+    seal_product._finish = end
+seal_product.execute_seal(plan, seal_product.Path(output), seal_product.Path(root))
+os._exit(0)
+"""
+VIGIL_READER = (Path(seal_product.DEFAULT_VICARIUS_ROOT) / "modules" / "tagfab" / "github_repo" / "tagfab"
+                / "metashape" / "vigil_manifest.py")
 HUGE_FILE_COUNT = 20_000
 HUGE_TIME_LIMIT_S = 60
 
@@ -224,14 +261,94 @@ def test_seal_refuses_missing_orthomosaic(output, root):
     assert not (root / SID).exists()
 
 
+def snapshot(folder: Path):
+    """{relative path: (bytes, inode)} of every file under `folder`."""
+    return {p.relative_to(folder).as_posix(): (p.read_bytes(), os.lstat(p).st_ino)
+            for p in folder.rglob("*") if p.is_file()}
+
+
+def test_size_differing_before_any_rename_leaves_output_untouched(output, root):
+    plan = plan_for(output)
+    _write(output / f"ortho/{SID}/{SID}_ortho.tif", b"a copy of another size")
+    before = snapshot(output)
+    with pytest.raises(seal_product.SealError, match=r"_ortho.tif is 22 bytes where the seal plan of .* gives 17"):
+        seal_product.execute_seal(plan, output, root)
+    assert snapshot(output) == before
+    assert not root.exists() or list(root.iterdir()) == []
+
+
+def test_relinked_model_of_another_size_refused_before_any_rename(output, root):
+    plan = plan_for(output)
+    _write(output / f"models/{SID}/{SID}.obj", OBJ_HIGH + "v 2 2 2\n")
+    before = snapshot(output)
+    with pytest.raises(seal_product.SealError, match=r"\.obj is \d+ bytes where the seal plan"):
+        seal_product.execute_seal(plan, output, root)
+    assert snapshot(output) == before
+
+
+def test_products_stuck_by_the_old_order_are_put_back(output, root):
+    """A seal of the old order moved every product, then refused a size; the retry puts them back."""
+    plan = plan_for(output)
+    _write(output / f"previews/{SID}_preview.jpg", b"a jpeg of another size")
+    changed = snapshot(output)
+    partial = root / layout3d.partial_name(SID, "20261225-101500")
+    partial.mkdir(parents=True)
+    for rel, name in plan.renames:
+        os.rename(output / rel, partial / name)
+    (partial / "README.txt").write_text(plan.readme_text)
+    (partial / f".seal-tmp-{SID}_model_high.obj").write_text("half")
+    with pytest.raises(seal_product.SealError, match="bytes where the seal plan"):
+        seal_product.execute_seal(plan, output, root)
+    assert snapshot(output) == changed and not partial.exists()
+    folder = seal_product.execute_seal(plan_for(output), output, root)
+    assert layout3d.check_seal(str(folder)).passed
+
+
+@pytest.mark.parametrize("point", KILL_POINTS)
+def test_seal_ended_at_any_point_then_run_again_seals_the_same(tmp_path, point):
+    reference_output = make_output(tmp_path / "reference")
+    reference = seal_product.execute_seal(plan_for(reference_output), reference_output, tmp_path / "reference_product")
+    out, root = make_output(tmp_path / "turn"), tmp_path / "product"
+    plan = plan_for(out)
+    assert len(plan.renames) == RENAMES_IN_OUTPUT
+    plan_file = tmp_path / "plan.pickle"
+    plan_file.write_bytes(pickle.dumps(plan))
+    child = subprocess.run([sys.executable, "-c", KILL_SCRIPT, str(fake_project.SRC), str(plan_file), str(out),
+                            str(root), point, str(KILLED)], capture_output=True, text=True, timeout=120)
+    assert child.returncode == KILLED, child.stderr
+    assert not (root / SID).exists()
+    folder = seal_product.execute_seal(plan, out, root)
+    assert (folder / "MANIFEST.sha256").read_bytes() == (reference / "MANIFEST.sha256").read_bytes()
+    assert sorted(p.name for p in folder.iterdir()) == sorted(p.name for p in reference.iterdir())
+    assert listing_of(out) == listing_of(reference_output) and list(root.iterdir()) == [folder]
+
+
+def run_manifest_of(output: Path, *labels, **change) -> Path:
+    """A run's own vigil_manifest.json in `output` for `labels`, its orthomosaic facts read from the files."""
+    entries = []
+    for label in labels:
+        ortho = output / f"ortho/{label}/{label}_ortho.tif"
+        entries.append({"label": label, "date": "2024-06-01", "ortho": f"ortho/{label}/{label}_ortho.tif",
+                        "ortho_world": f"ortho/{label}/{label}_ortho.tfw", "dem": f"dems/{label}/{label}_dem.tif",
+                        "ortho_bytes": ortho.stat().st_size, "ortho_sha256": sha(ortho), "ortho_bigtiff": True,
+                        "scaled": True, "meters_per_pixel": 0.002, "run_kind": "driver", **change})
+    target = output / "vigil_manifest.json"
+    target.write_text(json.dumps({"schema_version": "2.0.0", "name": "MRS_T1", "site": "MRS", "transect": "T1",
+                                  "pixel_origin": "top-left corner of the top-left pixel", "markers_pixels": True,
+                                  "run_id": "run_x", "run_kind": "driver", "psx": "psx/x.psx",
+                                  "timepoints": entries}))
+    return target
+
+
 def test_manifest_mismatch_and_added_file_seen(output, root):
+    run = run_manifest_of(output, SID)
     folder = seal_product.execute_seal(plan_for(output), output, root)
     (folder / f"{SID}_markers.csv").write_text("changed")
     (folder / "added.txt").write_text("late")
     check = layout3d.check_seal(str(folder))
     assert check.changed == (f"{SID}_markers.csv",) and check.added == ("added.txt",)
     with pytest.raises(seal_product.SealError, match="does not match its manifest"):
-        seal_product.transect_vigil_manifest([folder], root)
+        seal_product.transect_vigil_manifest([folder], root, run_manifests=[run])
 
 
 def test_seal_stopped_half_way_then_run_again(output, root, monkeypatch):
@@ -402,30 +519,48 @@ def test_huge_file_count_within_time(output, root):
 def test_transect_manifest_matches_product_checksums(tmp_path, root):
     out = make_output(tmp_path / "turn")
     _write(out / f"ortho/{OTHER}/{OTHER}_ortho.tfw", "0.001\n0\n0\n-0.001\n0\n0\n")
+    run = run_manifest_of(out, SID, OTHER)
     first = seal_product.execute_seal(plan_for(out), out, root)
     second = seal_product.execute_seal(plan_for(out, OTHER), out, root)
-    target = seal_product.transect_vigil_manifest([second, first], root)
+    target = seal_product.transect_vigil_manifest([second, first], root, run_manifests=[run])
     data = json.loads(target.read_text())
     assert [t["label"] for t in data["timepoints"]] == [SID, OTHER] and data["name"] == "MRS_T1"
+    assert data["schema_version"] == "2.1.0" and data["markers_pixels"] is True and "psx" not in data
     for entry, folder in zip(data["timepoints"], (first, second)):
         lines = dict(reversed(line.split("  ", 1)) for line in (folder / "MANIFEST.sha256").read_text().splitlines())
         ortho = root / entry["ortho"]
         assert entry["ortho_sha256"] == lines[ortho.name] == sha(ortho)
         assert entry["manifest_sha256"] == sha(folder / "MANIFEST.sha256")
         assert all((root / entry[k]).is_file() for k in ("ortho", "ortho_world") if entry[k])
-    assert data["timepoints"][0]["meters_per_pixel"] == 0.002
+        assert entry["date"] == "2024-06-01" and entry["ortho_bigtiff"] is True and entry["scaled"] is True
+    assert data["timepoints"][0]["dem"] == f"{SID}/{SID}_elevation.tif"
+    assert data["timepoints"][1]["dem"] is None
+
+
+@pytest.mark.parametrize("bad", ["other_checksum", "not_listed", "test_run", "schema_1"])
+def test_transect_manifest_refuses_a_run_entry_it_cannot_trust(tmp_path, root, bad):
+    out = make_output(tmp_path / "turn")
+    change = {"other_checksum": {"ortho_sha256": "0" * 64}, "test_run": {"run_kind": "test"}}.get(bad, {})
+    run = run_manifest_of(out, *([] if bad == "not_listed" else [SID]), **change)
+    if bad == "schema_1":
+        run.write_text(run.read_text().replace('"2.0.0"', '"1.4.0"'))
+    folder = seal_product.execute_seal(plan_for(out), out, root)
+    with pytest.raises(seal_product.SealError):
+        seal_product.transect_vigil_manifest([folder], root, run_manifests=[run])
+    assert not (root / "vigil_manifest.json").exists()
 
 
 @pytest.mark.parametrize("bad", ["two_transects", "twice", "unsealed", "none"])
 def test_transect_manifest_refusals(tmp_path, root, bad):
     out = make_output(tmp_path / "turn")
+    run = run_manifest_of(out, SID)
     first = seal_product.execute_seal(plan_for(out), out, root)
     folders = {"two_transects": [first, root / "MRS_T2_2023ann"], "twice": [first, first],
                "unsealed": [root / OTHER], "none": []}[bad]
     for folder in folders:
         folder.mkdir(exist_ok=True)
     with pytest.raises(seal_product.SealError):
-        seal_product.transect_vigil_manifest(folders, root)
+        seal_product.transect_vigil_manifest(folders, root, run_manifests=[run])
 
 
 # -- a run on the new places, end to end on the fake Metashape --------------------------------------------------
@@ -454,6 +589,7 @@ def test_layout2_run_never_publishes(new_places_world, tmp_path):
     plan = json.loads((world.run_dir / run_phase2.PLAN_NAME).read_text())
     assert plan["layout_version"] == 2 and plan["low_model_only"] is True
     assert plan["params"]["sketchfab"]["enabled"] is False
+    assert json.loads((world.run_dir / "project.json").read_text())["sketchfab"] == "off"
     for rid in fake_project.IDS:
         assert world.registry().get(rid)["step2_status"] == "complete", rid
     # The run's own output seals, season by season, and each model still opens.
@@ -464,6 +600,57 @@ def test_layout2_run_never_publishes(new_places_world, tmp_path):
         folder = seal_product.execute_seal(plan_r, output, product_root)
         assert layout3d.check_seal(str(folder)).passed
         assert_model_opens(folder, "model_high")
+    # VIGIL's own reader takes the transect manifest over the sealed folders.
+    folders = [product_root / rid for rid in fake_project.IDS]
+    target = seal_product.transect_vigil_manifest(folders, product_root,
+                                                  run_manifests=[output / "vigil_manifest.json"])
+    reader = vigil_reader()
+    manifest = reader.load_vigil_manifest(str(target))
+    problems = reader.verify_manifest_files(str(target), manifest)
+    assert not [p for p in problems if "could not check" in p or "no ortho_extent" in p], problems
+    assert all(t["ortho_extent"] for t in manifest["timepoints"])
+
+
+def vigil_reader():
+    """VIGIL's own manifest reader (tagfab), loaded with stand-ins for the two imports its checks never need
+    for a manifest: rasterio (only _check_raster_size opens the raster: the stand-in reads the size from the
+    TIFF header with Voyager 2's own tiff_check) and tagfab.domain.tracking (only survey_name uses it)."""
+    if not VIGIL_READER.is_file():
+        pytest.skip(f"VIGIL's reader {VIGIL_READER} is not on this machine")
+    import tiff_check
+
+    class Raster:
+        def __init__(self, path):
+            summary = tiff_check.bigtiff_summary(path)
+            self.width, self.height = summary["width"], summary["height"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    errors = types.ModuleType("rasterio.errors")
+    errors.RasterioError = type("RasterioError", (Exception,), {})
+    rasterio = types.ModuleType("rasterio")
+    rasterio.open, rasterio.errors = Raster, errors
+    tracking = types.ModuleType("tagfab.domain.tracking")
+    tracking.season_from_token = lambda token: token
+    stand_ins = {"rasterio": rasterio, "rasterio.errors": errors, "tagfab": types.ModuleType("tagfab"),
+                 "tagfab.domain": types.ModuleType("tagfab.domain"), "tagfab.domain.tracking": tracking}
+    saved = {name: sys.modules.get(name) for name in stand_ins}
+    sys.modules.update(stand_ins)
+    try:
+        spec = importlib.util.spec_from_file_location("vigil_manifest_for_voyager2_test", str(VIGIL_READER))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        for name, old in saved.items():
+            if old is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old
+    return module
 
 
 def test_layout2_low_model_built_without_publishing(monkeypatch):

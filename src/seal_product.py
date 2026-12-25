@@ -44,7 +44,7 @@ import re
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, Iterator, List, Mapping, Sequence, Tuple
+from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 DEFAULT_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
 LIBRARY_REL = ("_METADATA", "3d")
@@ -59,7 +59,7 @@ def _import_library():
     """(layout3d, naming3d, seal_plan) of the shared 3D library; ImportError naming the folder when absent."""
     lib = _library_dir()
     if lib not in sys.path:
-        sys.path.insert(0, lib)
+        sys.path.append(lib)        # last, so no library file shadows a module of the caller
     try:
         import layout3d
         import naming3d
@@ -95,17 +95,23 @@ OWN_TMP_PREFIX = ".seal-tmp-"        # a file this step writes here first, renam
 _LIBRARY_TMP = re.compile(r"^\." + re.escape(MANIFEST_NAME) + r"\.tmp[0-9]+\Z")
 PLAN_FIELDS = ("short_id", "renames", "rewrites", "readme_text", "product_json", "leftovers", "relinks")
 VIGIL_MANIFEST_NAME = "vigil_manifest.json"
-VIGIL_SCHEMA = "2.0.0"               # manifest_out.SCHEMA_VERSION: the timepoint keys VIGIL reads
+# The manifest's own version, VIGIL's reading contract: major 2 (VIGIL reads majors 1 and 2, tagfab
+# vigil_manifest.py SUPPORTED_MAJORS), minor 1 for the two keys a sealed timepoint adds
+# (product_folder, manifest_sha256) to the run's own entry (manifest_out.SCHEMA_VERSION 2.0.0).
+VIGIL_SCHEMA = "2.1.0"
+VIGIL_MAJOR = "2"
+RUN_MANIFEST_MAX_BYTES = 1_000_000   # tagfab vigil_manifest.py MANIFEST_MAX_BYTES
+RUN_HEADER_KEYS = ("pixel_origin", "markers_pixels")   # the run header keys a transect manifest keeps
 VIGIL_RUN_KIND = "driver"            # sealed products come of a real turn only
 VIGIL_RUN_ID = "sealed products"
-ORTHO_WORD, ELEVATION_WORD = "orthomosaic", "elevation"
-# vigil_manifest.json key -> (product word, extension) of a sealed folder's file.
+ORTHO_WORD = "orthomosaic"
+# vigil_manifest.json path key (manifest_out.PATH_KEYS, psx aside) -> (product word, extension) of the
+# sealed folder's file; a run entry's other keys are facts of the survey and are kept as they are.
 VIGIL_PATHS = {"ortho": ("orthomosaic", ".tif"), "ortho_world": ("orthomosaic", ".tfw"),
-               "dem": ("elevation", ".tif"), "dem_world": ("elevation", ".tfw"),
+               "dem": ("elevation", ".tif"),
                "model": ("model_high", ".obj"), "markers": ("markers", ".csv"),
                "preview": ("preview", ".jpg"), "report": ("voyager2", ".pdf"),
                "manual_edit_report": ("manual-edit", ".pdf")}
-WORLD_FILE_LINES = 6                 # an ESRI world file: x pixel size first
 JSON_INDENT = 2
 
 
@@ -239,15 +245,18 @@ def _seal_lock(root: Path) -> Iterator[None]:
 # The partial folder
 # ---------------------------------------------------------------------------
 
-def _partial_folder(root: Path, short_id: str) -> Path:
-    """The season's partial folder: the one a stopped seal left, else a new one; refuses two."""
+def _stopped_partial(root: Path, short_id: str) -> Optional[Path]:
+    """The partial folder a stopped seal of this season left, or None; refuses two."""
     mark = short_id + PARTIAL_MARK
     found = sorted(p for p in root.iterdir() if p.name.startswith(mark))
     if len(found) > 1:
         raise SealError(f"{root} holds {len(found)} partial folders of {short_id}; a person looks before a seal "
                         f"goes on.")
-    if found:
-        return _plain_folder(found[0], "partial product")
+    return _plain_folder(found[0], "partial product") if found else None
+
+
+def _new_partial(root: Path, short_id: str) -> Path:
+    """A new, empty partial folder <short id>.partial-<stamp> in `root`."""
     stamp = datetime.datetime.now(AST).strftime(STAMP_FORMAT)
     partial = root / layout3d.partial_name(short_id, stamp)
     try:
@@ -262,6 +271,73 @@ def _clear_own_temporaries(partial: Path) -> None:
     for entry in partial.iterdir():
         if entry.name.startswith(OWN_TMP_PREFIX) or _LIBRARY_TMP.match(entry.name):
             entry.unlink()
+
+
+def _relinked_source_size(planned: int, old: str, new: str) -> int:
+    """The bytes a model must have in the output folder for its relinked copy to be `planned` bytes."""
+    return planned - len(new.encode(TEXT_ENCODING)) + len(old.encode(TEXT_ENCODING))
+
+
+def _where_now(plan, output: Path, partial: Optional[Path], rel: str, name: str) -> Path:
+    """Where one planned product file is now: in the output folder, or already in the partial folder."""
+    src = output / rel
+    dst = partial / name if partial is not None else None
+    if os.path.lexists(src) and dst is not None and os.path.lexists(dst):
+        raise SealError(f"Both {src} and {dst} exist, so the seal of {plan.short_id} stops for a look.")
+    if os.path.lexists(src):
+        return src
+    if dst is not None and os.path.lexists(dst):
+        return dst
+    raise SealError(f"{src} is gone and is not in a partial folder of {plan.short_id}, so the seal stops for a look.")
+
+
+def _size_differences(plan, output: Path, partial: Optional[Path], sizes: Mapping[str, int]) -> List[str]:
+    """Check every planned source before anything moves; one sentence per file whose size is not the plan's.
+
+    Raises:
+        SealError: a planned file that is gone, in two places, a link or not a plain file.
+    """
+    found = [(_where_now(plan, output, partial, rel, name), sizes[name]) for rel, name in plan.renames]
+    found += [(output / rel, _relinked_source_size(sizes[name], old, new)) for rel, name, old, new in plan.relinks]
+    differences = []
+    for path, planned in found:
+        if path.is_symlink() or not path.is_file():
+            raise SealError(f"{path} is a link or not a file, so it is not sealed.")
+        actual = os.lstat(path).st_size
+        if actual != planned:
+            differences.append(f"{path} is {actual} bytes where the seal plan of {plan.short_id} gives {planned}")
+    return differences
+
+
+def _put_back(plan, output: Path, partial: Path) -> None:
+    """Undo a stopped seal: rename its products back where the plan found them; remove only the seal's own files.
+
+    A seal of an earlier order renamed the products before it checked their
+    sizes, so a refusal left them in the partial folder; this returns them,
+    removes the files the seal wrote itself (models it relinked, material
+    files, README.txt, product.json, temporaries) and the emptied folder.
+    """
+    for rel, name in plan.renames:
+        moved, home = partial / name, output / rel
+        if os.path.lexists(moved) and not os.path.lexists(home):
+            home.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(moved, home)
+    own = {name for _rel, name, _o, _n in plan.relinks} | {name for name, _t in plan.rewrites}
+    own |= {README_NAME, PRODUCT_JSON_NAME}
+    for entry in partial.iterdir():
+        if entry.name in own or entry.name.startswith(OWN_TMP_PREFIX) or _LIBRARY_TMP.match(entry.name):
+            entry.unlink()
+    if not any(partial.iterdir()):
+        partial.rmdir()
+
+
+def _refuse_differences(plan, output: Path, partial: Optional[Path], differences: Sequence[str]) -> None:
+    """Refuse a plan whose sources differ in size, every product back in the output folder first."""
+    if partial is not None:
+        _put_back(plan, output, partial)
+    more = f" ({len(differences) - 1} more files differ)" if len(differences) > 1 else ""
+    raise SealError(f"{differences[0]}{more}, so nothing was sealed and every product of {plan.short_id} is in "
+                    f"the output folder {output}.")
 
 
 def _place_renames(plan, output: Path, partial: Path) -> None:
@@ -361,7 +437,12 @@ def _finish(partial: Path, final: Path) -> None:
 def execute_seal(plan, output_folder: Path, product_root: Path) -> Path:
     """Carry out one season's seal plan: <product_root>/<short id>/, sealed; returns that folder.
 
-    Steps, each safe to run again after a stop: the unchanged product files
+    Before anything moves, every planned source (in the output folder, or
+    already in the partial folder of a stopped seal) must be a plain file of
+    the size the plan gives; a difference refuses, naming the file and both
+    sizes, with every product in the output folder (a stopped seal's
+    products are renamed back first). Then, each step safe to run again
+    after a stop: the unchanged product files
     are renamed from the output folder into <short id>.partial-<stamp>/ (on one
     disk; a file already renamed is kept), each model is written with its
     material line relinked, the material files, README.txt and product.json
@@ -404,8 +485,12 @@ def execute_seal(plan, output_folder: Path, product_root: Path) -> Path:
             sealed = os.path.lexists(final / MANIFEST_NAME)
             raise SealError(f"The product folder {final} is already there{' and sealed' if sealed else ''}; a "
                             f"product folder is never written into again, so nothing was changed.")
-        partial = _partial_folder(root, plan.short_id)
-        if not (partial / MANIFEST_NAME).exists():
+        partial = _stopped_partial(root, plan.short_id)
+        if partial is None or not (partial / MANIFEST_NAME).exists():
+            differences = _size_differences(plan, output, partial, sizes)
+            if differences:
+                _refuse_differences(plan, output, partial, differences)
+            partial = partial or _new_partial(root, plan.short_id)
             _clear_own_temporaries(partial)
             _place_renames(plan, output, partial)
             _write_relinks(plan, output, partial)
@@ -441,43 +526,84 @@ def _manifest_lines(folder: Path) -> Dict[str, str]:
     return out
 
 
-def _meters_per_pixel(world: Path):
-    """The x pixel size of an ESRI world file (its first line), or None when it cannot be read."""
-    try:
-        lines = world.read_text(encoding=TEXT_ENCODING).split()
-        return abs(float(lines[0])) if len(lines) == WORLD_FILE_LINES else None
-    except (OSError, ValueError, IndexError):
-        return None
+def _run_entries(run_manifests: Sequence[Path]) -> Tuple[Dict[str, dict], dict]:
+    """({label: timepoint}, {kept header keys}) of the runs' own vigil_manifest.json files.
+
+    Only a manifest of schema major 2 written by a real (driver) run is read;
+    a label in two of them, or a timepoint of another run kind, is refused.
+    """
+    entries: Dict[str, dict] = {}
+    header: dict = {}
+    for path in (Path(p) for p in run_manifests):
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > RUN_MANIFEST_MAX_BYTES:
+                raise SealError(f"The run manifest {path} is not a plain file of at most {RUN_MANIFEST_MAX_BYTES} "
+                                f"bytes, so no transect manifest is written.")
+            data = json.loads(path.read_text(encoding=TEXT_ENCODING))
+        except (OSError, ValueError) as exc:
+            raise SealError(f"The run manifest {path} cannot be read as JSON: {exc}.") from exc
+        version = data.get("schema_version") if isinstance(data, dict) else None
+        if not isinstance(version, str) or version.split(".")[0] != VIGIL_MAJOR or data.get("run_kind") != VIGIL_RUN_KIND:
+            raise SealError(f"The run manifest {path} is not one of schema {VIGIL_MAJOR} written by a "
+                            f"{VIGIL_RUN_KIND} run, so its timepoints are not listed for sealed products.")
+        for entry in data.get("timepoints") or []:
+            label = entry.get("label") if isinstance(entry, dict) else None
+            if label in entries or entry.get("run_kind", VIGIL_RUN_KIND) != VIGIL_RUN_KIND:
+                raise SealError(f"The run manifest {path} lists {label!r} a second time or of another run kind.")
+            entries[label] = entry
+        for key in RUN_HEADER_KEYS:
+            if key in data and header.setdefault(key, data[key]) != data[key]:
+                raise SealError(f"The run manifests disagree on {key}, so no transect manifest is written.")
+    return entries, header
 
 
-def _timepoint(folder: Path, dest: Path) -> dict:
-    """One vigil_manifest.json timepoint of a sealed product folder; paths relative to `dest`."""
+def _timepoint(folder: Path, dest: Path, run_entry: Optional[Mapping]) -> dict:
+    """The run's own timepoint of a sealed folder, its paths pointed at the sealed files relative to `dest`.
+
+    The orthomosaic must be the very file the run described: its SHA-256 in
+    the folder's manifest and its bytes equal the run entry's, so the run's
+    facts (date, scale, pixel size, extent, BigTIFF, raster size) still hold.
+    """
     sid = folder.name
     digests = _manifest_lines(folder)
     ortho = layout3d.product_file_name(sid, ORTHO_WORD, ".tif")
     if ortho not in digests:
         raise SealError(f"The product folder {folder} holds no orthomosaic, so it cannot be listed for VIGIL.")
+    if run_entry is None:
+        raise SealError(f"No run manifest given lists {sid}; a sealed folder does not record the survey's date or "
+                        f"scale, so no transect manifest is written.")
+    size = (folder / ortho).stat().st_size
+    if run_entry.get("ortho_sha256") != digests[ortho] or run_entry.get("ortho_bytes") != size:
+        raise SealError(f"The run manifest's {sid} describes another orthomosaic than {folder / ortho} (its "
+                        f"checksum or bytes differ), so no transect manifest is written.")
     rel = os.path.relpath(folder, dest).replace(os.sep, "/")
-    entry = {"label": sid, "product_folder": rel}
+    if rel.split("/")[0] in ("..", "."):
+        raise SealError(f"The product folder {folder} is not inside {dest}, where the transect manifest is written.")
+    entry = dict(run_entry)
     for key, (word, ext) in VIGIL_PATHS.items():
         name = layout3d.product_file_name(sid, word, ext)
         entry[key] = f"{rel}/{name}" if name in digests else None
-    entry.update({"ortho_sha256": digests[ortho], "ortho_bytes": (folder / ortho).stat().st_size,
-                  "manifest_sha256": hashlib.sha256((folder / MANIFEST_NAME).read_bytes()).hexdigest(),
-                  "meters_per_pixel": _meters_per_pixel(folder / layout3d.product_file_name(sid, ORTHO_WORD, ".tfw"))})
+    entry.update({"product_folder": rel, "run_kind": VIGIL_RUN_KIND,
+                  "manifest_sha256": hashlib.sha256((folder / MANIFEST_NAME).read_bytes()).hexdigest()})
     return entry
 
 
-def transect_vigil_manifest(product_folders: Sequence[Path], dest_folder: Path) -> Path:
+def transect_vigil_manifest(product_folders: Sequence[Path], dest_folder: Path, *,
+                            run_manifests: Sequence[Path]) -> Path:
     """Write vigil_manifest.json in `dest_folder` over the sealed product folders of one transect.
 
-    Each timepoint names its files relative to `dest_folder` and carries the
-    orthomosaic's SHA-256 as its folder's MANIFEST.sha256 gives it (each
-    folder is checked against its manifest first; nothing is hashed twice).
+    Each timepoint is the run's own entry (from the output folder's
+    vigil_manifest.json the run wrote, kept beside the leftovers), its
+    orthomosaic proven the same file by checksum and bytes, with every path
+    pointed at the sealed folder's file relative to `dest_folder`, plus
+    product_folder and manifest_sha256. Each folder is checked against its
+    manifest first. The result is read by VIGIL like a run's own manifest.
 
     Parameters:
         product_folders: sealed <short id> folders, all of one transect.
-        dest_folder: an existing folder (the transect folder above them, as a rule).
+        dest_folder: an existing folder above them all (the transect folder, as a rule).
+        run_manifests: the vigil_manifest.json files of the driver runs that
+            built those seasons.
 
     Returns:
         the manifest written.
@@ -485,7 +611,9 @@ def transect_vigil_manifest(product_folders: Sequence[Path], dest_folder: Path) 
     Raises:
         SealError: no folder, folders of two transects or one short id twice, a
             folder not sealed or not matching its manifest, a folder without an
-            orthomosaic, or a destination that is not a plain folder.
+            orthomosaic or outside the destination, a destination that is not a
+            plain folder, a run manifest that is unreadable, not schema 2, of a
+            test run, or that lacks a season or describes another orthomosaic.
     """
     dest = _plain_folder(Path(dest_folder), "transect manifest")
     folders = [_plain_folder(Path(f), "product") for f in product_folders]
@@ -501,10 +629,13 @@ def transect_vigil_manifest(product_folders: Sequence[Path], dest_folder: Path) 
     if len(transects) != 1 or len(set(labels)) != len(labels):
         raise SealError(f"The product folders {sorted(labels)} are not of one transect, each once.")
     site, transect = transects.pop()
-    entries = sorted((_timepoint(f, dest) for f in folders), key=lambda e: naming3d.sort_key(e["label"]))
-    manifest = {"schema_version": VIGIL_SCHEMA, "name": f"{site}_{transect}", "site": site, "transect": transect,
-                "written_at": datetime.datetime.now(AST).isoformat(timespec="seconds"),
-                "run_id": VIGIL_RUN_ID, "run_kind": VIGIL_RUN_KIND, "timepoints": entries}
+    runs, header = _run_entries(run_manifests)
+    entries = sorted((_timepoint(f, dest, runs.get(f.name)) for f in folders),
+                     key=lambda e: naming3d.sort_key(e["label"]))
+    manifest = dict(header)
+    manifest.update({"schema_version": VIGIL_SCHEMA, "name": f"{site}_{transect}", "site": site,
+                     "transect": transect, "written_at": datetime.datetime.now(AST).isoformat(timespec="seconds"),
+                     "run_id": VIGIL_RUN_ID, "run_kind": VIGIL_RUN_KIND, "timepoints": entries})
     target = dest / VIGIL_MANIFEST_NAME
     try:
         _write_own(target, lambda fh: fh.write(json.dumps(manifest, indent=JSON_INDENT, sort_keys=True) + "\n"))

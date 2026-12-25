@@ -1426,7 +1426,7 @@ class Exporter:
         if not folder:
             return ""
         if folder not in sys.path:
-            sys.path.insert(0, folder)
+            sys.path.append(folder)     # last, so no library file shadows a module of this run
         try:
             import psx_seasons
         except ImportError as exc:
@@ -1456,6 +1456,8 @@ class Exporter:
             raise RuntimeError(f"the saved psx lacks {', '.join(missing)}")
         for chunk in check.chunks:
             if self.chunk_role(chunk) == REFERENCE_ROLE:
+                if chunk.label in self.plan["ids"]:
+                    raise RuntimeError(f"the saved psx marks {chunk.label}, a season of this run, as a reference")
                 continue    # an appended reference season: its photos are on the finished store, not here
             sample = [c for c in chunk.cameras if c.photo is not None][:PSX_SAMPLE_CAMERAS]
             lost = [c.photo.path for c in sample if not self.photo_exists(c.photo.path, path)]

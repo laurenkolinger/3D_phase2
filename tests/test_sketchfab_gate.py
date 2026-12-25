@@ -315,7 +315,11 @@ def test_only_the_run_script_and_the_publish_tool_load_the_sketchfab_client():
 
 
 def test_the_upload_step_is_called_only_where_the_runs_own_switch_is_read():
-    """step_sketchfab (the upload, inside Metashape) has one call site, under `if sketchfab enabled`."""
+    """step_sketchfab (the upload, inside Metashape) has one call site, under `if sketchfab enabled`.
+
+    A run on the new places (plan low_model_only) also reaches it, to build the low model, and its
+    upload is switched off inside: publish needs a driver run that is not low_model_only.
+    """
     tree = ast.parse((CLONE / "src" / "step2_export.py").read_text(encoding="utf-8"))
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
     sites = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
@@ -326,6 +330,10 @@ def test_the_upload_step_is_called_only_where_the_runs_own_switch_is_read():
         node = parents[node]
         if isinstance(node, ast.If):
             guards.append(ast.unparse(node.test))
-    assert "self.params['sketchfab']['enabled']" in guards
+    assert "self.params['sketchfab']['enabled'] or self.plan.get('low_model_only')" in guards
+    step = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "step_sketchfab")
+    publish = [ast.unparse(value) for n in ast.walk(step) if isinstance(n, ast.Dict)
+               for key, value in zip(n.keys, n.values) if isinstance(key, ast.Constant) and key.value == "publish"]
+    assert publish == ["self.plan.get('run_kind') == DRIVER_RUN_KIND and (not self.plan.get('low_model_only'))"]
     publishes = [path.name for path in (CLONE / "src").glob("*.py") if ".publishData(" in path.read_text(encoding="utf-8")]
     assert publishes == ["sketchfab_copy.py"]

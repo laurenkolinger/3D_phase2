@@ -308,15 +308,95 @@ def test_a_relink_racing_another_never_removes_the_others_files(analysis, capsys
     assert (kept_files.exists(), kept_psx.exists()) == ((True, False) if taken == "kept folder" else (False, True))
 
 
-def test_a_stale_temporary_file_is_never_written_over(analysis, capsys):
+DEAD_PID = 4_000_000     # above any process number in use here (the kernel's limit is 4,194,304)
+
+
+def test_a_leftover_of_a_stopped_relink_is_reported_then_removed(analysis, capsys):
     folder = analysis.joinpath(*PROJECT_REL)
     psx = moved_project(folder)
-    stale = frame_zip(psx, 0).with_name(f"frame.zip.relink-tmp{os.getpid()}")
-    stale.write_bytes(b"left by a stopped run")
+    leftover = frame_zip(psx, 1).with_name(f"frame.zip{rp.TEMP_MARK}{DEAD_PID}")
+    leftover.write_bytes(b"left by a stopped run")
+    code, out, _err = relink(capsys, psx, folder / "frames")
+    assert code == rp.EXIT_OK and f"Leftover of a stopped relink: {leftover}" in out and leftover.exists()
+    code, out, _err = relink(capsys, psx, folder / "frames", apply=True)
+    assert code == rp.EXIT_OK and f"Removed the leftover of a stopped relink: {leftover}" in out
+    assert not leftover.exists() and run_check(capsys, psx)[0] == poc.EXIT_OPENS
+
+
+def test_a_temporary_file_of_a_running_relink_refuses_and_stays(analysis, capsys):
+    folder = analysis.joinpath(*PROJECT_REL)
+    psx = moved_project(folder)
+    theirs = frame_zip(psx, 0).with_name(f"frame.zip{rp.TEMP_MARK}1")    # process 1 is always running
+    theirs.write_bytes(b"being written by another relink")
     before = snapshot(folder)
     code, _out, err = relink(capsys, psx, folder / "frames", apply=True)
-    assert code == rp.EXIT_REFUSED and str(stale) in err
-    assert snapshot(folder) == before and not any(p.exists() for p in kept_paths(psx))
+    assert code == rp.EXIT_REFUSED and "process 1" in err and str(theirs) in err
+    assert snapshot(folder) == before
+
+
+def test_a_replace_failing_part_way_names_both_sides_and_leaves_no_temporary_file(analysis, capsys, monkeypatch):
+    folder = analysis.joinpath(*PROJECT_REL)
+    psx = moved_project(folder)
+    real_replace, calls = os.replace, []
+
+    def fail_second(src, dst):
+        calls.append(dst)
+        if len(calls) == 2:
+            raise OSError(28, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(rp.os, "replace", fail_second)
+    code, _out, err = relink(capsys, psx, folder / "frames", apply=True)
+    monkeypatch.setattr(rp.os, "replace", real_replace)
+    assert code == rp.EXIT_REFUSED
+    assert f"rewritten: {frame_zip(psx, 0)}" in err and f"not rewritten: {frame_zip(psx, 1)}" in err
+    assert "pre-relink.files" in err and "copy" in err
+    leftovers = [p for p in (folder / (NAME + ".files")).rglob(f"*{rp.TEMP_MARK}*")]
+    assert leftovers == []
+
+
+def test_the_readme_undo_steps_give_back_every_byte(analysis, capsys):
+    folder = analysis.joinpath(*PROJECT_REL)
+    psx = moved_project(folder)
+    before = snapshot(folder)
+    assert relink(capsys, psx, folder / "frames", apply=True)[0] == rp.EXIT_OK
+    kept_psx, kept_files = kept_paths(psx)
+    for kept in (p for p in kept_files.rglob("*") if p.is_file()):
+        (psx.parent / (psx.stem + ".files") / kept.relative_to(kept_files)).write_bytes(kept.read_bytes())
+    psx.write_bytes(kept_psx.read_bytes())
+    after = snapshot(folder)
+    assert {k: v[0] for k, v in after.items() if ".pre-relink" not in k} == {k: v[0] for k, v in before.items()}
+    assert run_check(capsys, psx)[0] == poc.EXIT_NOT_FOUND
+
+
+@pytest.mark.parametrize("linked", ["the bundle, to a folder outside", "a chunk folder, to a folder inside"])
+def test_apply_refused_when_a_folder_it_writes_through_is_a_link(tmp_path, analysis, capsys, linked):
+    folder = analysis.joinpath(*PROJECT_REL)
+    psx = moved_project(folder)
+    bundle = folder / (NAME + ".files")
+    if linked.startswith("the bundle"):
+        real = tmp_path / "outside_bundle"
+        target = bundle
+    else:
+        real = analysis / "chunk_one_elsewhere"
+        target = bundle / "1"
+    target.rename(real)
+    target.symlink_to(real)
+    watched = real.parent
+    before = snapshot(watched)
+    code, _out, err = relink(capsys, psx, folder / "frames", apply=True)
+    assert code == rp.EXIT_REFUSED and "link" in err and str(target) in err
+    assert snapshot(watched) == before
+
+
+def test_apply_relink_called_from_code_checks_the_place_itself(tmp_path, analysis):
+    folder = tmp_path / "elsewhere" / "MRS_T1_3D"
+    psx = moved_project(folder)
+    before = snapshot(folder)
+    plan = rp.plan_relink(psx, folder / "frames")
+    with pytest.raises(rp.RelinkError, match="local analysis place"):
+        rp.apply_relink(plan)
+    assert snapshot(folder) == before
 
 
 def test_command_line_dry_run_then_apply(analysis, capsys):

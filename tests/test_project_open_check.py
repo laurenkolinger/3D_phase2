@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+import unicodedata
 import zipfile
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
@@ -34,6 +35,7 @@ REFERENCE = "MRS_T1_2022ann reference"
 NAME = "MRS_T1_2023_2024"
 FRAMES_UP = "../../../frames"       # a stored photo path climbs from <name>.files/<key>/0/ to the project folder
 INTERPRETER = sys.executable
+FIND = "/usr/bin/find"
 
 
 def frame_names(label: str, count: int = 3) -> list:
@@ -83,7 +85,7 @@ def _chunk_docs(files: Path, key: int, spec: dict) -> None:
     entries = "".join(
         f'<camera camera_id="{i}">' + (f'<photo path={quoteattr(p)}><meta><property name="Exif/Make" value="Sony"/>'
                                        f'</meta></photo>' if p is not None else "") + "</camera>"
-        for i, p in enumerate(photos))
+        for i, p in enumerate(photos) if i not in spec.get("omit_from_frame", ()))
     model = '<model id="0" path="model/model.zip"/>' if spec.get("model", True) else ""
     frame_xml = (f'<?xml version="1.0" encoding="UTF-8"?>\n<frame version="2.0.0"><cameras>{entries}</cameras>'
                  f'<markers/>{model}<thumbnails path="thumbnails/thumbnails.zip"/></frame>')
@@ -98,7 +100,9 @@ def write_project(folder: Path, chunks: list, name: str = NAME) -> Path:
     Args:
         folder: the project folder (made when absent).
         chunks: one dict per chunk: label (str), photos (stored photo paths,
-            None for a camera without a photo), meta (dict), model (bool, default True).
+            None for a camera without a photo element), meta (dict), model
+            (bool, default True), omit_from_frame (camera indices the chunk
+            names but its frame.zip leaves out).
         name: the project's file name without .psx.
     """
     folder.mkdir(parents=True, exist_ok=True)
@@ -125,26 +129,31 @@ def two_season_project(folder: Path) -> Path:
     return write_project(folder, specs)
 
 
-def listing_of(folder: Path, drop=()) -> list:
-    """Every file below `folder` as a path relative to it, the way a server listing names them."""
-    out = []
-    for here, _dirs, files in os.walk(folder):
-        for name in files:
-            rel = os.path.relpath(os.path.join(here, name), folder).replace(os.sep, "/")
-            if rel not in drop:
-                out.append(rel)
-    return sorted(out)
+def listing_of(folder: Path) -> bytes:
+    """The listing of `folder` made with the command the README documents: find -type f -printf '%s\\t%P\\n'."""
+    done = subprocess.run([FIND, str(folder), "-type", "f", "-printf", "%s\\t%P\\n"], capture_output=True,
+                          timeout=60, check=True, stdin=subprocess.DEVNULL)
+    return done.stdout
+
+
+def listing_line(name: str, size: int = 12) -> str:
+    """One listing line in the documented shape: the size, a tab, the path relative to the project folder."""
+    return f"{size}\t{name}"
 
 
 def write_listing(path: Path, lines) -> Path:
-    """Write a listing file, one path per line."""
-    path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+    """Write a listing file: bytes as given, or one listing line per text line."""
+    if isinstance(lines, bytes):
+        path.write_bytes(lines)
+    else:
+        path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
     return path
 
 
-def run_check(capsys, psx: Path, listing: Path = None) -> tuple:
-    """(exit code, parsed JSON) of the check run through its own main()."""
+def run_check(capsys, psx: Path, listing: Path = None, own=()) -> tuple:
+    """(exit code, parsed JSON) of the check run through its own main(); `own` names the expected own seasons."""
     argv = ["--psx", str(psx), "--json"] + (["--listing", str(listing)] if listing else [])
+    argv += [part for label in own for part in ("--own", label)]
     code = poc.main(argv)
     return code, json.loads(capsys.readouterr().out)
 
@@ -273,14 +282,91 @@ def test_model_named_but_file_gone_fails(tmp_path, capsys):
     assert code == poc.EXIT_NOT_FOUND and report["chunks"][1]["has_model"] is False
 
 
-def test_camera_without_photo_counted_not_failed(tmp_path, capsys):
+@pytest.mark.parametrize("stored", [None, ""])
+def test_camera_without_photo_fails(tmp_path, capsys, stored):
     folder = tmp_path / "MRS_T1_3D"
     names = frame_names(OWN_A)
     make_frames(folder, OWN_A, names)
-    psx = write_project(folder, [{"label": OWN_A, "photos": stored_paths(OWN_A, names) + [None]}])
+    psx = write_project(folder, [{"label": OWN_A, "photos": stored_paths(OWN_A, names) + [stored]}])
     code, report = run_check(capsys, psx)
-    assert code == poc.EXIT_OPENS
-    assert (report["chunks"][0]["cameras"], report["chunks"][0]["no_photo"]) == (4, 1)
+    assert code == poc.EXIT_NOT_FOUND and report["ok"] is False
+    chunk = report["chunks"][0]
+    assert (chunk["cameras"], chunk["no_photo"]) == (4, 1)
+    assert chunk["problems"] == [{"camera": f"{OWN_A}_00003", "stored": None, "state": poc.NO_PHOTO}]
+    assert "without a photo" in report["reason"]
+
+
+def test_camera_missing_from_its_frame_file_fails(tmp_path, capsys):
+    folder = tmp_path / "MRS_T1_3D"
+    names = frame_names(OWN_A, 4)
+    make_frames(folder, OWN_A, names)
+    psx = write_project(folder, [{"label": OWN_A, "photos": stored_paths(OWN_A, names), "omit_from_frame": {1, 3}}])
+    code, report = run_check(capsys, psx)
+    assert code == poc.EXIT_NOT_FOUND
+    chunk = report["chunks"][0]
+    assert (chunk["cameras"], chunk["found"], chunk["not_in_frame"]) == (4, 2, 2)
+    assert [p["camera"] for p in chunk["problems"]] == [f"{OWN_A}_00001", f"{OWN_A}_00003"]
+    assert {p["state"] for p in chunk["problems"]} == {poc.NOT_IN_FRAME}
+
+
+def test_only_reference_chunks_decide_nothing(tmp_path, capsys):
+    reference = {"label": REFERENCE, "photos": stored_paths("MRS_T1_2022ann", frame_names("MRS_T1_2022ann")),
+                 "meta": {"vicarius_role": "reference"}}
+    psx = write_project(tmp_path / "MRS_T1_3D", [reference])
+    code, report = run_check(capsys, psx)
+    assert code == poc.EXIT_NOT_FOUND and report["totals"]["judged_chunks"] == 0
+    assert "no season chunk decides the answer" in report["reason"]
+
+
+def _own_and_marked(folder: Path) -> Path:
+    """A good own chunk beside a chunk labelled as an own season but marked as a reference, photos missing."""
+    names = frame_names(OWN_A)
+    make_frames(folder, OWN_A, names)
+    marked = {"label": OWN_B, "photos": stored_paths(OWN_B, frame_names(OWN_B)), "meta": {"vicarius_role": "reference"}}
+    return write_project(folder, [{"label": OWN_A, "photos": stored_paths(OWN_A, names)}, marked])
+
+
+def test_a_season_the_caller_names_is_judged_whatever_its_role(tmp_path, capsys):
+    psx = _own_and_marked(tmp_path / "MRS_T1_3D")
+    code, report = run_check(capsys, psx, own=(OWN_A, OWN_B))
+    assert code == poc.EXIT_NOT_FOUND
+    assert report["chunks"][1]["judged"] is True and report["chunks"][1]["role"] == "reference"
+    assert report["own"] == [OWN_A, OWN_B]
+    assert f"{OWN_B}, named as an own season, is marked as a reference" in report["reason"]
+
+
+@pytest.mark.parametrize("own, expected", [((OWN_A,), "MRS_T1_2024_pbl is an own season the caller did not name"),
+                                           ((OWN_A, OWN_B, "MRS_T1_2025ann"), "MRS_T1_2025ann is not in the project")])
+def test_roles_that_differ_from_the_expected_seasons_fail(tmp_path, capsys, own, expected):
+    psx = two_season_project(tmp_path / "MRS_T1_3D")
+    code, report = run_check(capsys, psx, own=own)
+    assert code == poc.EXIT_NOT_FOUND and expected in report["reason"]
+
+
+def test_expected_seasons_that_match_pass(tmp_path, capsys):
+    psx = two_season_project(tmp_path / "MRS_T1_3D")
+    assert run_check(capsys, psx, own=(OWN_B, OWN_A))[0] == poc.EXIT_OPENS
+    report = poc.check_project(psx, own=[OWN_A, OWN_B])
+    assert report["ok"] is True
+
+
+@pytest.mark.parametrize("model", ["empty", "not a zip", "a zip with no member", "a link"])
+def test_a_model_file_that_is_no_model_fails(tmp_path, capsys, model):
+    folder = tmp_path / "MRS_T1_3D"
+    psx = two_season_project(folder)
+    path = folder / (NAME + ".files") / "1" / "0" / "model" / "model.zip"
+    if model == "empty":
+        path.write_bytes(b"")
+    elif model == "not a zip":
+        path.write_bytes(b"x" * 4096)
+    elif model == "a zip with no member":
+        zipfile.ZipFile(path, "w").close()
+    else:
+        real = tmp_path / "elsewhere_model.zip"
+        path.rename(real)
+        path.symlink_to(real)
+    code, report = run_check(capsys, psx)
+    assert code == poc.EXIT_NOT_FOUND and report["chunks"][1]["has_model"] is False
 
 
 def test_unknown_role_refused(tmp_path, capsys):
@@ -304,7 +390,7 @@ def test_chunk_with_zero_cameras_fails(tmp_path, capsys):
 def test_project_with_no_chunk_fails(tmp_path, capsys):
     psx = write_project(tmp_path / "MRS_T1_3D", [])
     code, report = run_check(capsys, psx)
-    assert code == poc.EXIT_NOT_FOUND and "no chunk" in report["reason"]
+    assert code == poc.EXIT_NOT_FOUND and "no season chunk decides the answer" in report["reason"]
 
 
 @pytest.mark.parametrize("damage", ["not a zip", "cut short"])
@@ -387,19 +473,20 @@ def test_empty_listing_every_photo_missing(tmp_path, capsys):
 def test_huge_listing_of_100000_lines(tmp_path, capsys):
     folder = tmp_path / "MRS_T1_3D"
     psx = two_season_project(folder)
-    lines = [f"frames/other_season/frame_{i:06d}.tiff" for i in range(100_000 - 6)]
-    lines += [rel for rel in listing_of(folder) if rel.startswith("frames/")]
+    lines = [listing_line(f"frames/other_season/frame_{i:06d}.tiff") for i in range(100_000 - 6)]
+    lines += [line for line in listing_of(folder).decode("utf-8").splitlines() if "\tframes/" in line]
     listing = write_listing(tmp_path / "listing.txt", lines)
     assert sum(1 for _ in listing.open(encoding="utf-8")) == 100_000
     code, report = run_check(capsys, psx, listing)
     assert code == poc.EXIT_OPENS and report["totals"]["found"] == 6
 
 
-@pytest.mark.parametrize("bad_line", ["/volume95/TCRMP_3D_working/frames/x.tiff", "../sibling/frames/x.tiff",
-                                      "a/\x00b"])
-def test_listing_line_outside_its_folder_refused(tmp_path, capsys, bad_line):
+@pytest.mark.parametrize("bad_line", ["12\t/volume95/TCRMP_3D_working/frames/x.tiff", "12\t../sibling/frames/x.tiff",
+                                      "12\ta/\x00b", "frames/x.tiff", "twelve\tframes/x.tiff", "12 frames/x.tiff",
+                                      "12\t", "-1\tframes/x.tiff", "", "12\tframes/x.tiff\r"])
+def test_a_listing_line_of_any_other_shape_refused(tmp_path, capsys, bad_line):
     psx = two_season_project(tmp_path / "MRS_T1_3D")
-    listing = write_listing(tmp_path / "listing.txt", ["frames/x.tiff", bad_line])
+    listing = write_listing(tmp_path / "listing.txt", [listing_line("frames/x.tiff"), bad_line, listing_line("y")])
     code, report = run_check(capsys, psx, listing)
     assert code == poc.EXIT_REFUSED and "line 2" in report["error"]
 
@@ -414,13 +501,65 @@ def test_listing_missing_or_not_text_refused(tmp_path, capsys):
     assert code == poc.EXIT_REFUSED and "UTF-8" in report["error"]
 
 
-def test_listing_with_crlf_and_dot_slash_lines(tmp_path, capsys):
+def _tree(tmp_path: Path, case: str) -> Path:
+    """A one-chunk project folder for one row of the parity table; returns its psx."""
+    folder = tmp_path / "MRS_T1_3D"
+    season = folder / "frames" / OWN_A
+    names = frame_names(OWN_A)
+    stored_names = list(names)
+    make_frames(folder, OWN_A, names)
+    if case == "a photo that is a link inside the folder":
+        (season / names[0]).unlink()
+        (season / names[0]).symlink_to(season / names[1])
+    elif case == "a photo that is a link out of the folder":
+        outside = tmp_path / "outside.tiff"
+        outside.write_bytes(b"pixels")
+        (season / names[0]).unlink()
+        (season / names[0]).symlink_to(outside)
+    elif case == "a season folder that is a link":
+        real = tmp_path / "real_season"
+        season.rename(real)
+        season.symlink_to(real)
+    elif case == "a folder named like a photo":
+        (season / names[2]).unlink()
+        (season / names[2]).mkdir()
+        (season / names[2] / "inner.tiff").write_bytes(b"pixels")
+    elif case == "an empty photo":
+        (season / names[1]).write_bytes(b"")
+    elif case in ("stored composed, on disk decomposed", "stored decomposed, on disk composed"):
+        composed = "Bah\u00eda_00009.tiff"
+        decomposed = unicodedata.normalize("NFD", composed)
+        assert composed != decomposed
+        on_disk, stored = (decomposed, composed) if case.startswith("stored composed") else (composed, decomposed)
+        (season / on_disk).write_bytes(b"pixels")
+        stored_names.append(stored)
+    return write_project(folder, [{"label": OWN_A, "photos": stored_paths(OWN_A, stored_names)}])
+
+
+PARITY_TABLE = {"plain files": poc.EXIT_OPENS, "a photo that is a link inside the folder": poc.EXIT_NOT_FOUND,
+                "a photo that is a link out of the folder": poc.EXIT_NOT_FOUND,
+                "a season folder that is a link": poc.EXIT_NOT_FOUND,
+                "a folder named like a photo": poc.EXIT_NOT_FOUND, "an empty photo": poc.EXIT_NOT_FOUND,
+                "stored composed, on disk decomposed": poc.EXIT_OPENS,
+                "stored decomposed, on disk composed": poc.EXIT_OPENS}
+
+
+@pytest.mark.parametrize("case", sorted(PARITY_TABLE))
+def test_disk_and_documented_listing_agree_over_a_table_of_trees(tmp_path, capsys, case):
+    psx = _tree(tmp_path, case)
+    disk_code, disk = run_check(capsys, psx)
+    listing = write_listing(tmp_path / "listing.txt", listing_of(psx.parent))
+    list_code, listed = run_check(capsys, psx, listing)
+    assert (disk_code, without_mode(disk)) == (list_code, without_mode(listed))
+    assert disk_code == PARITY_TABLE[case]
+
+
+def test_a_listing_with_dot_slash_paths_reads_as_the_disk(tmp_path, capsys):
     folder = tmp_path / "MRS_T1_3D"
     psx = two_season_project(folder)
-    lines = ["./" + rel for rel in listing_of(folder)]
-    listing = tmp_path / "listing.txt"
-    listing.write_bytes(("\r\n".join(lines) + "\r\n\r\n").encode("utf-8"))
-    code, _report = run_check(capsys, psx, listing)
+    lines = [size + "\t./" + rel for size, rel in (line.split("\t", 1) for line in
+                                                 listing_of(folder).decode("utf-8").splitlines())]
+    code, _report = run_check(capsys, psx, write_listing(tmp_path / "listing.txt", lines))
     assert code == poc.EXIT_OPENS
 
 

@@ -21,9 +21,10 @@ Purpose: The retroactive Sketchfab copy tool, for a survey Voyager 2
     Metashape's. --resolve-links instead resolves the link alone, for a
     survey an earlier run already published but could not confirm, with no
     Metashape run at all.
-    A survey of the new places (one with a sealed product, an approval, a
-    products copies line, or an output folder on a local place of the 3D
-    places settings) leaves this machine only after a person approved it in
+    A survey of the new places (one with an approval, a products copies line,
+    or an output folder on a place of the local group of the 3D places
+    settings or inside a store tree; an old place of kind local, the old
+    Workbench, does not count) leaves this machine only after a person approved it in
     ATLAS (design R6): its sealed low model is read from the approved product
     folder (layout3d.analysis_product_folder, checked against its manifest),
     zipped into this tool's own output folder, uploaded through a Sketchfab
@@ -198,13 +199,19 @@ def approval_facts(readable_id: str) -> dict:
     return {line.get("key"): line.get("value") for line in lines if line.get("value") not in (None, "")}
 
 
-def _under_local_place(location: str, settings) -> bool:
-    """True when `location` is a folder on one of the local places of the 3D places settings."""
+def _under_local_place(location: str, lay, settings) -> bool:
+    """True when `location` is a folder on a place of the local group of the 3D places settings.
+
+    Only the local group counts: an old place of kind local (the old Workbench) holds old-places
+    surveys whose output is not yet on the Shelf, and those keep their old path.
+    """
     if not location or not os.path.isabs(location):
         return False
     clean = os.path.normpath(location)
     for place in settings.places:
-        if place.kind == "local" and place.root and (clean == place.root or clean.startswith(place.root.rstrip("/") + "/")):
+        if place.group != lay.LOCAL_SECTION or not place.root:
+            continue
+        if clean == place.root or clean.startswith(place.root.rstrip("/") + "/"):
             return True
     return False
 
@@ -213,8 +220,9 @@ def is_product_survey(row: dict, lay, settings) -> bool:
     """Whether a survey belongs to the new places' approval flow (design R6), from records only.
 
     True when the row carries approval facts, has any products line in the copies index, or its
-    output_location is on a local place of the 3D places settings or inside a store tree. Reads
-    no folder: a survey of the old places, with none of these, keeps its old path.
+    output_location is on a place of the local group of the 3D places settings or inside a store
+    tree. Reads no folder: a survey of the old places, with none of these (its output on the
+    Shelf or still on the old Workbench), keeps its old path.
     """
     readable_id = row["readable_id"]
     if approval_facts(readable_id):
@@ -222,7 +230,7 @@ def is_product_survey(row: dict, lay, settings) -> bool:
     if _registry().copies_for(short_id=readable_id, what=COPY_WHAT_PRODUCT, status=None):
         return True
     location = (row.get("output_location") or "").strip()
-    if _under_local_place(location, settings):
+    if _under_local_place(location, lay, settings):
         return True
     try:
         return bool(location) and lay.parse_store_path(settings, location) is not None
@@ -404,10 +412,11 @@ def publish_product(row: dict, settings: dict, out: Path, folder: Path, place: s
     uid = client.upload(token, zip_path, title, description, settings["tags"])
     url = sketchfab_lookup.SKETCHFAB_PAGE_URL.format(uid=uid)
     # The facts first: once sketchfab_uploaded_at is written, a rerun skips this survey rather than
-    # uploading a second model, even if the copies line below fails.
-    registry_client.facts(readable_id, sketchfab_copy.registry_facts(
-        {"published": True, "sketchfab_uploaded_at": uploaded_at, "sketchfab_title": title,
-         "sketchfab_url": url, "sketchfab_uid": uid}))
+    # uploading a second model, even if the copies line below fails. Only the four publish facts:
+    # faces, texture size and colour check describe the low model build Voyager 2 recorded, and a
+    # publish of that sealed model leaves them as they are.
+    registry_client.facts(readable_id, {"sketchfab_uploaded_at": uploaded_at, "sketchfab_title": title,
+                                        "sketchfab_url": url, "sketchfab_uid": uid})
     copy_id = record_sketchfab_copy(row, place, url, _proven_product_copy(readable_id))
     for note in client.finish(token, uid, _product_orientation(folder, readable_id, reference_angle, log)):
         log(note)

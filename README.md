@@ -234,6 +234,28 @@ Every run start writes a `code` block into the run folder's `project.json`, into
 
 Voyager 2 never prompts, and every child process it starts (Metashape, colour correction, Blender, ffmpeg, git) is started with standard input closed, so a turn the driver starts never waits on a terminal.
 
+### Project open check and photo relink
+
+Two tools answer whether a Metashape project still finds its photos, for a project fetched back or moved between places. Neither starts Metashape: both read the project's own files (the `.psx`, then `project.zip`, each `chunk.zip` and each `frame.zip` in its `.files` bundle).
+
+`tools/project_open_check.py` answers one question: would this project open with every photo found? It reads every camera of every chunk, not a sample. A photo counts as found only when its stored path stays inside the project folder (the folder holding the `.psx`) and names a file there; a path that leaves the folder, by `..` or as an absolute path elsewhere, is reported as outside, because a copy of the folder would lose it. A chunk whose role is `reference` (an earlier season appended for alignment, whose photos stay on the finished store) is counted but does not decide the answer, as in Voyager 2's save check. Every other chunk must also have its model. Exit 0 when the project opens with every photo found, 1 when a photo or a model is missing, 2 when the project or the listing cannot be read.
+
+```
+python3 tools/project_open_check.py --psx <project>.psx --json
+python3 tools/project_open_check.py --psx <project>.psx --json --listing <listing.txt>
+```
+
+With `--listing`, the photos are checked against a text file of the project folder's files, one path a line relative to that folder, instead of the disk, so the driver can ask about a folder on the storage server without mounting it. Both ways give the same answer for the same folder. Without `--json` the report is a few plain lines.
+
+`tools/relink_photos.py` points a project's photo paths at its frames folder (the folder named `frames` inside the project folder, holding one folder per season). Each chunk is relinked to `frames/<chunk label>/<the photo's own file name>` by the shared season helper `relink_chunk` (`/mnt/rip/vicarius_drive/vicarius/_METADATA/3d/seasons/psx_seasons.py`); a reference chunk is left as it is. Only a frame of the same file name counts: when one photo has none, nothing is written.
+
+```
+python3 tools/relink_photos.py --psx <project>.psx --frames <project folder>/frames
+python3 tools/relink_photos.py --psx <project>.psx --frames <project folder>/frames --apply
+```
+
+The first form is a dry run: it prints what would change and writes nothing. `--apply` writes only to a project under the local analysis place (`tear_analysis` in the 3D places settings), never to a server copy, and refuses while Metashape's lock file is in the bundle. Before it writes, it keeps the untouched files beside the project: `<name>.pre-relink.psx` and, under `<name>.pre-relink.files/`, every `frame.zip` it rewrites. To undo a relink, copy those files back over the project's. A second `--apply` is refused while either kept name exists. Run the open check again afterwards.
+
 ## How it works inside
 
 `src/run_phase2.py` validates everything, takes the exclusive lock `<processing folder>/.processing.lock` for the whole run (the lock Voyager 1 takes, so the atlas can tell a live run from an interrupted one), checks Metashape's own `<stem>.files/lock` (refused while a running Metashape may hold it; removed, with the row note "removed a lock left by an ended Metashape session", when none can, which is what a killed run leaves), checks free space for every timepoint and memory (or the GPU right of way), writes a plan into the run folder, and launches `metashape -r src/step2_export.py -platform offscreen <plan>`. `src/step2_export.py` runs inside Metashape's Python 3.9 and never writes the registry: it prints one `VOYAGER2_EVENT {json}` line per stage, progress tick, failure and note, which the parent copies into the console log and turns into run state and registry writes. Order: scan every chunk, then per chunk: the DEM rebuilt from the edited mesh (checkpointed by saving the working copy) and exported, the orthomosaic built (checkpointed the same way) and exported, the model export, the one colour correction every survey gets (`colour_correction.enabled`), the Sketchfab copy (`sketchfab.enabled`, built from the now-corrected delivered OBJ; `src/sketchfab_copy.py`), then what is derived from those colour products: markers, report, manual edit report copy, preview, flyover, save. Every DEM and orthomosaic export passes no region and no resolution, so Metashape writes the grid it built; `src/raster_extent.py` reads the extent and pixel size from the world file each export wrote and refuses one that is rotated, not square or not at the built resolution. The preview is a second, coarser export of the orthomosaic on its own extent, cut to the bounding box of the pixels its alpha marks valid and converted to 8 bits by keeping each 16-bit sample's high byte (`src/preview.py`). After the last chunk it saves the Voyager 2 psx and reopens it read only to check it. The parent then tallies: the alignment spread of each timepoint's alignment markers against the last readable-id chunk of the psx (as the manual edit's alignment does, also on a subset run), the manifest (with a SHA-256 of each orthomosaic, reused from `logs/step2_results/_sha256_cache.json` while its size and time are unchanged, and each timepoint's own extent and pixel size), the text files and the facts.

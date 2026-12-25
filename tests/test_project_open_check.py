@@ -395,7 +395,8 @@ def test_huge_listing_of_100000_lines(tmp_path, capsys):
     assert code == poc.EXIT_OPENS and report["totals"]["found"] == 6
 
 
-@pytest.mark.parametrize("bad_line", ["/volume1/share/frames/x.tiff", "../sibling/frames/x.tiff", "a/\x00b"])
+@pytest.mark.parametrize("bad_line", ["/volume95/TCRMP_3D_working/frames/x.tiff", "../sibling/frames/x.tiff",
+                                      "a/\x00b"])
 def test_listing_line_outside_its_folder_refused(tmp_path, capsys, bad_line):
     psx = two_season_project(tmp_path / "MRS_T1_3D")
     listing = write_listing(tmp_path / "listing.txt", ["frames/x.tiff", bad_line])
@@ -421,6 +422,13 @@ def test_listing_with_crlf_and_dot_slash_lines(tmp_path, capsys):
     listing.write_bytes(("\r\n".join(lines) + "\r\n\r\n").encode("utf-8"))
     code, _report = run_check(capsys, psx, listing)
     assert code == poc.EXIT_OPENS
+
+
+def test_library_root_default_matches_the_module_default():
+    sys.path.insert(0, str(TESTS.parent / "src"))
+    import locations
+    assert poc.DEFAULT_VICARIUS_ROOT == locations.DEFAULT_VICARIUS_ROOT
+    assert poc.psx_seasons.__file__.endswith(os.path.join("seasons", "psx_seasons.py"))
 
 
 def test_command_line_prints_json_and_exit_code(tmp_path):

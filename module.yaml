@@ -185,6 +185,11 @@ runtime:
     kind: "venv"
     python: "3.10"
     requirements: "requirements.txt"
+  # The second interpreter config/voyager2_defaults.yaml names for the colour correction, the
+  # flyover and the Sketchfab texture re-encode (tests/test_helper_requirements.py holds the list).
+  helper_env:
+    python: "3.10"
+    requirements: "requirements-helper.txt"
 
 # Everything an installer must supply beyond this clone.
 needs:

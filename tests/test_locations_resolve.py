@@ -55,11 +55,11 @@ def computed(name: str, tmp_path: Path) -> Path:
         return locations.vicarius_root()
     if name == "scratch":
         return locations.scratch_root()
-    if name == "flyover_output":
-        return flyover_batch.output_root()
     root = platform_tree(tmp_path)
     if name == "voyager2_stage":
         return locations.stage_root(root)
+    if name == "flyover_output":
+        return flyover_batch.output_root()
     return sketchfab_publish.sketchfab_output_root()
 
 
@@ -82,14 +82,17 @@ def test_the_code_reads_the_variables_the_contract_declares():
     assert DECLARED["sketchfab_output"]["env"] == sketchfab_publish.SKETCHFAB_OUTPUT_ENV
     assert DECLARED["platform_root"]["default"] == locations.DEFAULT_VICARIUS_ROOT
     assert DECLARED["scratch"]["default"] == locations.DEFAULT_SCRATCH_ROOT
-    assert DECLARED["flyover_output"]["default"] == str(flyover_batch.OUTPUT_ROOT_DEFAULT)
+    assert Path(DECLARED["flyover_output"]["default"]).name == flyover_batch.OUTPUT_SUBFOLDER
+    assert Path(DECLARED["sketchfab_output"]["default"]).name == sketchfab_publish.SKETCHFAB_OUTPUT_SUBFOLDER
 
 
 @pytest.mark.parametrize("name", sorted(TODAY))
 def test_with_nothing_set_every_computed_path_equals_todays(name, nothing_set, tmp_path, monkeypatch):
-    if name == "sketchfab_output":
+    if name in ("sketchfab_output", "flyover_output"):
         monkeypatch.setenv("VICARIUS_ROOT", str(platform_tree(tmp_path)))
-        assert sketchfab_publish.sketchfab_output_root() == Path(TODAY[name])
+        derived = {"sketchfab_output": sketchfab_publish.sketchfab_output_root,
+                   "flyover_output": flyover_batch.output_root}[name]
+        assert derived() == Path(TODAY[name])
         return
     assert computed(name, tmp_path) == Path(TODAY[name])
 

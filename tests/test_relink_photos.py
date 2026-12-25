@@ -282,6 +282,24 @@ def test_failed_write_removes_its_own_files(analysis, capsys, monkeypatch):
     assert not any(p.exists() for p in kept_paths(psx)) and not made[0].exists()
 
 
+def test_a_stop_during_the_writes_removes_its_own_files(analysis, monkeypatch):
+    folder = analysis.joinpath(*PROJECT_REL)
+    psx = moved_project(folder)
+    before = snapshot(folder)
+    real, made = rp.write_temp, []
+
+    def stopped_at_second(change):
+        if made:
+            raise KeyboardInterrupt
+        made.append(real(change))
+        return made[-1]
+
+    monkeypatch.setattr(rp, "write_temp", stopped_at_second)
+    with pytest.raises(KeyboardInterrupt):
+        rp.apply_relink(rp.plan_relink(psx, folder / "frames"))
+    assert snapshot(folder) == before and not made[0].exists()
+
+
 @pytest.mark.parametrize("taken", ["kept folder", "kept psx"])
 def test_a_relink_racing_another_never_removes_the_others_files(analysis, capsys, monkeypatch, taken):
     folder = analysis.joinpath(*PROJECT_REL)

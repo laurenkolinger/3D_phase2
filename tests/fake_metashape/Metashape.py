@@ -25,6 +25,9 @@ Inputs: a fake psx JSON written by tests/fake_project.py (a chunk may carry
       FAKE_MS_REMOVE=raise|ignore     chunk.remove raises, or returns having removed nothing
       FAKE_MS_PROGRESS=<path>         append one "<call>:<label>:<pct>" line per progress() call a
                                       buildDem, buildOrthomosaic or exportModel callback receives
+      FAKE_MS_MTLLIB=1                every exported OBJ names its material file on a first mtllib
+                                      line, as Metashape's own export does (off by default: the
+                                      space and content tests size the one-triangle OBJ without it)
       FAKE_MS_SKETCHFAB_SHIFT=<label> that chunk's exportModel brightens a transferred texture by
                                       20 percent of full scale, simulating a drifted bake the
                                       colour check must catch
@@ -733,6 +736,8 @@ class Chunk:
         target = self._model_by_key(model) if model is not None else self.model
         stem = path[:-4]
         with open(path, "w", encoding="ascii") as handle:
+            if os.environ.get("FAKE_MS_MTLLIB") == "1":
+                handle.write(f"mtllib {os.path.basename(stem)}.mtl\n")
             if target._texture_source is not None:
                 # The sketchfab path only: a face count's worth of distinct, poorly-compressible
                 # lines, so a zip-size retry test can calibrate a real threshold between two face

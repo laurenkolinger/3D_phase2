@@ -392,6 +392,9 @@ def publish_product(row: dict, settings: dict, out: Path, folder: Path, place: s
 
     Returns:
         process_survey's record ("published" or "dry_run"); the keyring is read only when publishing.
+
+    Raises:
+        ToolRefusal: a real publish of a timepoint of the test site TEST, refused before the key is read.
     """
     readable_id = row["readable_id"]
     record = {"readable_id": readable_id, "status": None, "reason": "", "sketchfab_url": None}
@@ -406,6 +409,9 @@ def publish_product(row: dict, settings: dict, out: Path, folder: Path, place: s
         record.update(status="dry_run", reason=f"built {zip_path.name}; nothing uploaded and no key read")
         log("dry run: built the upload archive; nothing uploaded and no key read")
         return record
+    if _registry().is_test_row(readable_id):
+        raise ToolRefusal(f"{readable_id}: a timepoint of the test site is only ever built with --dry-run; "
+                          f"nothing was uploaded and no key read")
     log(f"reading the Sketchfab token from the keyring ({settings['keyring_entry']})")
     token = read_sketchfab_token(settings["keyring_entry"])
     uploaded_at = sketchfab_copy.now_ast_iso()

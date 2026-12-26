@@ -119,8 +119,8 @@ def block(folder: Path = MODULE_ROOT, drive_root=None, environ=None) -> dict:
 
     Returns:
         {"repository", "branch", "commit" (the full id), "dirty",
-        "module_version", "read_at"}, plus "desktop_commit" when the
-        variable holds a full commit id, plus "error" when something could
+        "module_version", "desktop_commit" (the full id the desktop passed in
+        VICARIUS_DESKTOP_COMMIT, else ""), "read_at"}, plus "error" when something could
         not be read (the unread keys are None). Never raises.
 
     Example:
@@ -141,6 +141,5 @@ def block(folder: Path = MODULE_ROOT, drive_root=None, environ=None) -> dict:
     except Exception as exc:  # a run is never stopped for want of a commit
         record["error"] = f"the code state could not be read: {type(exc).__name__}: {exc}"
     desktop = str(environ.get(DESKTOP_COMMIT_ENV) or "").strip().lower()
-    if COMMIT_ID.match(desktop):
-        record[DESKTOP_COMMIT_KEY] = desktop
+    record[DESKTOP_COMMIT_KEY] = desktop if COMMIT_ID.match(desktop) else ""
     return record

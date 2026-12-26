@@ -61,7 +61,7 @@ def test_block_names_repository_branch_full_commit_dirty_and_version(repo):
     assert block["branch"] == git(repo, "symbolic-ref", "--short", "HEAD")
     assert block["repository"] == "https://example.invalid/owner/repo.git"   # the credential is dropped
     assert block["dirty"] is False and block["module_version"] == "9.8.7"
-    assert "error" not in block and "desktop_commit" not in block
+    assert "error" not in block and block["desktop_commit"] == ""
     assert block["read_at"].endswith("-04:00")
 
 
@@ -91,8 +91,7 @@ def test_a_missing_git_program_gives_an_error_and_never_raises(repo, monkeypatch
                                         ("g" * 40, False)])
 def test_desktop_commit_is_recorded_only_when_the_desktop_passed_a_full_id(repo, value, kept):
     block = code_record.block(repo, environ={code_record.DESKTOP_COMMIT_ENV: value})
-    assert (block.get("desktop_commit") == FULL_ID) is kept
-    assert ("desktop_commit" in block) is kept
+    assert block["desktop_commit"] == (FULL_ID if kept else "")
 
 
 def test_the_desktop_reader_is_used_when_its_file_exists(repo, tmp_path):
@@ -250,3 +249,11 @@ def test_a_failure_to_read_git_never_stops_a_run(tmp_path, monkeypatch):
     assert run_phase2.main(world.argv()) == 0
     code = json.loads((world.run_dir / "project.json").read_text())["code"]
     assert code["commit"] is None and "git is broken" in code["error"]
+
+
+def test_an_empty_desktop_commit_in_the_block_is_filled_by_this_starts_reading():
+    before = launcher_block()
+    before["desktop_commit"] = ""
+    reading = dict(own_reading(), desktop_commit=OTHER_ID)
+    assert run_state.merge_code(dict(before), reading)["desktop_commit"] == OTHER_ID
+    assert run_state.merge_code(dict(before), dict(own_reading(), desktop_commit=""))["desktop_commit"] == ""

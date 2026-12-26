@@ -24,7 +24,7 @@ case "$level" in
             tests/test_cli_contract.py tests/test_module_yaml_argv.py tests/test_code_rules.py \
             tests/test_config_and_state.py tests/test_pure_modules.py tests/test_locations_resolve.py \
             tests/test_sketchfab_key.py tests/test_sketchfab_gate.py tests/test_code_record.py \
-            tests/test_no_terminal_wait.py "$@"
+            tests/test_no_terminal_wait.py tests/test_no_share_names.py "$@"
         ;;
     full)
         "$python" -B tests/test_house_rules.py

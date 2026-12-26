@@ -135,8 +135,10 @@ def merge_code(existing, code) -> dict:
     differs_in = [key for key in CODE_COMPARED_KEYS if key in held and key in code and held[key] != code[key]]
     for key, value in code.items():
         block.setdefault(key, value)
+    if not block.get(CODE_DESKTOP_KEY) and code.get(CODE_DESKTOP_KEY):
+        block[CODE_DESKTOP_KEY] = code[CODE_DESKTOP_KEY]   # an empty id the launcher wrote is filled, a real one never replaced
     platform = block.get("platform")
-    if CODE_DESKTOP_KEY not in block and isinstance(platform, dict) and platform.get("commit"):
+    if not block.get(CODE_DESKTOP_KEY) and isinstance(platform, dict) and platform.get("commit"):
         block[CODE_DESKTOP_KEY] = platform["commit"]
     if differs_in:
         reading = {key: value for key, value in code.items() if key != CODE_READ_AT_KEY}
@@ -160,7 +162,7 @@ def running_code(reading, merged) -> dict:
         running, whatever an earlier reading in project.json says.
     """
     own = dict(reading) if isinstance(reading, dict) else {}
-    if CODE_DESKTOP_KEY not in own and isinstance(merged, dict) and merged.get(CODE_DESKTOP_KEY):
+    if not own.get(CODE_DESKTOP_KEY) and isinstance(merged, dict) and merged.get(CODE_DESKTOP_KEY):
         own[CODE_DESKTOP_KEY] = merged[CODE_DESKTOP_KEY]
     return own
 
